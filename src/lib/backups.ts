@@ -755,13 +755,13 @@ async function restoreApp(ctx: JobContext, backup: string, m: BackupManifest, ap
     if (!within(real, realRoot)) throw new JobError(`${d.path} now leads to ${real}, outside ${root}; not restoring ${app.name}`);
   }
 
-  // A data folder that is the backups folder itself would be moved aside, and the backups
-  // with it removed with the safety copy. (One strictly inside a data folder is moved back
-  // after the restore.) Refused before anything is stopped or moved.
+  // The stack folder or a data folder that is the backups folder itself would be moved
+  // aside, and the backups with it removed with the safety copy. (One strictly inside
+  // either is moved back after the restore.) Refused before anything is stopped or moved.
   const realBackups = await realExisting(folder());
-  for (const d of dataDirs) {
-    if (await realExisting(d.path) === realBackups) {
-      throw new JobError(`${d.path} is the backups folder; set [backups] folder elsewhere to restore ${app.name}`);
+  for (const path of [dir, ...dataDirs.map(d => d.path)]) {
+    if (await realExisting(path) === realBackups) {
+      throw new JobError(`${path} is the backups folder; set [backups] folder elsewhere to restore ${app.name}`);
     }
   }
 

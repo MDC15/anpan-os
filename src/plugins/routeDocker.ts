@@ -390,6 +390,15 @@ export function dockerPlugin(jwtSecret: string) {
                 refusedPaths.push({ path: verdict.path, reason: `in use by a ${what} of ${stack}` });
                 continue;
               }
+              // Judged once more now that it is held: a deploy of another stack could have
+              // reserved, mounted and released it between the verdict above and the hold.
+              // From here on no deploy can take it until the removal is done.
+              const held = await judgeBindPath(verdict.path, await otherStacksBindPaths(params.name));
+              if (!held.deletable || held.canonical !== fresh.canonical) {
+                reserved.release();
+                refusedPaths.push({ path: verdict.path, reason: held.deletable ? "it changed while being checked" : held.reason });
+                continue;
+              }
               try {
                 // Delete the canonical target, not the path as written. Awaited rather than
                 // synchronous: a large tree would otherwise block every other request and all
