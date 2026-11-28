@@ -1,5 +1,42 @@
 # Roadmap
 
+## v0.14.0 — 2026-11-29
+
+The app platform release. Installs, deploys and updates run on the server and finish when the
+tab is closed; CasaOS apps get the values they expect; scripts and agents can manage stacks
+with API keys; and the system and every app can be backed up and restored.
+
+### New features
+- **Backups.** A new **Backups** page (top-bar menu) takes a backup of the system — settings, your account, API keys and every app's tile settings — and of the apps you choose: each app's stack folder and its data under the data root. Backups go to `[backups] folder` (by default `<runtime dir>/backups`; a mounted drive or share works), can be downloaded as one `.tar`, and uploaded again, from this machine or another. Media libraries and other folders an app mounts from outside the data root, and named Docker volumes, are not included, and the backup's log names them
+- **Consistent copies.** An app is stopped while its data is copied and started again after, even when the copy fails. **Copy while running**, per app, keeps it up instead, at the risk that a database written during the copy does not restore
+- **Restore.** Apps are restored one at a time: each is stopped, its folders are replaced by the backup's, its tile settings put back and the services that were running started again. What was there is kept until the restore succeeds and put back if it fails. The system part is checked (it must be a database this version can start on), staged, and applied when anpan-os restarts — **Restart now** on the Backups page
+- **Installs that finish without you.** Install, redeploy, update, update-all, CasaOS migrate and repair are server jobs. Close the tab and they carry on; the new **Jobs** menu in the top bar shows them and their logs again. One job at a time per stack
+- **Checked before it starts.** One request carries the compose file, `.env` and tile settings, all written before the first start. Compose checks the file, ports another app or container already uses stop the install before anything runs, and data folders are created owned by `PUID:PGID`. A failed install removes what it made, so pressing Install again works
+- **CasaOS apps get their values.** `$AppID`, `$PUID`, `$PGID` and `$TZ` are written to the stack's `.env` — only the ones the file uses — and App Store installs put `/DATA/AppData` volumes under the new `[apps] data_root`
+- **API keys.** Scoped Bearer tokens (`read`, `operate`, `full`) so scripts and AI agents can manage stacks through anpan-os, with an OpenAPI description at `/api/openapi.json`. Only a hash is stored, the token is shown once, a password change revokes every key, and writes made with a key are logged. No key reaches account settings, key management or backups
+- **Account page.** Avatar, password, passkey, Docker Hub sign-in and API keys, as a sidebar of pages opened from your name in the top bar
+- **The guided editor edits the YAML in place.** Form changes are written into the file as it is, keeping comments, `ulimits`, `sysctls`, `x-casaos`, `depends_on` conditions and anchors the form does not show; `${VAR:-default}` placeholders survive parsing into the form
+
+### Bug fixes
+- **The tag picker failed for every image outside Docker Hub.** Each image now asks its own registry, so `ghcr.io/…` images list their tags
+- **Stacks removed outside anpan-os could not be cleared.** System Doctor lists them under **Missing stacks**, with **Forget**
+- **A stack installed while the dashboard polled could stay unmanaged**, and an install could overwrite an existing stack
+- **Every Compose command names its project and file** (`-p <stack> -f <dir>/docker-compose.yml`), so a `COMPOSE_PROJECT_NAME` in `.env`, a top-level `name:` or a stray `compose.yaml` cannot send a command to a different project or file
+- **Uploads could not start on plain HTTP** (a LAN address) in browsers that offer `crypto.randomUUID` only on secure pages
+
+### Upgrading
+- **`sudo anpan-os --upgrade`**, or **Update now** in the version dialog
+- **On a CasaOS machine, set `data_root`** so App Store installs and backups use your existing app data: `[apps]` → `data_root = "/DATA/AppData"` in `config.toml`. Stacks already installed are not changed
+- **Scripts calling the stack routes**: `POST /api/compose/stacks`, `PUT /api/compose/stacks/:name/file`, `POST …/pull`, `POST …/repair` and `POST /api/casaos/migrate/:name` answered with an event stream; they now answer `202` with a job, followed at `/api/jobs`
+- Database migrations `0017` (API keys, avatars) and `0018` (the per-app copy-while-running setting) run at the first start
+
+### Notes
+- Backups and restores were run end to end against real Docker with a throwaway stack; they have not yet been run against a live install's own apps, so take a first backup and look at it before relying on it
+- Archives are made by the system `tar`, which streams and keeps owners and modes. A restore of the system replaces the database at the next start only after checking the migration history matches this build, and keeps the originals until every file is in place
+- Test suite **344 → 680**
+
+---
+
 ## v0.13.2 — 2026-10-24
 
 A fix for the home page's tile menus, which the sidebar cut off.
