@@ -245,6 +245,25 @@ describe("taking a backup", () => {
     expect(readFileSync(join(dataDir, "theirs", "keep.txt"), "utf8")).toBe("theirs-v2");
   });
 
+  test("refuses to restore a data folder that is the backups folder", async () => {
+    const id = await backUp();
+    const backupsHere = resolve(dataDir);
+    // Move the backup into the app's data folder and point [backups] folder there.
+    renameSync(backupPath(id), join(resolve(envConfig.RUNTIME_CONFIG_DIR), `moved-${id}`));
+    renameSync(join(resolve(envConfig.RUNTIME_CONFIG_DIR), `moved-${id}`), join(backupsHere, id));
+    Object.defineProperty(config, "backupsFolder", { get: () => backupsHere, configurable: true });
+    try {
+      ran = [];
+      const { job, log } = await runJob(ctx => runRestore(ctx, { id, system: false, apps: [APP] }));
+      expect(job.status).toBe("failed");
+      expect(log.some(l => l.includes("is the backups folder"))).toBe(true);
+      expect(ran.some(c => c.endsWith(" stop"))).toBe(false);
+      expect(existsSync(join(backupsHere, id, "manifest.json"))).toBe(true);
+    } finally {
+      delete (config as { backupsFolder?: string }).backupsFolder;
+    }
+  });
+
   test("refuses to restore folders a deploy of another app holds", async () => {
     const id = await backUp();
     // With links followed, as every caller passes them.

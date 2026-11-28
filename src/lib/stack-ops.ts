@@ -13,7 +13,7 @@
  * separate requests, so the first start ran without the env file, and a tab closed
  * mid-install left a stack with neither.
  */
-import { join, dirname } from "node:path";
+import { join, dirname, resolve } from "node:path";
 import { chown, mkdir, rm, rmdir, stat } from "node:fs/promises";
 import { parse } from "yaml";
 import { config } from "../config";
@@ -373,16 +373,19 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
 }
 
 /**
- * The host folders a resolved compose configuration bind-mounts, with links followed, as
- * far as they exist: a folder not made yet is named through its nearest existing parent's
- * real path, so a link above it cannot hide that it lies in a folder a restore holds.
+ * The host folders a resolved compose configuration bind-mounts, each as written and with
+ * links followed as far as it exists: a folder not made yet is named through its nearest
+ * existing parent's real path, so a link above it cannot hide that it lies in a folder a
+ * restore holds.
  */
 async function bindSources(resolved: unknown): Promise<string[]> {
   const services = (resolved as { services?: Record<string, { volumes?: { type?: string; source?: string }[] }> }).services ?? {};
   const out: string[] = [];
   for (const service of Object.values(services)) {
     for (const v of service.volumes ?? []) {
-      if (v.type === "bind" && v.source) out.push(canonicalOf(v.source));
+      // Both as written and resolved: a restore holds both forms of its folders, and a link
+      // it moves aside changes what one of them means.
+      if (v.type === "bind" && v.source) out.push(resolve(v.source), canonicalOf(v.source));
     }
   }
   return out;

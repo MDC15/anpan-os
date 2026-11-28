@@ -116,19 +116,39 @@ describe("containers of an app being backed up", () => {
     } as never));
     let finishStart = () => {};
     const startGate = new Promise<void>(r => { finishStart = r; });
-    spies.push(spyOn(DockerClient, "startContainer").mockImplementation(async () => { await startGate; return { ok: true, data: undefined } as never; }));
+    // Resolved once the route is inside the Docker call, holding the stack: waited for
+    // instead of a fixed sleep, which a slow request could outlast.
+    let entered = () => {};
+    const inside = new Promise<void>(r => { entered = r; });
+    spies.push(spyOn(DockerClient, "startContainer").mockImplementation(async () => {
+      entered();
+      await startGate;
+      return { ok: true, data: undefined } as never;
+    }));
 
     const starting = call("POST", "/api/docker/containers/abc/start");
-    await Bun.sleep(10);
-    let took = null as boolean | null; // set in the job below; not narrowed to null
-    const started = jobs.start({ kind: "backup", title: "Back up bk-held" }, async ctx => {
-      took = await ctx.withStack("bk-held", async () => {});
-    });
-    if (!started.ok) throw new Error("not started");
-    await finished(started.job.id);
-    expect(took).toBe(false);
-    finishStart();
+    try {
+      await inside;
+      let took = null as boolean | null; // set in the job below; not narrowed to null
+      const started = jobs.start({ kind: "backup", title: "Back up bk-held" }, async ctx => {
+        took = await ctx.withStack("bk-held", async () => {});
+      });
+      if (!started.ok) throw new Error("not started");
+      await finished(started.job.id);
+      expect(took).toBe(false);
+    } finally {
+      finishStart();
+      await starting;
+    }
     expect((await starting).status).toBe(200);
+  });
+
+  test("start answers 502, and does nothing, when Docker cannot say whose container it is", async () => {
+    spies.push(spyOn(DockerClient, "inspectContainer").mockResolvedValue({ ok: false, error: "no socket" } as never));
+    const start = spyOn(DockerClient, "startContainer").mockResolvedValue({ ok: true, data: undefined } as never);
+    spies.push(start);
+    expect((await call("POST", "/api/docker/containers/abc/start")).status).toBe(502);
+    expect(start).not.toHaveBeenCalled();
   });
 
   test("an app being backed up cannot be deleted meanwhile", async () => {

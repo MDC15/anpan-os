@@ -4,7 +4,8 @@ import { rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { authGuard } from "./authGuard";
 import { DockerClient } from "../lib/docker";
-import { jobs, type JobSummary } from "../lib/jobs";
+import { jobs, type JobKind, type JobSummary } from "../lib/jobs";
+import { reservePaths } from "../lib/path-reservations";
 import { StackStore } from "../stores/stack-store";
 import { judgeStackBindPaths, judgeBindPath, otherStacksBindPaths } from "../lib/bind-paths";
 import { getDiskUsage, prune, type CleanupCategory } from "../lib/docker-cleanup";
@@ -28,20 +29,27 @@ const ORIGIN_TTL  = 5 * 60 * 1000;
  * through it.
  *
  * Returns the release (a no-op when there is no stack), or the backup or restore already
- * holding it. Another kind of job holding the stack does not stop the action, as before.
+ * holding it. Another kind of job holding the stack does not stop the action, as before,
+ * but the hold is still taken: a backup claiming the stack once that job ends waits for it.
  */
 function holdForAction(stack: string | null | undefined): { ok: true; release: () => void } | { ok: false; job: JobSummary } {
   if (!stack) return { ok: true, release: () => {} };
-  const held = jobs.hold(stack);
-  if (held.ok) return held;
-  if (held.busyWith.kind === "backup" || held.busyWith.kind === "restore") return { ok: false, job: held.busyWith };
-  return { ok: true, release: () => {} };
+  const held = jobs.hold(stack, BACKUP_KINDS);
+  return held.ok ? held : { ok: false, job: held.busyWith };
 }
 
-/** The compose project container `id` belongs to, if Docker says. */
-async function projectOf(id: string): Promise<string | null> {
+/** Jobs a quick action waits for; any other job on the stack, it runs beside. */
+const BACKUP_KINDS: ReadonlySet<JobKind> = new Set(["backup", "restore"]);
+
+/**
+ * The compose project container `id` belongs to (null for a container outside Compose), or
+ * the error when Docker could not say: the caller must not act then, since the container
+ * may belong to an app a backup holds.
+ */
+async function projectOf(id: string): Promise<{ ok: true; project: string | null } | { ok: false; error: string }> {
   const found = await DockerClient.inspectContainer(id);
-  return found.ok ? found.data.Config.Labels?.["com.docker.compose.project"] ?? null : null;
+  if (!found.ok) return { ok: false, error: found.error };
+  return { ok: true, project: found.data.Config.Labels?.["com.docker.compose.project"] ?? null };
 }
 
 /** Invalidate a single stack's cached origin (call after create/delete/import). */
@@ -374,6 +382,14 @@ export function dockerPlugin(jwtSecret: string) {
                 continue;
               }
 
+              // Held while it is removed: a restore of another app holding the folder (it is
+              // replacing it, or keeps its safety copy there) must not have it pulled away.
+              const reserved = reservePaths(params.name, "delete", [fresh.canonical]);
+              if (!reserved.ok) {
+                const { stack, what } = reserved.conflict;
+                refusedPaths.push({ path: verdict.path, reason: `in use by a ${what} of ${stack}` });
+                continue;
+              }
               try {
                 // Delete the canonical target, not the path as written. Awaited rather than
                 // synchronous: a large tree would otherwise block every other request and all
@@ -385,6 +401,8 @@ export function dockerPlugin(jwtSecret: string) {
                   path: verdict.path,
                   reason: err instanceof Error ? err.message : String(err),
                 });
+              } finally {
+                reserved.release();
               }
             }
             // A path asked for that is no longer a bind of this stack is refused by omission;
@@ -423,7 +441,9 @@ export function dockerPlugin(jwtSecret: string) {
     })
 
     .post("/containers/:id/start", async ({ params, set }) => {
-      const held = holdForAction(await projectOf(params.id));
+      const owner = await projectOf(params.id);
+      if (!owner.ok) { set.status = 502; return { error: owner.error }; }
+      const held = holdForAction(owner.project);
       if (!held.ok) { set.status = 409; return { error: `"${held.job.title}" is working on this app: start it when that has finished`, job: held.job }; }
       try {
         const result = await DockerClient.startContainer(params.id);
@@ -441,7 +461,9 @@ export function dockerPlugin(jwtSecret: string) {
     })
 
     .post("/containers/:id/restart", async ({ params, set }) => {
-      const held = holdForAction(await projectOf(params.id));
+      const owner = await projectOf(params.id);
+      if (!owner.ok) { set.status = 502; return { error: owner.error }; }
+      const held = holdForAction(owner.project);
       if (!held.ok) { set.status = 409; return { error: `"${held.job.title}" is working on this app: restart it when that has finished`, job: held.job }; }
       try {
         const result = await DockerClient.restartContainer(params.id);

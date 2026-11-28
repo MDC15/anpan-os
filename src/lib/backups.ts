@@ -755,9 +755,22 @@ async function restoreApp(ctx: JobContext, backup: string, m: BackupManifest, ap
     if (!within(real, realRoot)) throw new JobError(`${d.path} now leads to ${real}, outside ${root}; not restoring ${app.name}`);
   }
 
+  // A data folder that is the backups folder itself would be moved aside, and the backups
+  // with it removed with the safety copy. (One strictly inside a data folder is moved back
+  // after the restore.) Refused before anything is stopped or moved.
+  const realBackups = await realExisting(folder());
+  for (const d of dataDirs) {
+    if (await realExisting(d.path) === realBackups) {
+      throw new JobError(`${d.path} is the backups folder; set [backups] folder elsewhere to restore ${app.name}`);
+    }
+  }
+
   // Held for the whole restore: a deploy of another app must not start mounting these
   // folders while they are replaced, nor this restore replace folders a deploy is taking.
-  const reserved = reservePaths(app.name, "restore", await Promise.all([dir, ...dataDirs.map(d => d.path)].map(realExisting)));
+  // Both as written and with links followed: moving a link aside changes what the written
+  // path resolves to, and a deploy naming it either way must still be refused.
+  const targets = [dir, ...dataDirs.map(d => d.path)];
+  const reserved = reservePaths(app.name, "restore", [...targets.map(p => resolve(p)), ...await Promise.all(targets.map(realExisting))]);
   if (!reserved.ok) {
     const { stack, what, path } = reserved.conflict;
     throw new JobError(`${path} is in use by a ${what} of ${stack}; not restoring ${app.name}`);
@@ -861,14 +874,15 @@ async function restoreApp(ctx: JobContext, backup: string, m: BackupManifest, ap
       const backups = folder();
       if (backups !== path && within(backups, path)) {
         const went = join(moved, relative(path, backups));
-        if (await exists(went)) {
-          try {
+        try {
+          if (await exists(went)) {
             await mkdir(dirname(backups), { recursive: true });
             await rename(went, backups);
-          } catch (e) {
-            ctx.log(`  ⚠ The backups folder could not go back to ${backups}; it is in ${went}, kept: ${(e as Error).message}`);
-            continue;
           }
+        } catch (e) {
+          // Looking for it, or moving it, failed: the safety copy holding it stays.
+          ctx.log(`  ⚠ The backups folder could not go back to ${backups}; it is in ${went}, kept: ${(e as Error).message}`);
+          continue;
         }
       }
       await tidy(ctx, moved);
