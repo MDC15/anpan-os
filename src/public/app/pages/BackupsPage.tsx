@@ -143,7 +143,7 @@ export function BackupsPage({ onNavigate }: { onNavigate: (path: string) => void
     <div className="flex flex-col h-screen bg-gray-950 text-white overflow-hidden [color-scheme:dark]">
       <TopBar version={version} onNavigate={onNavigate} currentPath={path} showUpdates={false} />
       <main className="flex-1 min-h-0 overflow-y-auto px-4 py-6 sm:px-6">
-        <div className="max-w-3xl mx-auto space-y-5">
+        <div className="space-y-5">
           <div>
             <h1 className="text-lg font-semibold text-white">Backups</h1>
             <p className="text-xs text-gray-500 mt-1 leading-relaxed max-w-prose">
@@ -169,33 +169,47 @@ export function BackupsPage({ onNavigate }: { onNavigate: (path: string) => void
             </div>
           )}
 
-          {jobId && (
-            <Section
-              title={job?.title ?? "Working…"}
-              actions={job && job.status !== "running" && (
-                <button type="button" onClick={() => setShownJob(null)} aria-label="Dismiss" className={`${QUIET_BUTTON} px-1.5`}>
-                  <X size={12} />
-                </button>
-              )}
-            >
-              <JobView jobId={jobId} logHeight="h-56" />
-            </Section>
-          )}
+          {/*
+            The page's width in columns: one on a phone; two from lg (Back up now | Backups),
+            with the job's log on its own row above them; three from 2xl, the log in the
+            third column, or Backups across two when there is no job. min-w-0 on each: a
+            grid column otherwise grows to fit a long path instead of wrapping it.
+          */}
+          <div className="grid gap-5 items-start lg:grid-cols-2 2xl:grid-cols-3">
+            {jobId && (
+              <div className="min-w-0 lg:col-span-2 2xl:col-span-1 2xl:order-last">
+                <Section
+                  title={job?.title ?? "Working…"}
+                  actions={job && job.status !== "running" && (
+                    <button type="button" onClick={() => setShownJob(null)} aria-label="Dismiss" className={`${QUIET_BUTTON} px-1.5`}>
+                      <X size={12} />
+                    </button>
+                  )}
+                >
+                  <JobView jobId={jobId} logHeight="h-56 2xl:h-[32rem]" />
+                </Section>
+              </div>
+            )}
 
-          <BackUpNowSection
-            busy={busy}
-            onStart={body => startJob(api.api.backups.post(body))}
-          />
+            <div className="min-w-0">
+              <BackUpNowSection
+                busy={busy}
+                onStart={body => startJob(api.api.backups.post(body))}
+              />
+            </div>
 
-          <BackupListSection
-            folder={listing?.folder ?? "…"}
-            backups={listing?.backups ?? null}
-            busy={busy}
-            onRestore={(id, body) => startJob(api.api.backups({ id }).restore.post(body))}
-            onImport={upload => startJob(api.api.backups.import.post({ upload }))}
-            onUploading={setUploading}
-            onChanged={() => void load()}
-          />
+            <div className={`min-w-0 ${jobId ? "" : "2xl:col-span-2"}`}>
+              <BackupListSection
+                folder={listing?.folder ?? "…"}
+                backups={listing?.backups ?? null}
+                busy={busy}
+                onRestore={(id, body) => startJob(api.api.backups({ id }).restore.post(body))}
+                onImport={upload => startJob(api.api.backups.import.post({ upload }))}
+                onUploading={setUploading}
+                onChanged={() => void load()}
+              />
+            </div>
+          </div>
         </div>
       </main>
     </div>

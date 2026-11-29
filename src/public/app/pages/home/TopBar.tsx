@@ -4,6 +4,7 @@ import { api } from "../../lib/api";
 import { DoctorDialog }   from "../../components/DoctorDialog";
 import { DiskCleanupDialog } from "../../components/DiskCleanupDialog";
 import { VersionDialog }  from "../../components/VersionDialog";
+import { ConfirmDialog }  from "../../components/ConfirmDialog";
 import { PortsDialog }    from "./PortsDialog";
 import { Avatar }         from "../../components/Avatar";
 import { AnchoredMenu }   from "../../components/AnchoredMenu";
@@ -82,20 +83,37 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
       const r = btnRef.current.getBoundingClientRect();
       setPos({ left: r.left, top: r.bottom + 6 });
     }
-    if (open) setConfirm(null);
     setOpen(v => !v);
   };
 
-  const handlePowerAction = async (action: "restart" | "shutdown") => {
-    if (confirm !== action) { setConfirm(action); return; }
-    setConfirm(null);
+  /** The menu item: close the menu and ask, in the standard confirm dialog. */
+  const askPower = (action: "restart" | "shutdown") => {
     setOpen(false);
+    setConfirm(action);
+  };
+
+  /**
+   * Confirmed: ask the server, and say what happened either way. The client returns a
+   * refusal as a value rather than throwing, and it used to be dropped, so a machine that
+   * would not restart looked like a button that did nothing.
+   */
+  const runPower = async (action: "restart" | "shutdown") => {
+    setConfirm(null);
+    const toast = useToastStore.getState().push;
     try {
-      if (action === "restart")  await api.api.system.restart.post();
-      if (action === "shutdown") await api.api.system.shutdown.post();
+      const { error } = action === "restart"
+        ? await api.api.system.restart.post()
+        : await api.api.system.shutdown.post();
+      if (error) {
+        const reason = (error.value as { error?: string } | null)?.error ?? `HTTP ${error.status}`;
+        toast(`Could not ${action === "restart" ? "restart" : "shut down"}: ${reason}`, "error");
+        return;
+      }
+      toast(action === "restart"
+        ? "Restarting the machine: this page comes back when it does"
+        : "Shutting down the machine", "success");
     } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      useToastStore.getState().push(`Failed to ${action}: ${message}`, "error");
+      toast(`Could not ${action === "restart" ? "restart" : "shut down"}: ${e instanceof Error ? e.message : String(e)}`, "error");
     }
   };
 
@@ -106,7 +124,7 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
       if (
         dropRef.current && !dropRef.current.contains(e.target as Node) &&
         btnRef.current  && !btnRef.current.contains(e.target as Node)
-      ) { setOpen(false); setConfirm(null); }
+      ) { setOpen(false); }
     };
     document.addEventListener("mousedown", handler);
     return () => document.removeEventListener("mousedown", handler);
@@ -289,26 +307,20 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
             <div className="my-1.5 border-t border-gray-800">
               <p className="text-[9px] font-semibold text-gray-600 uppercase tracking-widest px-3 pt-2 pb-1">System</p>
               <button
-                onClick={() => void handlePowerAction("restart")}
-                className={`w-full flex items-center gap-3 px-3 py-2 text-sm transition-colors text-left ${
-                  confirm === "restart"
-                    ? "text-amber-400 bg-amber-500/10"
-                    : "text-gray-300 hover:text-white hover:bg-gray-800"
-                }`}
+                role="menuitem"
+                onClick={() => askPower("restart")}
+                className="w-full flex items-center gap-3 px-3 py-2 text-sm transition-colors text-left text-gray-300 hover:text-white hover:bg-gray-800"
               >
-                <RotateCcw size={14} className={confirm === "restart" ? "text-amber-400" : "text-gray-500"} />
-                {confirm === "restart" ? "Confirm restart?" : "Restart"}
+                <RotateCcw size={14} className="text-gray-500" />
+                Restart…
               </button>
               <button
-                onClick={() => void handlePowerAction("shutdown")}
-                className={`w-full flex items-center gap-3 px-3 py-2 text-sm transition-colors text-left ${
-                  confirm === "shutdown"
-                    ? "text-red-400 bg-red-500/10"
-                    : "text-gray-300 hover:text-red-400 hover:bg-red-500/10"
-                }`}
+                role="menuitem"
+                onClick={() => askPower("shutdown")}
+                className="w-full flex items-center gap-3 px-3 py-2 text-sm transition-colors text-left text-gray-300 hover:text-red-400 hover:bg-red-500/10"
               >
-                <PowerOff size={14} className={confirm === "shutdown" ? "text-red-400" : "text-gray-500"} />
-                {confirm === "shutdown" ? "Confirm shutdown?" : "Shut down"}
+                <PowerOff size={14} className="text-gray-500" />
+                Shut down…
               </button>
             </div>
           )}
@@ -318,6 +330,17 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
     </header>
 
     <DoctorDialog    open={doctorOpen}    onClose={() => setDoctorOpen(false)}    />
+    <ConfirmDialog
+      open={confirm !== null}
+      title={confirm === "shutdown" ? "Shut down this machine?" : "Restart this machine?"}
+      message={confirm === "shutdown"
+        ? "Every app stops, and anpan-os with them. The machine stays off until someone turns it on again."
+        : "Every app stops while the machine restarts, and anpan-os comes back with it."}
+      confirmLabel={confirm === "shutdown" ? "Shut down" : "Restart"}
+      danger
+      onConfirm={() => { if (confirm) void runPower(confirm); }}
+      onCancel={() => setConfirm(null)}
+    />
     <DiskCleanupDialog open={cleanupOpen} onClose={() => setCleanupOpen(false)} />
     <PortsDialog     open={portsOpen}     onClose={() => setPortsOpen(false)}     />
     <VersionDialog   open={versionOpen}   onClose={() => setVersionOpen(false)}   version={version} />
