@@ -88,6 +88,10 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
 
   /** The menu item: close the menu and ask, in the standard confirm dialog. */
   const askPower = (action: "restart" | "shutdown") => {
+    // The dialog gives focus back to whatever had it when it opened. That is the menu
+    // item, which closing the menu removes; focus would then fall to the page. The Menu
+    // button stays, so it takes focus first and gets it back after Cancel or Escape.
+    btnRef.current?.focus();
     setOpen(false);
     setConfirm(action);
   };
