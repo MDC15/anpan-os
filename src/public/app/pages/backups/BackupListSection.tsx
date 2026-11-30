@@ -64,6 +64,9 @@ export function BackupListSection({ folder, backups, busy, onRestore, onImport, 
                       {describeContents(b)} · {formatBytes(b.size)} · {b.hostname} · v{b.version}
                     </p>
                   </div>
+                  {/* One group: in a narrow column the three wrap below the date together,
+                      rather than leaving Delete on a line of its own. */}
+                  <div className="flex items-center gap-2 flex-wrap">
                   <button
                     type="button"
                     onClick={() => setRestoring(restoring === b.id ? null : b.id)}
@@ -89,6 +92,7 @@ export function BackupListSection({ folder, backups, busy, onRestore, onImport, 
                     onCancel={() => setDeleting(null)}
                     onConfirm={() => void remove(b.id)}
                   />
+                  </div>
                 </div>
                 {restoring === b.id && (
                   <RestorePanel

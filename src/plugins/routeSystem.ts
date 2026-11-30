@@ -8,6 +8,7 @@ import {
 import { bins, commands } from "../lib/commands";
 import { envConfig } from "../env-config";
 import { listDrives } from "../lib/drives";
+import { runPowerCommand, spawnPower } from "../lib/power";
 import { UpdateError, downloadVerified, fetchLatestRelease, installBinary, isNewer, withUpdateLock } from "../lib/self-update";
 
 // Injected at build time via define; falls back to reading package.json from CWD in dev.
@@ -56,8 +57,8 @@ export function systemPlugin(jwtSecret: string) {
      */
     .get("/drives", () => listDrives())
     .get("/doctor", () => commands.doctor())
-    .post("/restart",  ({ set }) => power(set, service.rebootCommand()))
-    .post("/shutdown", ({ set }) => power(set, service.poweroffCommand()))
+    .post("/restart",  ({ set }) => power(set, service.rebootCommand(), "Restart"))
+    .post("/shutdown", ({ set }) => power(set, service.poweroffCommand(), "Shut down"))
     .get("/environment", async () => {
       const uid    = process.getuid?.() ?? -1;
       const isRoot = uid === 0;
@@ -151,12 +152,17 @@ async function runUpdate(set: { status?: number | string }): Promise<Record<stri
  *
  * Both platforms need root, and neither asks politely: `shutdown` and `systemctl poweroff`
  * refuse outright for an unprivileged caller, so checking first gives a clearer 403 than
- * the shell error would. Fire-and-forget — the machine goes down before a second response
- * could be written.
+ * the shell error would. The command's answer is waited for (see lib/power): a refusal is
+ * a 502 naming the reason, not an "ok" for a machine that stays up.
  */
-function power(set: { status?: number | string }, argv: string[] | null): { ok: true } | { error: string } {
+async function power(set: { status?: number | string }, argv: string[] | null, what: string): Promise<{ ok: true } | { error: string }> {
   if ((process.getuid?.() ?? -1) !== 0) { set.status = 403; return { error: "Requires root" }; }
   if (!argv) { set.status = 501; return { error: `Power control is not supported on ${PLATFORM_LABEL}` }; }
-  void Bun.$`${argv}`.quiet().nothrow();
-  return { ok: true };
+
+  console.log(`[system] ${what} requested: ${argv.join(" ")}`);
+  const result = await runPowerCommand(argv, spawnPower);
+  if (result.ok) return { ok: true };
+  console.error(`[system] ${what} ${result.error}`);
+  set.status = 502;
+  return { error: result.error };
 }
