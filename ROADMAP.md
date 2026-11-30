@@ -1,5 +1,26 @@
 # Roadmap
 
+## v0.14.1 — 2026-11-30
+
+Restart and Shut down say what happened, and the Backups page uses the whole window.
+
+### Bug fixes
+- **Restart and Shut down failed without a word.** The server ran the command and answered "ok" without waiting for it, and the page dropped any error it did send, so a machine that would not restart looked like a button that did nothing. The server now waits for the command's answer: `systemctl` returns once the shutdown is under way and refuses with a reason (an inhibitor lock, a polkit rule) when it will not. A refusal shows that reason; a restart shows "Restarting the machine…". Each request, and any refusal, is written to the service log
+- **Restart and Shut down ask in the standard dialog**, like stopping a stack, instead of the menu item turning into "Confirm restart?". Focus goes back to the Menu button when it closes
+
+### New features
+- **The Backups page uses the full width**: two columns on a wide window (Back up now beside the backups), three on a very wide one with a running job's log in the third. A backup's Restore, Download and Delete wrap together in a narrow column
+
+### Upgrading
+- `sudo anpan-os --upgrade`, or **Update now** in the version dialog. No database migrations
+- If Restart still does not restart the machine, the message it shows now names the cause; `journalctl -u anpan-os` has it too
+
+### Notes
+- The power command's answer is read in `src/lib/power.ts`, tested with fake processes only, so no test can restart the machine it runs on
+- Test suite **680 → 684**
+
+---
+
 ## v0.14.0 — 2026-11-29
 
 The app platform release. Installs, deploys and updates run on the server and finish when the
