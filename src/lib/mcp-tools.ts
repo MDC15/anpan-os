@@ -142,6 +142,8 @@ interface ToolSpec {
   register: (server: McpServer, call: ApiCall) => void;
 }
 
+// destructiveHint follows the protocol's meaning: false only for tools that add and never
+// remove, replace or interrupt. Stopping, restarting and recreating containers are not that.
 const TOOLS: ToolSpec[] = [
   // ── Reading ───────────────────────────────────────────────────────────────
   {
@@ -335,7 +337,7 @@ const TOOLS: ToolSpec[] = [
       title: "Update a stack's images",
       description: "Pull a stack's images and recreate the containers whose image changed, as a job.",
       inputSchema: { name: stackName, wait_seconds: waitSeconds },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     }, ({ name, wait_seconds }) => startJob(call, "POST", `/api/compose/stacks/${path(name)}/pull`, undefined, wait_seconds)),
   },
   {
@@ -355,7 +357,7 @@ const TOOLS: ToolSpec[] = [
       title: "Stop a stack",
       description: "Stop a stack and remove its containers (docker compose down). Its files, data and named volumes stay; start_stack brings it back.",
       inputSchema: { name: stackName },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     }, ({ name }) => relay(call, "POST", `/api/compose/stacks/${path(name)}/down`)),
   },
   {
@@ -366,7 +368,7 @@ const TOOLS: ToolSpec[] = [
       description: "Restart a stack's existing containers. To bring back a stopped stack, use start_stack.",
       inputSchema: { name: stackName },
       // Not idempotent: a second call restarts the containers again, interrupting the app.
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     }, ({ name }) => relay(call, "POST", `/api/compose/stacks/${path(name)}/restart`)),
   },
   {
