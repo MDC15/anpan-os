@@ -14,6 +14,7 @@ import { appStorePlugin }   from "./plugins/routeAppStore";
 import { updateCheckPlugin } from "./plugins/routeUpdateCheck";
 import { jobsPlugin } from "./plugins/routeJobs";
 import { backupsPlugin }    from "./plugins/routeBackups";
+import { mcpPlugin }        from "./plugins/routeMcp";
 import { apiKeysPlugin }    from "./plugins/routeApiKeys";
 import { openapiPlugin }    from "./plugins/openapi";
 
@@ -50,7 +51,10 @@ function errorPage(title: string, detail: string, stack?: string): Response {
 
 /** Core API app — no frontend routes, no listen. Used by server.ts and unit tests. */
 export function createApp(jwtSecret: string) {
-  return new Elysia()
+  // The MCP tools call the API in-process through the finished app, which does not exist
+  // yet while its plugins are being added; this is filled in once it does.
+  let handle: (request: Request) => Promise<Response> = () => Promise.reject(new Error("app not ready"));
+  const app = new Elysia()
     .onError(({ error, code, request }) => {
       // A status thrown on purpose -- `throw status(403, …)`, as the cross-site guard does --
       // is an answer, not a failure. Without this it fell through to the 500 below, so a
@@ -102,6 +106,8 @@ export function createApp(jwtSecret: string) {
     .use(updateCheckPlugin(jwtSecret))
     .use(jobsPlugin(jwtSecret))
     .use(backupsPlugin(jwtSecret))
+    // POST /api/mcp -- tools for AI agents over the API; see plugins/routeMcp.ts.
+    .use(mcpPlugin(jwtSecret, request => handle(request)))
     // Cookie-only key management -- not behind authGuard, which accepts keys.
     .use(apiKeysPlugin(jwtSecret))
     // GET /api/openapi.json -- the spec for API-key clients; see plugins/openapi.ts.
@@ -114,6 +120,8 @@ export function createApp(jwtSecret: string) {
     // too can outrank /*. And a plain route, not a hook — a hook would stop the bundle being
     // served natively at all.
     .get("/api/*", Response.json({ error: "Not found" }, { status: 404 }));
+  handle = request => app.handle(request);
+  return app;
 }
 
 export type App = ReturnType<typeof createApp>;

@@ -8,7 +8,7 @@ import { StreamAggregator, drainStream } from "../lib/sse";
 import type { SSEMsg } from "../lib/sse";
 import { jobs, stackLogPath, type JobSummary } from "../lib/jobs";
 import {
-  checkInstall, checkRedeploy, runDeploy, runRepair, runUpdate, runUpdateAll, updatableDir,
+  checkInstall, checkRedeploy, runDeploy, runRepair, runStart, runUpdate, runUpdateAll, updatableDir,
   type DeployRequest,
 } from "../lib/stack-ops";
 import { DockerClient } from "../lib/docker";
@@ -269,6 +269,23 @@ export function composePlugin(jwtSecret: string) {
     // stack's own file), so `down` stops the project an install started, whatever the
     // stack's .env says COMPOSE_PROJECT_NAME is. Stopping or restarting a stack a job is
     // working on is refused with that job, as every other stack-changing route is.
+    // Up from the compose file: what `down` removed is created again. A job, like update:
+    // creating containers can mean pulling images first.
+    .post("/stacks/:name/up", async ({ params, set }) => {
+      if (!STACK_NAME_RE.test(params.name)) { set.status = 422; return { error: "Invalid stack name" }; }
+      const dir = await updatableDir(params.name);
+      if (!dir) { set.status = 404; return { error: "No compose file found for this stack" }; }
+      // After the await, with none between it and the start: a job that took the stack
+      // while the folder was looked up is seen here.
+      const holder = busy(set, params.name);
+      if (holder) return holder;
+      return answer(set, jobs.start(
+        { kind: "start", title: `Start ${params.name}`, stack: params.name },
+        ctx => runStart(ctx, params.name, dir),
+      ));
+    }, {
+      detail: { summary: "Bring a stack up from its compose file, after down (starts a job)" },
+    })
     .post("/stacks/:name/down", async ({ params, set }) => {
       if (!STACK_NAME_RE.test(params.name)) { set.status = 422; return { ok: false, error: "Invalid stack name" }; }
       const stackDir = join(config.composeFolder, params.name);

@@ -55,6 +55,7 @@ Manage Docker Compose stacks, browse files, monitor system resources, and instal
 - **Auth** — JWT session login; bcrypt password storage; in-app password change
 - **Account page** — avatar, password, passkey, Docker Hub sign-in and API keys in one place, opened from your name in the top bar
 - **API keys** — scoped Bearer tokens so scripts and AI agents can manage stacks through anpan-os, with an OpenAPI description of every route. See [API access](#api-access)
+- **MCP for AI agents** — Claude Code and other MCP clients manage apps through anpan-os at `/api/mcp`, with tools limited by the API key's scope. See [MCP access](#mcp-access)
 - **HTTPS** — optional TLS via cert/key paths in config
 - **Doctor dialog** — dependency checker for required system binaries
 
@@ -339,6 +340,41 @@ Things to know:
 - **Changing your password revokes every API key**, the same way it signs out every browser.
 - Each key shows when and from which address it was last used. Every write made with a key is logged as `[api-key] <name> (<id>) <METHOD> <path>` in the service log (`journalctl -u anpan-os`).
 - **Installs, deploys, updates, repairs and CasaOS migrations start a job** and answer `202` with it (`409` with the job in the way when that stack is busy). Follow it with `GET /api/jobs/<id>` (status and log so far) or the event stream `GET /api/jobs/stream` (`curl -N`); stop it with `POST /api/jobs/<id>/cancel`. Container logs still stream as Server-Sent Events.
+
+### MCP access
+
+AI agents can manage apps through anpan-os over the [Model Context Protocol](https://modelcontextprotocol.io), at `/api/mcp`, with the same API keys. In Claude Code:
+
+```bash
+export ANPAN_API_KEY="anpan_…"
+claude mcp add --transport http anpan https://anpan.local:5000/api/mcp \
+  --header "Authorization: Bearer $ANPAN_API_KEY"
+```
+
+Or in a project's `.mcp.json`, keeping the key in an environment variable:
+
+```json
+{
+  "mcpServers": {
+    "anpan": {
+      "type": "http",
+      "url": "https://anpan.local:5000/api/mcp",
+      "headers": { "Authorization": "Bearer ${ANPAN_API_KEY}" }
+    }
+  }
+}
+```
+
+| Tools | Scope needed |
+|---|---|
+| `list_stacks`, `get_stack`, `stack_logs`, `list_missing_stacks`, `system_status`, `list_ports`, `search_app_store`, `get_app_store_compose`, `get_job`, `wait_for_job` | `read` |
+| `install_stack`, `install_app_store_app`, `update_stack_file`, `update_stack_images`, `start_stack`, `stop_stack`, `restart_stack`, `cancel_job` | `operate` |
+| `delete_stack`, `forget_missing_stack` | `full` |
+
+- **Each tool calls the API route it stands for, with the agent's key.** A key gets only the tools its scope allows, and everything a tool does is held to the same checks, jobs and audit log as the route. Files, Samba, shutdown, prune, backups and accounts have no tools.
+- **Jobs are waited for.** Install, update and start tools wait for their job (60 s by default, up to 120 s) and return its state and log; a job still running can be followed with `wait_for_job`.
+- **Claude Desktop** runs only local MCP servers; a bridge such as the third-party `mcp-remote` connects it to `/api/mcp` with the same header. **Claude.ai custom connectors** connect from Anthropic's cloud, so they need anpan-os reachable from the internet, and are not supported.
+- The endpoint is stateless and answers POST only (Streamable HTTP with JSON responses); a browser session is refused, only an API key works.
 
 ---
 

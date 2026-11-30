@@ -440,6 +440,15 @@ export async function updatableDir(name: string): Promise<string | null> {
   return null;
 }
 
+/**
+ * Bring a stack up from its compose file: start what is stopped, and create what `down`
+ * removed. `restart` cannot do the second, since it only restarts containers that exist.
+ */
+export async function runStart(ctx: JobContext, name: string, dir: string): Promise<void> {
+  ctx.step(`Starting ${name}`);
+  await composeUp(ctx, name, dir);
+}
+
 /** Pull a stack's images and recreate what changed. */
 export async function runUpdate(ctx: JobContext, name: string, dir: string): Promise<void> {
   ctx.step(`Pulling images for ${name}`);
