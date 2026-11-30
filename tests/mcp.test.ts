@@ -17,6 +17,7 @@ import { DockerClient } from "../src/lib/docker";
 import { ports as portProvider } from "../src/lib/providers/ports";
 import { TEST_JWT, extractCookie } from "./helpers";
 import { resultOf } from "../src/lib/mcp-tools";
+import { reservePaths } from "../src/lib/path-reservations";
 
 const app = createApp(TEST_JWT);
 const username = `mcp-${crypto.randomUUID().slice(0, 8)}`;
@@ -159,6 +160,29 @@ describe("start while the stack is being stopped", () => {
       const result = await callTool(keys.operate, "start_stack", { name: STACK, wait_seconds: 0 });
       expect(result.isError).toBe(true);
       expect(result.content[0]!.text).toContain("409");
+    } finally {
+      held.release();
+    }
+  });
+});
+
+describe("start while another app's restore holds its folder", () => {
+  test("is refused, naming the restore", async () => {
+    await mkdir(stackDir(STACK), { recursive: true });
+    await Bun.write(`${stackDir(STACK)}/docker-compose.yml`, "services:\n  web:\n    image: nginx\n");
+    const folder = `/tmp/anpan-mcp-test-${process.pid}`;
+    // Compose's resolved file says the stack mounts `folder`.
+    spies.push(spyOn(processRunner, "capture").mockResolvedValue({
+      code: 0, stdout: JSON.stringify({ services: { web: { volumes: [{ type: "bind", source: folder, target: "/data" }] } } }), stderr: "",
+    }));
+    const held = reservePaths("other-app", "restore", [folder]);
+    if (!held.ok) throw new Error("not reserved");
+    try {
+      const result = await callTool(keys.operate, "start_stack", { name: STACK, wait_seconds: 10 });
+      expect(result.isError).toBe(true);
+      const body = JSON.parse(result.content[0]!.text) as { job: { status: string; error: string } };
+      expect(body.job.status).toBe("failed");
+      expect(body.job.error).toContain("restore of other-app");
     } finally {
       held.release();
     }

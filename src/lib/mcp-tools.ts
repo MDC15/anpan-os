@@ -34,7 +34,7 @@ interface JobLike {
  * response that has not started within 60 seconds. A longer job is followed by calling
  * wait_for_job again.
  */
-const MAX_WAIT_SECONDS = 45;
+export const MAX_WAIT_SECONDS = 45;
 /** Log lines returned with a job. */
 const LOG_TAIL = 60;
 
@@ -347,7 +347,7 @@ const TOOLS: ToolSpec[] = [
       title: "Start a stack",
       description: "Bring a stack up from its compose file, as a job: starts stopped containers and creates ones that stop_stack removed.",
       inputSchema: { name: stackName, wait_seconds: waitSeconds },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     }, ({ name, wait_seconds }) => startJob(call, "POST", `/api/compose/stacks/${path(name)}/up`, undefined, wait_seconds)),
   },
   {

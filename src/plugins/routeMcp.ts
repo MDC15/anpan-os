@@ -1,7 +1,7 @@
 import { Elysia } from "elysia";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { authGuard } from "./authGuard";
-import { buildMcpServer, type ApiCall } from "../lib/mcp-tools";
+import { buildMcpServer, MAX_WAIT_SECONDS, type ApiCall } from "../lib/mcp-tools";
 
 /**
  * POST /api/mcp — the Model Context Protocol endpoint, for AI agents (Claude Code, and MCP
@@ -22,7 +22,7 @@ export function mcpPlugin(jwtSecret: string, dispatch: (request: Request) => Pro
   const version = process.env.APP_VERSION ?? "dev";
   return new Elysia({ prefix: "/api/mcp" })
     .use(authGuard(jwtSecret))
-    .post("/", async ({ request, apiKey, set }) => {
+    .post("/", async ({ request, apiKey, set, server }) => {
       if (!apiKey) {
         set.status = 401;
         set.headers["www-authenticate"] = 'Bearer realm="anpan-os"';
@@ -46,13 +46,18 @@ export function mcpPlugin(jwtSecret: string, dispatch: (request: Request) => Pro
         return { status: res.status, body: parsed };
       };
 
-      const server = buildMcpServer(apiKey.scope, version, call);
+      // The answer is sent only when the tool returns, and a job tool may wait for its job
+      // first. Bun closes a connection idle for 30 s (Elysia's default), which would cut off
+      // the longer waits: this request gets the longest wait plus room to answer.
+      server?.timeout(request, MAX_WAIT_SECONDS + 30);
+
+      const mcp = buildMcpServer(apiKey.scope, version, call);
       const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
       try {
-        await server.connect(transport);
+        await mcp.connect(transport);
         return await transport.handleRequest(request);
       } finally {
-        await server.close();
+        await mcp.close();
       }
     }, {
       // The transport reads the body itself.
