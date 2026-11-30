@@ -1,5 +1,29 @@
 # Roadmap
 
+## v0.14.2 — 2026-11-30
+
+AI agents can manage apps through anpan-os over the Model Context Protocol, with the API keys from v0.14.0.
+
+### New features
+- **An MCP server at `/api/mcp`.** Claude Code and other MCP clients connect with `Authorization: Bearer anpan_…` and get tools to list, inspect, install, update, start, stop, restart and delete stacks, read their logs, check ports and the system, and search and install from the App Store. Agents then go through anpan-os instead of running `docker compose` themselves, so its records stay true
+- **Tools follow the key's scope.** A `read` key gets the reading tools only, `operate` adds the tools that change stacks, and only a `full` key can delete one. Each tool calls the route it stands for with the agent's own key, so it is held to the same checks, job locks and audit log; files, Samba, shutdown, prune, backups and accounts have no tools
+- **Jobs are waited for.** Install, update and start tools wait for their job (25 s by default, at most 45 s, inside the 60 s Claude Code allows for an answer to begin) and return its state and log; a job still running is reported as running and followed with `wait_for_job`
+- **Start a stopped stack.** A new `POST /api/compose/stacks/:name/up` runs as a job. It is refused while the stack is being stopped or restarted, and while another app's restore is replacing a folder the stack mounts
+- **Connecting an agent** is explained on Account → API keys (a `claude mcp add` command and a `.mcp.json` entry) and in the README's new **MCP access** section
+
+### Upgrading
+- `sudo anpan-os --upgrade`, or **Update now** in the version dialog. No database migrations
+- Create a key on Account → API keys; a `read` key is enough to try it
+
+### Notes
+- Stateless Streamable HTTP with JSON responses, built on the official `@modelcontextprotocol/sdk`; GET and DELETE answer 405 and a browser session is refused
+- Claude Desktop and claude.ai custom connectors connect from Anthropic's cloud, so they cannot reach anpan-os on a LAN address; on the same network the third-party `mcp-remote` bridge works
+- Stop and restart now hold their stack while Compose runs, so a start cannot slip in between
+- Not yet tried with a live client outside the test suite
+- Test suite **684 → 699**
+
+---
+
 ## v0.14.1 — 2026-11-30
 
 Restart and Shut down say what happened, and the Backups page uses the whole window.
