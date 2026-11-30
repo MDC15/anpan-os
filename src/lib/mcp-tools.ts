@@ -28,8 +28,13 @@ interface JobLike {
   progress: { done: number; total: number } | null;
 }
 
-/** Longest wait a tool will make for a job before answering with its progress so far. */
-const MAX_WAIT_SECONDS = 120;
+/**
+ * Longest wait a tool will make for a job before answering with its progress so far. Under
+ * a minute: the answer is sent only when the tool returns, and Claude Code gives up on a
+ * response that has not started within 60 seconds. A longer job is followed by calling
+ * wait_for_job again.
+ */
+const MAX_WAIT_SECONDS = 45;
 /** Log lines returned with a job. */
 const LOG_TAIL = 60;
 
@@ -115,7 +120,7 @@ function sseData(text: string): unknown[] {
 }
 
 const stackName = z.string().min(1).max(64).describe("The stack's name (its Compose project name).");
-const waitSeconds = z.number().int().min(0).max(MAX_WAIT_SECONDS).default(60)
+const waitSeconds = z.number().int().min(0).max(MAX_WAIT_SECONDS).default(25)
   .describe(`How long to wait for the job before answering, in seconds (0 to ${MAX_WAIT_SECONDS}).`);
 const path = (s: string) => encodeURIComponent(s);
 
@@ -350,7 +355,8 @@ const TOOLS: ToolSpec[] = [
       title: "Restart a stack",
       description: "Restart a stack's existing containers. To bring back a stopped stack, use start_stack.",
       inputSchema: { name: stackName },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      // Not idempotent: a second call restarts the containers again, interrupting the app.
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     }, ({ name }) => relay(call, "POST", `/api/compose/stacks/${path(name)}/restart`)),
   },
   {

@@ -565,8 +565,9 @@ export function ApiKeysSection({ hidden }: { hidden: boolean }) {
               {`{\n  "mcpServers": {\n    "anpan": {\n      "type": "http",\n      "url": "${origin}/api/mcp",\n      "headers": { "Authorization": "Bearer \${ANPAN_API_KEY}" }\n    }\n  }\n}`}
             </pre>
             <p className="text-[11px] text-gray-500 leading-relaxed">
-              Claude Desktop runs only local MCP servers; a bridge such as the third-party{" "}
-              <code className="font-mono text-gray-400">mcp-remote</code> connects it to this address with the same header.
+              Claude Desktop's custom connectors connect from Anthropic's cloud, which cannot reach a LAN address.
+              On the same network, a local bridge such as the third-party{" "}
+              <code className="font-mono text-gray-400">mcp-remote</code> connects it here with the same header.
             </p>
           </div>
         </div>

@@ -52,6 +52,19 @@ function busy(set: { status?: number | string }, stack: string): { error: string
   return { error: `"${holder.title}" is still running for this stack`, job: holder };
 }
 
+/**
+ * Hold `stack` while a quick compose command (down, restart) runs, so that a job started
+ * meanwhile does not act on containers the command is changing: /up refuses while it is
+ * held, and a backup or restore skips it. 409 with the job when one already holds it.
+ */
+function holdForCommand(set: { status?: number | string }, stack: string): { ok: true; release: () => void } | { ok: false; error: string; job: JobSummary } {
+  // Any job on the stack stops it, as busy() does.
+  const held = jobs.hold(stack, "all");
+  if (held.ok) return held;
+  set.status = 409;
+  return { ok: false, error: `"${held.busyWith.title}" is still running for this stack`, job: held.busyWith };
+}
+
 function answer(
   set: { status?: number | string },
   started: ReturnType<typeof jobs.start>,
@@ -279,6 +292,8 @@ export function composePlugin(jwtSecret: string) {
       // while the folder was looked up is seen here.
       const holder = busy(set, params.name);
       if (holder) return holder;
+      // A down or restart still running would undo, or be undone by, this start.
+      if (jobs.heldByAction(params.name)) { set.status = 409; return { error: "The stack is being stopped or restarted: try again in a moment" }; }
       return answer(set, jobs.start(
         { kind: "start", title: `Start ${params.name}`, stack: params.name },
         ctx => runStart(ctx, params.name, dir),
@@ -292,11 +307,15 @@ export function composePlugin(jwtSecret: string) {
       if (!(await Bun.file(join(stackDir, COMPOSE_FILE)).exists())) { set.status = 404; return { ok: false, error: `Stack "${params.name}" is not managed by anpan-os` }; }
       // Checked after the await above, with none between it and the command: a job that
       // took the stack while the file was being checked is seen here.
-      const held = busy(set, params.name);
-      if (held) return { ok: false, ...held };
-      const result = await Bun.$`${composeCommand(docker!, params.name, stackDir)} down`.cwd(stackDir).nothrow().quiet();
-      if (result.exitCode !== 0) return { ok: false, error: result.stderr.toString() };
-      return { ok: true };
+      const held = holdForCommand(set, params.name);
+      if (!held.ok) return held;
+      try {
+        const result = await Bun.$`${composeCommand(docker!, params.name, stackDir)} down`.cwd(stackDir).nothrow().quiet();
+        if (result.exitCode !== 0) return { ok: false, error: result.stderr.toString() };
+        return { ok: true };
+      } finally {
+        held.release();
+      }
     })
 
     .post("/stacks/:name/restart", async ({ params, set }) => {
@@ -305,11 +324,15 @@ export function composePlugin(jwtSecret: string) {
       if (!(await Bun.file(join(stackDir, COMPOSE_FILE)).exists())) { set.status = 404; return { ok: false, error: `Stack "${params.name}" is not managed by anpan-os` }; }
       // Checked after the await above, with none between it and the command: a job that
       // took the stack while the file was being checked is seen here.
-      const held = busy(set, params.name);
-      if (held) return { ok: false, ...held };
-      const result = await Bun.$`${composeCommand(docker!, params.name, stackDir)} restart`.cwd(stackDir).nothrow().quiet();
-      if (result.exitCode !== 0) return { ok: false, error: result.stderr.toString() };
-      return { ok: true };
+      const held = holdForCommand(set, params.name);
+      if (!held.ok) return held;
+      try {
+        const result = await Bun.$`${composeCommand(docker!, params.name, stackDir)} restart`.cwd(stackDir).nothrow().quiet();
+        if (result.exitCode !== 0) return { ok: false, error: result.stderr.toString() };
+        return { ok: true };
+      } finally {
+        held.release();
+      }
     })
 
     .get("/stacks/:name/logs", async ({ params, set }) => {

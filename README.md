@@ -368,12 +368,12 @@ Or in a project's `.mcp.json`, keeping the key in an environment variable:
 | Tools | Scope needed |
 |---|---|
 | `list_stacks`, `get_stack`, `stack_logs`, `list_missing_stacks`, `system_status`, `list_ports`, `search_app_store`, `get_app_store_compose`, `get_job`, `wait_for_job` | `read` |
-| `install_stack`, `install_app_store_app`, `update_stack_file`, `update_stack_images`, `start_stack`, `stop_stack`, `restart_stack`, `cancel_job` | `operate` |
-| `delete_stack`, `forget_missing_stack` | `full` |
+| `install_stack`, `install_app_store_app`, `update_stack_file`, `update_stack_images`, `start_stack`, `stop_stack`, `restart_stack`, `cancel_job`, `forget_missing_stack` | `operate` |
+| `delete_stack` | `full` |
 
 - **Each tool calls the API route it stands for, with the agent's key.** A key gets only the tools its scope allows, and everything a tool does is held to the same checks, jobs and audit log as the route. Files, Samba, shutdown, prune, backups and accounts have no tools.
-- **Jobs are waited for.** Install, update and start tools wait for their job (60 s by default, up to 120 s) and return its state and log; a job still running can be followed with `wait_for_job`.
-- **Claude Desktop** runs only local MCP servers; a bridge such as the third-party `mcp-remote` connects it to `/api/mcp` with the same header. **Claude.ai custom connectors** connect from Anthropic's cloud, so they need anpan-os reachable from the internet, and are not supported.
+- **Jobs are waited for.** Install, update and start tools wait for their job (25 s by default, up to 45 s, inside the 60 s Claude Code allows for an answer to start) and return its state and log; a job still running is followed with `wait_for_job`.
+- **Claude Desktop and claude.ai custom connectors** connect from Anthropic's cloud, not from your computer, so they cannot reach anpan-os on a LAN address. For Claude Desktop on the same network, a local bridge such as the third-party `mcp-remote` connects to `/api/mcp` with the same header. A connector to an anpan-os reachable from the internet is untested.
 - The endpoint is stateless and answers POST only (Streamable HTTP with JSON responses); a browser session is refused, only an API key works.
 
 ---

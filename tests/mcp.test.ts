@@ -4,13 +4,13 @@
  */
 import { test, expect, describe, beforeAll, afterAll, beforeEach, afterEach, spyOn } from "bun:test";
 import { eq } from "drizzle-orm";
-import { rm } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { createApp } from "../src/app";
 import { db } from "../src/db/index";
 import { apiKeys, users } from "../src/db/schema";
 import { UserStore } from "../src/stores/user-store";
 import { StackStore } from "../src/stores/stack-store";
-import { processRunner } from "../src/lib/jobs";
+import { jobs, processRunner } from "../src/lib/jobs";
 import { stackDir } from "../src/lib/stack-ops";
 import { commands } from "../src/lib/commands";
 import { DockerClient } from "../src/lib/docker";
@@ -132,21 +132,35 @@ describe("tools by scope", () => {
 
   test("an operate key can change stacks but not delete them", async () => {
     const names = await toolNames(keys.operate);
-    for (const n of ["install_stack", "install_app_store_app", "start_stack", "stop_stack", "update_stack_images", "cancel_job"]) {
+    for (const n of ["install_stack", "install_app_store_app", "start_stack", "stop_stack", "update_stack_images", "cancel_job", "forget_missing_stack"]) {
       expect(names).toContain(n);
     }
     expect(names).not.toContain("delete_stack");
   });
 
-  test("a full key also gets delete_stack and forget_missing_stack", async () => {
-    const names = await toolNames(keys.full);
-    expect(names).toContain("delete_stack");
-    expect(names).toContain("forget_missing_stack");
+  test("a full key also gets delete_stack", async () => {
+    expect(await toolNames(keys.full)).toContain("delete_stack");
   });
 
   test("a tool outside the key's scope cannot be called", async () => {
     const result = await callTool(keys.read, "install_stack", { name: STACK, compose: "services: {}" });
     expect(result.isError).toBe(true);
+  });
+});
+
+describe("start while the stack is being stopped", () => {
+  test("is refused until the stop has finished", async () => {
+    await mkdir(stackDir(STACK), { recursive: true });
+    await Bun.write(`${stackDir(STACK)}/docker-compose.yml`, "services:\n  web:\n    image: nginx\n");
+    const held = jobs.hold(STACK, "all");
+    if (!held.ok) throw new Error("not held");
+    try {
+      const result = await callTool(keys.operate, "start_stack", { name: STACK, wait_seconds: 0 });
+      expect(result.isError).toBe(true);
+      expect(result.content[0]!.text).toContain("409");
+    } finally {
+      held.release();
+    }
   });
 });
 
@@ -179,7 +193,14 @@ describe("calling tools", () => {
     }
   });
 
+  /** The stack's compose file, so a start test does not rely on the install test running first. */
+  async function haveStack(): Promise<void> {
+    await mkdir(stackDir(STACK), { recursive: true });
+    await Bun.write(`${stackDir(STACK)}/docker-compose.yml`, "services:\n  web:\n    image: nginx\n");
+  }
+
   test("start_stack brings the stack up as a job", async () => {
+    await haveStack();
     const result = await callTool(keys.operate, "start_stack", { name: STACK, wait_seconds: 30 });
     expect(result.isError).toBeFalsy();
     const body = JSON.parse(result.content[0]!.text) as { job: { status: string; title: string } };
@@ -187,6 +208,7 @@ describe("calling tools", () => {
   });
 
   test("a job still running after the wait is reported as running, not as an error", async () => {
+    await haveStack();
     let release = () => {};
     const gate = new Promise<number>(r => { release = () => r(0); });
     spies.push(spyOn(processRunner, "run").mockImplementation(() => gate));

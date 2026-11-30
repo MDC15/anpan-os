@@ -349,9 +349,9 @@ export class JobManager {
    * made only before the action would leave a gap in which a backup could stop the app
    * and copy it while the action starts it again.
    */
-  hold(stack: string, waitFor: ReadonlySet<JobKind>): { ok: true; release: () => void } | { ok: false; busyWith: JobSummary } {
+  hold(stack: string, waitFor: ReadonlySet<JobKind> | "all"): { ok: true; release: () => void } | { ok: false; busyWith: JobSummary } {
     const busyWith = this.activeFor(stack);
-    if (busyWith && waitFor.has(busyWith.kind)) return { ok: false, busyWith };
+    if (busyWith && (waitFor === "all" || waitFor.has(busyWith.kind))) return { ok: false, busyWith };
     this.quick.set(stack, (this.quick.get(stack) ?? 0) + 1);
     let released = false;
     return {
@@ -363,6 +363,11 @@ export class JobManager {
         if (n > 0) this.quick.set(stack, n); else this.quick.delete(stack);
       },
     };
+  }
+
+  /** Whether a quick action (see {@link hold}) holds `stack` now. */
+  heldByAction(stack: string): boolean {
+    return this.quick.has(stack);
   }
 
   /** @internal Take `stack` for job `id`; false when another job, or a quick action, holds it. */
