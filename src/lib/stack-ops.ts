@@ -335,12 +335,7 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
       const conflicts = await findPortConflicts(publishedPorts(resolved), req.name);
       if (conflicts.length > 0) throw new JobError(`Port conflict: ${describeConflicts(conflicts)}`);
 
-      const reserved = reservePaths(req.name, mode, await bindSources(resolved));
-      if (!reserved.ok) {
-        const { stack, what, path } = reserved.conflict;
-        throw new JobError(`${path} is in use by a ${what} of ${stack}: try again when it has finished`);
-      }
-      releasePaths = reserved.release;
+      releasePaths = await holdBindPaths(req.name, mode, resolved);
     } catch (err) {
       if (previous) {
         if (previous.compose !== null) await Bun.write(composePath, previous.compose);
@@ -438,6 +433,35 @@ export async function updatableDir(name: string): Promise<string | null> {
   if (await Bun.file(join(stackDir(name), COMPOSE_FILE)).exists()) return stackDir(name);
   if (await Bun.file(join(CASAOS_APPS_DIR, name, COMPOSE_FILE)).exists()) return join(CASAOS_APPS_DIR, name);
   return null;
+}
+
+/**
+ * Bring a stack up from its compose file: start what is stopped, and create what `down`
+ * removed. `restart` cannot do the second, since it only restarts containers that exist.
+ */
+export async function runStart(ctx: JobContext, name: string, dir: string): Promise<void> {
+  ctx.step(`Starting ${name}`);
+  // The folders it mounts are held while it starts, as a deploy holds them: a restore of
+  // another app replacing one of them must not have this app mount it halfway through.
+  const release = await holdBindPaths(name, "start", await resolveConfig(ctx, name, dir));
+  try {
+    await composeUp(ctx, name, dir);
+  } finally {
+    release();
+  }
+}
+
+/**
+ * Reserve the host folders `resolved` bind-mounts for `stack` (see lib/path-reservations),
+ * returning the release; a JobError naming the job in the way when another stack holds one.
+ */
+async function holdBindPaths(stack: string, what: string, resolved: unknown): Promise<() => void> {
+  const reserved = reservePaths(stack, what, await bindSources(resolved));
+  if (!reserved.ok) {
+    const { stack: other, what: job, path } = reserved.conflict;
+    throw new JobError(`${path} is in use by a ${job} of ${other}: try again when it has finished`);
+  }
+  return reserved.release;
 }
 
 /** Pull a stack's images and recreate what changed. */

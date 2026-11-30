@@ -59,6 +59,13 @@ export const API_KEY_RULES: readonly ApiKeyRule[] = [
             "download one could sign in after it was revoked.",
   },
 
+  // ── Open to every key, narrowed further in ───────────────────────────────────
+  {
+    prefix: "/api/mcp", methods: "*", minScope: "read",
+    reason: "The MCP endpoint itself. Each tool calls the API with the same key, so the " +
+            "rules below decide which tools a key gets and what they may do.",
+  },
+
   // ── Exceptions carved out of the grants below ────────────────────────────────
   {
     prefix: "/api/files", methods: "*", minScope: "full",

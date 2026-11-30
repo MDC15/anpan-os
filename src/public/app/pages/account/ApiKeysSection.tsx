@@ -548,6 +548,27 @@ export function ApiKeysSection({ hidden }: { hidden: boolean }) {
                 /api/openapi.json
               </a>.
             </p>
+
+            {/* ── MCP ─────────────────────────────────────────────────── */}
+            <h3 className="text-xs font-semibold text-gray-300 pt-3">Connecting an AI agent (MCP)</h3>
+            <p className="text-[11px] text-gray-500">
+              Agents get tools to list, install, update, start, stop and remove apps, at{" "}
+              <code className="font-mono text-gray-400">/api/mcp</code>. Which tools a key gets follows its scope. In Claude Code:
+            </p>
+            <pre className="text-[11px] font-mono text-gray-300 bg-gray-950 border border-gray-800 rounded-lg px-3 py-2 overflow-x-auto whitespace-pre">
+              {`claude mcp add --transport http anpan ${origin}/api/mcp \\\n  --header "Authorization: Bearer $ANPAN_API_KEY"`}
+            </pre>
+            <p className="text-[11px] text-gray-500">
+              Or in a project's <code className="font-mono text-gray-400">.mcp.json</code>, with the key kept in an environment variable:
+            </p>
+            <pre className="text-[11px] font-mono text-gray-300 bg-gray-950 border border-gray-800 rounded-lg px-3 py-2 overflow-x-auto whitespace-pre">
+              {`{\n  "mcpServers": {\n    "anpan": {\n      "type": "http",\n      "url": "${origin}/api/mcp",\n      "headers": { "Authorization": "Bearer \${ANPAN_API_KEY}" }\n    }\n  }\n}`}
+            </pre>
+            <p className="text-[11px] text-gray-500 leading-relaxed">
+              Claude Desktop's custom connectors connect from Anthropic's cloud, which cannot reach a LAN address.
+              On the same network, a local bridge such as the third-party{" "}
+              <code className="font-mono text-gray-400">mcp-remote</code> connects it here with the same header.
+            </p>
           </div>
         </div>
       </div>

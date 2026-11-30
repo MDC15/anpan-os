@@ -8,7 +8,7 @@ import { StreamAggregator, drainStream } from "../lib/sse";
 import type { SSEMsg } from "../lib/sse";
 import { jobs, stackLogPath, type JobSummary } from "../lib/jobs";
 import {
-  checkInstall, checkRedeploy, runDeploy, runRepair, runUpdate, runUpdateAll, updatableDir,
+  checkInstall, checkRedeploy, runDeploy, runRepair, runStart, runUpdate, runUpdateAll, updatableDir,
   type DeployRequest,
 } from "../lib/stack-ops";
 import { DockerClient } from "../lib/docker";
@@ -50,6 +50,19 @@ function busy(set: { status?: number | string }, stack: string): { error: string
   if (!holder) return null;
   set.status = 409;
   return { error: `"${holder.title}" is still running for this stack`, job: holder };
+}
+
+/**
+ * Hold `stack` while a quick compose command (down, restart) runs, so that a job started
+ * meanwhile does not act on containers the command is changing: /up refuses while it is
+ * held, and a backup or restore skips it. 409 with the job when one already holds it.
+ */
+function holdForCommand(set: { status?: number | string }, stack: string): { ok: true; release: () => void } | { ok: false; error: string; job: JobSummary } {
+  // Any job on the stack stops it, as busy() does.
+  const held = jobs.hold(stack, "all");
+  if (held.ok) return held;
+  set.status = 409;
+  return { ok: false, error: `"${held.busyWith.title}" is still running for this stack`, job: held.busyWith };
 }
 
 function answer(
@@ -269,17 +282,40 @@ export function composePlugin(jwtSecret: string) {
     // stack's own file), so `down` stops the project an install started, whatever the
     // stack's .env says COMPOSE_PROJECT_NAME is. Stopping or restarting a stack a job is
     // working on is refused with that job, as every other stack-changing route is.
+    // Up from the compose file: what `down` removed is created again. A job, like update:
+    // creating containers can mean pulling images first.
+    .post("/stacks/:name/up", async ({ params, set }) => {
+      if (!STACK_NAME_RE.test(params.name)) { set.status = 422; return { error: "Invalid stack name" }; }
+      const dir = await updatableDir(params.name);
+      if (!dir) { set.status = 404; return { error: "No compose file found for this stack" }; }
+      // After the await, with none between it and the start: a job that took the stack
+      // while the folder was looked up is seen here.
+      const holder = busy(set, params.name);
+      if (holder) return holder;
+      // A down or restart still running would undo, or be undone by, this start.
+      if (jobs.heldByAction(params.name)) { set.status = 409; return { error: "The stack is being stopped or restarted: try again in a moment" }; }
+      return answer(set, jobs.start(
+        { kind: "start", title: `Start ${params.name}`, stack: params.name },
+        ctx => runStart(ctx, params.name, dir),
+      ));
+    }, {
+      detail: { summary: "Bring a stack up from its compose file, after down (starts a job)" },
+    })
     .post("/stacks/:name/down", async ({ params, set }) => {
       if (!STACK_NAME_RE.test(params.name)) { set.status = 422; return { ok: false, error: "Invalid stack name" }; }
       const stackDir = join(config.composeFolder, params.name);
       if (!(await Bun.file(join(stackDir, COMPOSE_FILE)).exists())) { set.status = 404; return { ok: false, error: `Stack "${params.name}" is not managed by anpan-os` }; }
       // Checked after the await above, with none between it and the command: a job that
       // took the stack while the file was being checked is seen here.
-      const held = busy(set, params.name);
-      if (held) return { ok: false, ...held };
-      const result = await Bun.$`${composeCommand(docker!, params.name, stackDir)} down`.cwd(stackDir).nothrow().quiet();
-      if (result.exitCode !== 0) return { ok: false, error: result.stderr.toString() };
-      return { ok: true };
+      const held = holdForCommand(set, params.name);
+      if (!held.ok) return held;
+      try {
+        const result = await Bun.$`${composeCommand(docker!, params.name, stackDir)} down`.cwd(stackDir).nothrow().quiet();
+        if (result.exitCode !== 0) return { ok: false, error: result.stderr.toString() };
+        return { ok: true };
+      } finally {
+        held.release();
+      }
     })
 
     .post("/stacks/:name/restart", async ({ params, set }) => {
@@ -288,11 +324,15 @@ export function composePlugin(jwtSecret: string) {
       if (!(await Bun.file(join(stackDir, COMPOSE_FILE)).exists())) { set.status = 404; return { ok: false, error: `Stack "${params.name}" is not managed by anpan-os` }; }
       // Checked after the await above, with none between it and the command: a job that
       // took the stack while the file was being checked is seen here.
-      const held = busy(set, params.name);
-      if (held) return { ok: false, ...held };
-      const result = await Bun.$`${composeCommand(docker!, params.name, stackDir)} restart`.cwd(stackDir).nothrow().quiet();
-      if (result.exitCode !== 0) return { ok: false, error: result.stderr.toString() };
-      return { ok: true };
+      const held = holdForCommand(set, params.name);
+      if (!held.ok) return held;
+      try {
+        const result = await Bun.$`${composeCommand(docker!, params.name, stackDir)} restart`.cwd(stackDir).nothrow().quiet();
+        if (result.exitCode !== 0) return { ok: false, error: result.stderr.toString() };
+        return { ok: true };
+      } finally {
+        held.release();
+      }
     })
 
     .get("/stacks/:name/logs", async ({ params, set }) => {

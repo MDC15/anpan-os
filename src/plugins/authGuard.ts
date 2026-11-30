@@ -66,7 +66,9 @@ export function authGuard(jwtSecret: string) {
         await noteApiKeyUse(key.id, connectionAddress(server, request));
         // Writes only: reads would drown the log, and a write is what someone later asks
         // "which agent did that?" about.
-        if (!isRead) console.log(`[api-key] ${key.name} (${key.id}) ${method} ${path}`);
+        // Not the MCP endpoint's own POSTs, one per tool listing and call: each tool's write
+        // reaches the route it calls, and is logged there under the same key.
+        if (!isRead && path !== "/api/mcp") console.log(`[api-key] ${key.name} (${key.id}) ${method} ${path}`);
 
         const apiKey: ApiKeyIdentity = { id: key.id, name: key.name, scope: key.scope as ApiKeyScope };
         return { user: { sub: String(user.id), username: user.username }, apiKey };
