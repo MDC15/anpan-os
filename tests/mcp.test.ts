@@ -16,6 +16,7 @@ import { commands } from "../src/lib/commands";
 import { DockerClient } from "../src/lib/docker";
 import { ports as portProvider } from "../src/lib/providers/ports";
 import { TEST_JWT, extractCookie } from "./helpers";
+import { resultOf } from "../src/lib/mcp-tools";
 
 const app = createApp(TEST_JWT);
 const username = `mcp-${crypto.randomUUID().slice(0, 8)}`;
@@ -165,6 +166,15 @@ describe("start while the stack is being stopped", () => {
 });
 
 describe("calling tools", () => {
+  test("a command that fails behind a success status is a tool error", () => {
+    // down and restart answer 200 with { ok: false } when Compose exits non-zero.
+    const failedCommand = resultOf(200, { ok: false, error: "no such service" });
+    expect(failedCommand.isError).toBe(true);
+    expect((failedCommand.content[0] as { text: string }).text).toBe("HTTP 200: no such service");
+    expect(resultOf(200, { ok: true }).isError).toBeFalsy();
+    expect(resultOf(422, { error: "Invalid stack name" }).isError).toBe(true);
+  });
+
   test("a refusal from the API comes back as a tool error naming its status", async () => {
     const result = await callTool(keys.read, "get_job", { id: "no-such-job" });
     expect(result.isError).toBe(true);

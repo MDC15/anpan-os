@@ -61,7 +61,17 @@ function failed(status: number, body: unknown): CallToolResult {
 /** Call `method path`, and answer with `shape(body)` on success or the error on failure. */
 async function relay(call: ApiCall, method: string, path: string, body?: unknown, shape: (b: unknown) => unknown = b => b): Promise<CallToolResult> {
   const res = await call(method, path, body);
-  return res.status < 400 ? ok(shape(res.body)) : failed(res.status, res.body);
+  return resultOf(res.status, res.body, shape);
+}
+
+/**
+ * A route's answer as a tool result: an error for a failure status, and for a success
+ * status carrying `ok: false` too (down and restart answer so when Compose exits non-zero).
+ */
+export function resultOf(status: number, body: unknown, shape: (b: unknown) => unknown = b => b): CallToolResult {
+  if (status >= 400) return failed(status, body);
+  if (typeof body === "object" && body !== null && (body as { ok?: unknown }).ok === false) return failed(status, body);
+  return ok(shape(body));
 }
 
 /** A job's state and the end of its log. */
