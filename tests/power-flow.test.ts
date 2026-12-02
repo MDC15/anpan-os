@@ -60,6 +60,12 @@ describe("shutdown", () => {
   });
 });
 
+test("the service starting again during a shutdown does not reload the page", async () => {
+  const r = await follow("shutdown", ["a", "b", null, null, null]);
+  expect(r.steps).toEqual(["stopping", "offline"]);
+  expect(r.reloads).toBe(0);
+});
+
 describe("restart", () => {
   test("waits for the server to go, then for it to come back, then reloads once", async () => {
     const r = await follow("restart", ["a", "a", null, null, null, null, "b"]);
@@ -79,10 +85,10 @@ describe("restart", () => {
     expect(r.reloads).toBe(1);
   });
 
-  test("without the old server's id, having been gone is the sign", async () => {
+  test("a failed check before the command does not stop it being followed", async () => {
     const r = await follow("restart", [null, "a", "a", null, null, null, "b"]);
     expect(r.steps).toEqual(["stopping", "waiting", "reloading"]);
-    expect(r.reloads).toBe(1);
+    expect(r.commands).toBe(1);
   });
 });
 
@@ -125,9 +131,10 @@ describe("a command that was refused or lost", () => {
     expect(r.last).toEqual({ phase: "error", reason: expect.stringContaining("Connection reset") });
   });
 
-  test("a server out of reach all along is an error, not a machine that shut down", async () => {
-    const r = await follow("shutdown", [null], { command: { kind: "lost", reason: "Failed to fetch" } });
+  test("a server out of reach is sent nothing, and not taken for a machine that shut down", async () => {
+    const r = await follow("shutdown", [null]);
     expect(r.steps).toEqual(["stopping", "error"]);
+    expect(r.commands).toBe(0);
   });
 });
 

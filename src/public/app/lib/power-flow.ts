@@ -123,16 +123,19 @@ export async function runPowerFlow(action: PowerAction, signal: AbortSignal, dep
   } = deps;
 
   onStatus({ phase: "stopping", slow: false });
-  const before = await probe(signal);
+  // Reach the server first: its id is what a restart is recognised by, and a command sent
+  // while it is out of reach could not be told from one that worked.
+  let before = await probe(signal);
+  for (let tries = 1; before === null && tries < DOWN_AFTER && !signal.aborted; tries++) {
+    await sleep(POLL_MS, signal);
+    before = await probe(signal);
+  }
   if (signal.aborted) return;
+  if (before === null) return onStatus({ phase: "error", reason: "The server cannot be reached, so nothing was sent to it." });
 
   const command = await sendCommand(action);
   if (signal.aborted) return;
   if (command.kind === "refused") return onStatus({ phase: "error", reason: command.reason });
-  // Out of reach before and after: the command never got there, whatever the probes say next.
-  if (command.kind === "lost" && before === null) {
-    return onStatus({ phase: "error", reason: `The server could not be reached (${command.reason})` });
-  }
 
   const sentAt = now();
   let downSince: number | null = null;  // set once the server counts as gone
@@ -152,9 +155,9 @@ export async function runPowerFlow(action: PowerAction, signal: AbortSignal, dep
       }
     } else {
       failures = 0;
-      // A new process: the machine restarted, perhaps too fast to be seen going down. Where
-      // the old one's id is unknown, having been gone is the sign.
-      if (before === null ? downSince !== null : seen !== before) {
+      // A new process: the machine restarted, perhaps too fast to be seen going down. During
+      // a shutdown it is only the service starting again, and the machine is still going.
+      if (action === "restart" && seen !== before) {
         onStatus({ phase: "reloading" });
         return reload();
       }
