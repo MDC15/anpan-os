@@ -1,5 +1,26 @@
 # Roadmap
 
+## v0.14.3 — 2026-12-02
+
+Restart and Shut down now show what the machine is doing, from the click until it is back or off.
+
+### New features
+- **A dialog follows a restart to its end.** It waits until the server can no longer be reached, then until it is back online, and reloads the page by itself
+- **A dialog follows a shutdown too.** Once the server can no longer be reached, it says the tab can be closed
+- **It says when something is wrong.** A refused command shows the reason. A machine that accepts the command but is still running a minute later is reported, with `systemctl list-jobs` as the place to look, and a restart that takes over five minutes says so. In each case the dialog can be closed; otherwise it stays over the page, also when you press Back
+
+### Upgrading
+- `sudo anpan-os --upgrade`, or **Update now** in the version dialog. No database migrations
+- Reload any tab that was open during the upgrade to get the new dialog
+
+### Notes
+- `/api/health` now also returns `instance`, a random id for each run of the server. The page reloads only when a different run answers, so a short network drop is not taken for a restart
+- If the connection drops before the server answers the command, the dialog keeps watching, since the machine may still be going down
+- Tried in Chrome against a stand-in server, not yet with a real restart or shutdown
+- Test suite **699 → 718**
+
+---
+
 ## v0.14.2 — 2026-11-30
 
 AI agents can manage apps through anpan-os over the Model Context Protocol, with the API keys from v0.14.0.
