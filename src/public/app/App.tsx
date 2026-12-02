@@ -9,11 +9,17 @@ import { useAuthStore }     from "./stores/authStore";
 import { useSystemStore }   from "./stores/systemStore";
 import { useJobsStore }     from "./stores/jobsStore";
 import { ToastContainer }   from "./components/Toast";
+import { PowerDialog }      from "./components/PowerDialog";
 import { AppStorePage }     from "./pages/store/AppStorePage";
 import { AccountPage }      from "./pages/AccountPage";
 import { BackupsPage }      from "./pages/BackupsPage";
 
+/** The app: the current page, and over any of them a restart or shutdown in progress. */
 export function App() {
+  return <><CurrentPage /><PowerDialog /></>;
+}
+
+function CurrentPage() {
   const { view, checkAuth, login, afterSetup } = useAuthStore();
   const { path, navigate } = useRouter();
   const prevViewRef = useRef<string>("");

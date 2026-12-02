@@ -18,6 +18,9 @@ import { mcpPlugin }        from "./plugins/routeMcp";
 import { apiKeysPlugin }    from "./plugins/routeApiKeys";
 import { openapiPlugin }    from "./plugins/openapi";
 
+/** This server process: random, new on every start, and says nothing else about it. */
+const INSTANCE_ID = crypto.randomUUID();
+
 function errorPage(title: string, detail: string, stack?: string): Response {
   const rows = stack
     ? stack.split("\n").map(l => `<tr><td>${l.replace(/</g, "&lt;")}</td></tr>`).join("")
@@ -112,7 +115,9 @@ export function createApp(jwtSecret: string) {
     .use(apiKeysPlugin(jwtSecret))
     // GET /api/openapi.json -- the spec for API-key clients; see plugins/openapi.ts.
     .use(openapiPlugin(jwtSecret))
-    .get("/api/health", () => ({ status: "ok" }))
+    // `instance` tells one server process from the next, so a page waiting out a restart can
+    // tell the machine that came back from the one that has not gone down yet.
+    .get("/api/health", () => ({ status: "ok", instance: INSTANCE_ID }))
     // The SPA's catch-all GET /* would otherwise answer an unknown API path with the app's
     // HTML and a 200, so a client calling a removed endpoint got a page instead of an error.
     // A static Response, not a function: the SPA bundle lives in Bun.serve's native route
