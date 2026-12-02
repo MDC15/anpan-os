@@ -1,6 +1,5 @@
 import { useState, useRef, useEffect } from "react";
 import { Menu, X, LayoutGrid, FolderOpen, Activity, Network, RotateCcw, PowerOff, ShoppingBag, HardDrive, Archive, UserRound, LogOut, ChevronDown } from "lucide-react";
-import { api } from "../../lib/api";
 import { DoctorDialog }   from "../../components/DoctorDialog";
 import { DiskCleanupDialog } from "../../components/DiskCleanupDialog";
 import { VersionDialog }  from "../../components/VersionDialog";
@@ -11,8 +10,9 @@ import { AnchoredMenu }   from "../../components/AnchoredMenu";
 import { signOut }        from "../../lib/sign-out";
 import { TARGET }         from "../account/styles";
 import { useSystemStore } from "../../stores/systemStore";
-import { useToastStore } from "../../stores/toastStore";
 import { useAuthStore } from "../../stores/authStore";
+import { usePowerStore } from "../../stores/powerStore";
+import type { PowerAction } from "../../lib/power-flow";
 import { UpdatesMenu } from "./UpdatesMenu";
 import { JobsMenu } from "./JobsMenu";
 
@@ -72,7 +72,7 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
   const [cleanupOpen, setCleanupOpen]       = useState(false);
   const [portsOpen,  setPortsOpen]          = useState(false);
   const [versionOpen, setVersionOpen]       = useState(false);
-  const [confirm, setConfirm]       = useState<"restart" | "shutdown" | null>(null);
+  const [confirm, setConfirm]       = useState<PowerAction | null>(null);
   const [userMenuOpen, setUserMenuOpen]     = useState(false);
   const btnRef  = useRef<HTMLButtonElement>(null);
   const userBtnRef = useRef<HTMLButtonElement>(null);
@@ -87,7 +87,7 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
   };
 
   /** The menu item: close the menu and ask, in the standard confirm dialog. */
-  const askPower = (action: "restart" | "shutdown") => {
+  const askPower = (action: PowerAction) => {
     // The dialog gives focus back to whatever had it when it opened. That is the menu
     // item, which closing the menu removes; focus would then fall to the page. The Menu
     // button stays, so it takes focus first and gets it back after Cancel or Escape.
@@ -96,29 +96,10 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
     setConfirm(action);
   };
 
-  /**
-   * Confirmed: ask the server, and say what happened either way. The client returns a
-   * refusal as a value rather than throwing, and it used to be dropped, so a machine that
-   * would not restart looked like a button that did nothing.
-   */
-  const runPower = async (action: "restart" | "shutdown") => {
+  /** Confirmed: the PowerDialog at the root of the app takes it from here. */
+  const startPower = (action: PowerAction) => {
     setConfirm(null);
-    const toast = useToastStore.getState().push;
-    try {
-      const { error } = action === "restart"
-        ? await api.api.system.restart.post()
-        : await api.api.system.shutdown.post();
-      if (error) {
-        const reason = (error.value as { error?: string } | null)?.error ?? `HTTP ${error.status}`;
-        toast(`Could not ${action === "restart" ? "restart" : "shut down"}: ${reason}`, "error");
-        return;
-      }
-      toast(action === "restart"
-        ? "Restarting the machine: this page comes back when it does"
-        : "Shutting down the machine", "success");
-    } catch (e) {
-      toast(`Could not ${action === "restart" ? "restart" : "shut down"}: ${e instanceof Error ? e.message : String(e)}`, "error");
-    }
+    usePowerStore.getState().start(action);
   };
 
   // Close on outside click
@@ -342,7 +323,7 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
         : "Every app stops while the machine restarts, and anpan-os comes back with it."}
       confirmLabel={confirm === "shutdown" ? "Shut down" : "Restart"}
       danger
-      onConfirm={() => { if (confirm) void runPower(confirm); }}
+      onConfirm={() => { if (confirm) startPower(confirm); }}
       onCancel={() => setConfirm(null)}
     />
     <DiskCleanupDialog open={cleanupOpen} onClose={() => setCleanupOpen(false)} />
