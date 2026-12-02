@@ -126,9 +126,18 @@ describe("a command that was refused or lost", () => {
     expect(r.steps).toEqual(["stopping", "waiting", "reloading"]);
   });
 
-  test("a lost command on a server that stays up is an error", async () => {
-    const r = await follow("shutdown", ["a"], { command: { kind: "lost", reason: "Connection reset" } });
-    expect(r.last).toEqual({ phase: "error", reason: expect.stringContaining("Connection reset") });
+  test("a lost answer is still followed while the server takes its time to stop", async () => {
+    const r = await follow("restart", ["a", ...Array<string>(30).fill("a"), null, null, null, "b"], { command: { kind: "lost", reason: "Connection reset" } });
+    expect(r.steps).toEqual(["stopping", "waiting", "reloading"]);
+    expect(r.reloads).toBe(1);
+  });
+
+  test("a lost answer from a server that stays up is reported as one, not as accepted", async () => {
+    const r = await follow("shutdown", ["a"], {
+      command: { kind: "lost", reason: "Connection reset" },
+      stopWhen: s => s.phase === "stopping" && s.slow,
+    });
+    expect(r.last).toEqual({ phase: "stopping", slow: true, answered: false });
   });
 
   test("a server out of reach is sent nothing, and not taken for a machine that shut down", async () => {

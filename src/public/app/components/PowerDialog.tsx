@@ -48,7 +48,12 @@ function Progress({ action, status }: { action: PowerAction; status: PowerStatus
           <Step icon={busy} title={action === "shutdown" ? "Shutting down…" : "Restarting…"}>
             Waiting until the server can no longer be reached.
           </Step>
-          {status.slow && (
+          {status.slow && !status.answered && (
+            <Step icon={warning} title="The machine is still running">
+              The connection dropped before the server answered, so the request may not have reached it. You can close this and try again.
+            </Step>
+          )}
+          {status.slow && status.answered && (
             <Step icon={warning} title="The machine is still running">
               It accepted the command over a minute ago. A service may be slow to stop:{" "}
               <code className="font-mono text-gray-300">systemctl list-jobs</code> on the machine shows what it is waiting for.

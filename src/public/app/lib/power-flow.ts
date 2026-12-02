@@ -12,9 +12,12 @@ import { api } from "./api";
 
 export type PowerAction = "restart" | "shutdown";
 
-/** Where a restart or shutdown stands. `slow`: longer than it should take; still watching. */
+/**
+ * Where a restart or shutdown stands. `slow`: longer than it should take; still watching.
+ * `answered`: whether the server said yes, or its answer was lost and it may never have heard.
+ */
 export type PowerStatus =
-  | { phase: "stopping"; slow: boolean }
+  | { phase: "stopping"; slow: boolean; answered: boolean }
   | { phase: "offline" }
   | { phase: "waiting"; slow: boolean }
   | { phase: "reloading" }
@@ -43,9 +46,7 @@ const PROBE_TIMEOUT_MS = 2000;
 const COMMAND_TIMEOUT_MS = 15_000;
 /** Failed probes in a row before the server counts as gone. */
 const DOWN_AFTER = 3;
-/** Answers in a row, after a lost command, before it counts as never having arrived. */
-const UP_AFTER_LOST = 5;
-/** A machine still up this long after accepting the command is worth a word. */
+/** A machine still up this long after the command is worth a word. */
 export const STOP_SLOW_MS = 60_000;
 /** The same for one that has not come back. */
 export const START_SLOW_MS = 5 * 60_000;
@@ -122,7 +123,7 @@ export async function runPowerFlow(action: PowerAction, signal: AbortSignal, dep
     now    = Date.now,
   } = deps;
 
-  onStatus({ phase: "stopping", slow: false });
+  onStatus({ phase: "stopping", slow: false, answered: true });
   // Reach the server first: its id is what a restart is recognised by, and a command sent
   // while it is out of reach could not be told from one that worked.
   let before = await probe(signal);
@@ -140,7 +141,6 @@ export async function runPowerFlow(action: PowerAction, signal: AbortSignal, dep
   const sentAt = now();
   let downSince: number | null = null;  // set once the server counts as gone
   let failures = 0;
-  let answersAfterLost = 0;
 
   for (; !signal.aborted; await sleep(POLL_MS, signal)) {
     const seen = await probe(signal);
@@ -148,7 +148,6 @@ export async function runPowerFlow(action: PowerAction, signal: AbortSignal, dep
 
     if (seen === null) {
       failures++;
-      answersAfterLost = 0;
       if (downSince === null && failures >= DOWN_AFTER) {
         if (action === "shutdown") return onStatus({ phase: "offline" });
         downSince = now();
@@ -163,13 +162,10 @@ export async function runPowerFlow(action: PowerAction, signal: AbortSignal, dep
       }
       // The same process: it never went down, the network did.
       downSince = null;
-      if (command.kind === "lost" && ++answersAfterLost >= UP_AFTER_LOST) {
-        return onStatus({ phase: "error", reason: `The server is still running and did not answer the request (${command.reason})` });
-      }
     }
 
     onStatus(downSince === null
-      ? { phase: "stopping", slow: now() - sentAt >= STOP_SLOW_MS }
+      ? { phase: "stopping", slow: now() - sentAt >= STOP_SLOW_MS, answered: command.kind === "ok" }
       : { phase: "waiting",  slow: now() - downSince >= START_SLOW_MS });
   }
 }
