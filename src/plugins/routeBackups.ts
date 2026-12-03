@@ -12,6 +12,7 @@ import {
 } from "../lib/backups";
 import { abandonUpload, checkChunkQuery, receiveChunk } from "../lib/chunked-upload";
 import { restorePending } from "../lib/pending-restore";
+import { INSTANCE_ID } from "../lib/instance";
 import { selfRestart } from "../lib/self-restart";
 import { service } from "../lib/providers";
 
@@ -217,7 +218,7 @@ export function backupsPlugin(jwtSecret: string) {
       // Asked for, not confirmed: the answer has to be sent before the process stops. The
       // page then waits for a new process and reloads, or shows why there is none.
       if (restart) void selfRestart.request(restart);
-      return { ok: true, requested: restart !== null };
+      return { ok: true, requested: restart !== null, instance: INSTANCE_ID };
     }, {
       detail: { summary: "Restart anpan-os to apply a staged system restore" },
     })

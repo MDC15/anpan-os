@@ -8,6 +8,7 @@ import {
 import { bins, commands } from "../lib/commands";
 import { envConfig } from "../env-config";
 import { listDrives } from "../lib/drives";
+import { INSTANCE_ID } from "../lib/instance";
 import { selfRestart } from "../lib/self-restart";
 import { terminalUnavailable } from "../lib/terminals";
 import { hasPowerCommand, runPowerCommand, spawnPower } from "../lib/power";
@@ -137,7 +138,9 @@ export function systemPlugin(jwtSecret: string) {
  * failures to HTTP statuses. The update lock is held across the download and the replace,
  * so neither a second click nor a CLI upgrade in another process can interleave with it.
  */
-async function runUpdate(set: { status?: number | string }): Promise<Record<string, unknown>> {
+async function runUpdate(
+  set: { status?: number | string },
+): Promise<{ ok: true; restarted: boolean; instance: string } | { error: string }> {
   try {
     await withUpdateLock(async () => {
       const release = await fetchLatestRelease();
@@ -150,7 +153,8 @@ async function runUpdate(set: { status?: number | string }): Promise<Record<stri
 
   const restart = service.restartSelfCommand();
   if (restart) void selfRestart.request(restart);
-  return { ok: true, restarted: restart !== null };
+  // Which process this was, for the page to know the next one by.
+  return { ok: true, restarted: restart !== null, instance: INSTANCE_ID };
 }
 
 // ─── Power control ───────────────────────────────────────────────────────────

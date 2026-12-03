@@ -8,7 +8,6 @@ import { BackupListSection } from "./backups/BackupListSection";
 import type { BackupsListing } from "./backups/types";
 import { JobView } from "../components/JobView";
 import { api } from "../lib/api";
-import { probeServer } from "../lib/power-flow";
 import { reloadAfterRestart } from "../lib/service-restart";
 import { useRouter } from "../router";
 import { useJobsStore, readStartAnswer, type JobKind } from "../stores/jobsStore";
@@ -85,14 +84,6 @@ export function BackupsPage({ onNavigate }: { onNavigate: (path: string) => void
 
   const applyRestore = async () => {
     setRestarting(true);
-    // Which process this is, to know the new one by.
-    const before = await probeServer(pageAbort.current.signal);
-    if (pageAbort.current.signal.aborted) return;
-    if (before === null) {
-      setRestarting(false);
-      useToastStore.getState().push("The server cannot be reached, so nothing was sent to it", "error");
-      return;
-    }
     let answer: Awaited<ReturnType<typeof api.api.backups["apply-restore"]["post"]>>;
     try {
       answer = await api.api.backups["apply-restore"].post();
@@ -109,12 +100,13 @@ export function BackupsPage({ onNavigate }: { onNavigate: (path: string) => void
       useToastStore.getState().push((error.value as { error?: string } | null)?.error ?? "Could not restart", "error");
       return;
     }
-    if (!(data as { requested?: boolean }).requested) {
+    const { requested, instance } = data as { requested: boolean; instance: string };
+    if (!requested) {
       setRestarting(false);
       useToastStore.getState().push("Restart anpan-os yourself to apply the restore: it is not running as the installed service", "error");
       return;
     }
-    const problem = await reloadAfterRestart(before, pageAbort.current.signal);
+    const problem = await reloadAfterRestart(instance, pageAbort.current.signal);
     // Reloading, or the user left the page: nothing more to say.
     if (problem === null) return;
     setRestarting(false);

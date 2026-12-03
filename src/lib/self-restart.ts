@@ -15,6 +15,8 @@ const ANSWER_FIRST_MS = 250;
 
 export class SelfRestart {
   private refusal: string | null = null;
+  /** Counts requests: an earlier one's late refusal is not the latest one's. */
+  private latest = 0;
 
   /** `spawn` is public so the test preload can replace it: no test may restart a service. */
   constructor(public spawn: PowerSpawner, private readonly delayMs: number = ANSWER_FIRST_MS) {}
@@ -27,17 +29,21 @@ export class SelfRestart {
    * result is for tests; in a restart that works, this process is gone before there is one.
    */
   async request(argv: string[]): Promise<void> {
+    const mine = ++this.latest;
     this.refusal = null;
     console.log(`[restart] requested: ${argv.join(" ")}`);
     await Bun.sleep(this.delayMs);
+    let refusal: string | null = null;
     try {
       const result = await runPowerCommand(argv, this.spawn);
-      if (!result.ok) this.refusal = result.error;
+      if (!result.ok) refusal = result.error;
     } catch (e) {
       // Such as a command that is not installed.
-      this.refusal = `${argv.join(" ")} could not be run: ${e instanceof Error ? e.message : String(e)}`;
+      refusal = `${argv.join(" ")} could not be run: ${e instanceof Error ? e.message : String(e)}`;
     }
-    if (this.refusal) console.error(`[restart] ${this.refusal}`);
+    if (refusal === null) return;
+    console.error(`[restart] ${refusal}`);
+    if (mine === this.latest) this.refusal = refusal;
   }
 }
 

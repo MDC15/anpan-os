@@ -35,7 +35,8 @@ async function askFailure(signal: AbortSignal): Promise<string | null> {
 }
 
 /**
- * Reload the page once a server process other than `before` answers. Returns null then, or
+ * Reload the page once a server process other than `before`, the one that was asked to
+ * restart and said so in its answer, is there. Returns null then, or
  * when `signal` aborts, and otherwise why it has not happened.
  */
 export async function reloadAfterRestart(

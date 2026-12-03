@@ -48,6 +48,18 @@ describe("SelfRestart", () => {
     expect(restart.failure).toBeNull();
   });
 
+  test("an earlier request's late refusal does not count for the latest one", async () => {
+    const slow = Promise.withResolvers<number>();
+    const answers = [{ ...ended(1, "too late"), exited: slow.promise }, ended(0)];
+    const restart = new SelfRestart(() => answers.shift()!, 0);
+    const first = restart.request(["a"]);
+    await Bun.sleep(5);
+    await restart.request(["b"]);
+    slow.resolve(1);
+    await first;
+    expect(restart.failure).toBeNull();
+  });
+
   test("a command that cannot be started is a refusal too, not an unhandled error", async () => {
     const restart = new SelfRestart(spawnPower, 0);
     await restart.request(["/nonexistent/systemctl"]);
@@ -78,12 +90,15 @@ describe("GET /api/system/restart-failure", () => {
     expect((await get({})).status).toBe(401);
     expect(await (await get({ cookie })).json()).toEqual({ failure: null });
     const spawn = selfRestart.spawn;
-    selfRestart.spawn = () => ended(1, "Access denied");
-    await selfRestart.request(["systemctl", "restart", "anpan-os"]);
-    expect(await (await get({ cookie })).json()).toEqual({ failure: "systemctl restart anpan-os refused: Access denied" });
-    selfRestart.spawn = () => ended(0);
-    await selfRestart.request(["systemctl", "restart", "anpan-os"]);
-    selfRestart.spawn = spawn;
+    try {
+      selfRestart.spawn = () => ended(1, "Access denied");
+      await selfRestart.request(["systemctl", "restart", "anpan-os"]);
+      expect(await (await get({ cookie })).json()).toEqual({ failure: "systemctl restart anpan-os refused: Access denied" });
+    } finally {
+      selfRestart.spawn = () => ended(0);
+      await selfRestart.request(["systemctl", "restart", "anpan-os"]);   // forgets the failure
+      selfRestart.spawn = spawn;
+    }
   });
 });
 

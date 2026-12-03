@@ -17,10 +17,8 @@ import { backupsPlugin }    from "./plugins/routeBackups";
 import { mcpPlugin }        from "./plugins/routeMcp";
 import { apiKeysPlugin }    from "./plugins/routeApiKeys";
 import { terminalPlugin }   from "./plugins/routeTerminal";
+import { INSTANCE_ID }      from "./lib/instance";
 import { openapiPlugin }    from "./plugins/openapi";
-
-/** This server process: random, new on every start, and says nothing else about it. */
-const INSTANCE_ID = crypto.randomUUID();
 
 function errorPage(title: string, detail: string, stack?: string): Response {
   const rows = stack
@@ -118,8 +116,7 @@ export function createApp(jwtSecret: string) {
     .use(terminalPlugin(jwtSecret))
     // GET /api/openapi.json -- the spec for API-key clients; see plugins/openapi.ts.
     .use(openapiPlugin(jwtSecret))
-    // `instance` tells one server process from the next, so a page waiting out a restart can
-    // tell the machine that came back from the one that has not gone down yet.
+    // `instance` tells one server process from the next; see lib/instance.
     .get("/api/health", () => ({ status: "ok", instance: INSTANCE_ID }))
     // The SPA's catch-all GET /* would otherwise answer an unknown API path with the app's
     // HTML and a 200, so a client calling a removed endpoint got a page instead of an error.
