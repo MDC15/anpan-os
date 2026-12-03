@@ -51,7 +51,7 @@ export const STOP_SLOW_MS = 60_000;
 /** The same for one that has not come back. */
 export const START_SLOW_MS = 5 * 60_000;
 
-function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+export function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve();
   return new Promise(resolve => {
     const done = () => {

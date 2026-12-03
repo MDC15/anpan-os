@@ -8,6 +8,7 @@ import {
 import { bins, commands } from "../lib/commands";
 import { envConfig } from "../env-config";
 import { listDrives } from "../lib/drives";
+import { selfRestart } from "../lib/self-restart";
 import { terminalUnavailable } from "../lib/terminals";
 import { hasPowerCommand, runPowerCommand, spawnPower } from "../lib/power";
 import { UpdateError, downloadVerified, fetchLatestRelease, installBinary, isNewer, withUpdateLock } from "../lib/self-update";
@@ -108,6 +109,8 @@ export function systemPlugin(jwtSecret: string) {
         return { updateAvailable: false, currentVersion: APP_VERSION, error: e instanceof Error ? e.message : String(e) };
       }
     })
+    // Asked by a page whose restart does not happen; see lib/self-restart.
+    .get("/restart-failure", () => ({ failure: selfRestart.failure }))
     .post("/update", async ({ set }) => {
       if ((process.getuid?.() ?? -1) !== 0) { set.status = 403; return { error: "Requires root" }; }
 
@@ -145,9 +148,8 @@ async function runUpdate(set: { status?: number | string }): Promise<Record<stri
     throw e;
   }
 
-  // Fire-and-forget restart (the response is sent before the process dies).
   const restart = service.restartSelfCommand();
-  if (restart) void Bun.$`${restart}`.quiet().nothrow();
+  if (restart) void selfRestart.request(restart);
   return { ok: true, restarted: restart !== null };
 }
 

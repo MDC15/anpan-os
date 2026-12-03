@@ -8,6 +8,8 @@ import { BackupListSection } from "./backups/BackupListSection";
 import type { BackupsListing } from "./backups/types";
 import { JobView } from "../components/JobView";
 import { api } from "../lib/api";
+import { probeServer } from "../lib/power-flow";
+import { reloadAfterRestart } from "../lib/service-restart";
 import { useRouter } from "../router";
 import { useJobsStore, readStartAnswer, type JobKind } from "../stores/jobsStore";
 import { useStacksStore } from "../stores/stacksStore";
@@ -15,33 +17,6 @@ import { useToastStore } from "../stores/toastStore";
 
 /** Jobs that read or write the backups folder; the server runs one at a time. */
 const BACKUP_KINDS: ReadonlySet<JobKind> = new Set(["backup", "restore", "backup-import"]);
-
-/**
- * Wait for the restarted server, then reload the page. False when it did not come back
- * within two minutes, or `signal` aborted (the user left the page).
- *
- * The old process may still answer for a moment, so "it answers" is not the sign. The new
- * one has applied the restore before it serves: it reports no restore pending, or, since
- * the restored database does not know this browser's session, refuses it (401).
- */
-async function reloadWhenRestarted(signal: AbortSignal): Promise<boolean> {
-  const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
-  for (let i = 0; i < 60 && !signal.aborted; i++) {
-    await sleep(2000);
-    // A deadline on each probe: a request caught by the restart may otherwise never settle.
-    const res = await fetch("/api/backups", { signal: AbortSignal.any([signal, AbortSignal.timeout(3000)]) }).catch(() => null);
-    if (!res || signal.aborted) continue;
-    let restarted = res.status === 401;
-    if (res.ok) {
-      // Only an answer read in full counts: a body cut off by the restart, or by leaving
-      // the page, says nothing about which process sent it.
-      const body = await res.json().catch(() => null) as { restorePending?: unknown } | null;
-      restarted = body?.restorePending === false;
-    }
-    if (restarted && !signal.aborted) { location.reload(); return true; }
-  }
-  return false;
-}
 
 /**
  * The Backups page: take a backup, and restore, download, upload or delete backups.
@@ -110,6 +85,14 @@ export function BackupsPage({ onNavigate }: { onNavigate: (path: string) => void
 
   const applyRestore = async () => {
     setRestarting(true);
+    // Which process this is, to know the new one by.
+    const before = await probeServer(pageAbort.current.signal);
+    if (pageAbort.current.signal.aborted) return;
+    if (before === null) {
+      setRestarting(false);
+      useToastStore.getState().push("The server cannot be reached, so nothing was sent to it", "error");
+      return;
+    }
     let answer: Awaited<ReturnType<typeof api.api.backups["apply-restore"]["post"]>>;
     try {
       answer = await api.api.backups["apply-restore"].post();
@@ -131,10 +114,11 @@ export function BackupsPage({ onNavigate }: { onNavigate: (path: string) => void
       useToastStore.getState().push("Restart anpan-os yourself to apply the restore: it is not running as the installed service", "error");
       return;
     }
-    const back = await reloadWhenRestarted(pageAbort.current.signal);
-    if (pageAbort.current.signal.aborted) return;
+    const problem = await reloadAfterRestart(before, pageAbort.current.signal);
+    // Reloading, or the user left the page: nothing more to say.
+    if (problem === null) return;
     setRestarting(false);
-    if (!back) useToastStore.getState().push("anpan-os has not come back after the restart: check the service on the machine", "error");
+    useToastStore.getState().push(`anpan-os did not restart: ${problem}`, "error");
   };
 
   return (

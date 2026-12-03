@@ -40,3 +40,7 @@ processRunner.capture = async (argv) => refuse(argv);
 // needs a terminal replaces spawn with a fake.
 const { loginProgram } = await import("../src/lib/terminals");
 loginProgram.spawn = () => refuse(["login"]);
+
+// Nor may one restart the installed anpan-os.
+const { selfRestart } = await import("../src/lib/self-restart");
+selfRestart.spawn = argv => refuse(argv);

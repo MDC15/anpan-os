@@ -12,6 +12,7 @@ import {
 } from "../lib/backups";
 import { abandonUpload, checkChunkQuery, receiveChunk } from "../lib/chunked-upload";
 import { restorePending } from "../lib/pending-restore";
+import { selfRestart } from "../lib/self-restart";
 import { service } from "../lib/providers";
 
 /** Kinds of job that read or write the backups folder; one runs at a time. */
@@ -214,9 +215,8 @@ export function backupsPlugin(jwtSecret: string) {
       if (running) return busy(set, running);
       const restart = envConfig.IS_BINARY_MODE ? service.restartSelfCommand() : null;
       // Asked for, not confirmed: the answer has to be sent before the process stops. The
-      // page then waits for the server and reloads; a restore still pending afterwards
-      // shows the banner again.
-      if (restart) void Bun.$`${restart}`.quiet().nothrow();
+      // page then waits for a new process and reloads, or shows why there is none.
+      if (restart) void selfRestart.request(restart);
       return { ok: true, requested: restart !== null };
     }, {
       detail: { summary: "Restart anpan-os to apply a staged system restore" },
