@@ -56,6 +56,7 @@ Manage Docker Compose stacks, browse files, monitor system resources, and instal
 - **Account page** — avatar, password, passkey, Docker Hub sign-in and API keys in one place, opened from your name in the top bar
 - **API keys** — scoped Bearer tokens so scripts and AI agents can manage stacks through anpan-os, with an OpenAPI description of every route. See [API access](#api-access)
 - **MCP for AI agents** — Claude Code and other MCP clients manage apps through anpan-os at `/api/mcp`, with tools limited by the API key's scope. See [MCP access](#mcp-access)
+- **Terminal** — a shell in the browser, behind the system's own login. See [Terminal](#terminal)
 - **HTTPS** — optional TLS via cert/key paths in config
 - **Doctor dialog** — dependency checker for required system binaries
 
@@ -378,6 +379,18 @@ Or in a project's `.mcp.json`, keeping the key in an environment variable:
 
 ---
 
+## Terminal
+
+**Menu → Terminal** opens a terminal on the machine, in a new tab. It starts at the system's login prompt: sign in with a Linux or macOS username and password, not the anpan-os ones, and use `sudo` from there. anpan-os runs as root, but the terminal is never root's by itself. An account without a password, such as one that only uses SSH keys, cannot log in.
+
+- **Coming back** — a reload or a lost connection returns to the same terminal, for up to 10 minutes and while that browser is still signed in. Signing out of anpan-os ends that browser's terminals, and signing in again does not bring them back. Changing the password ends all of yours, and restarting anpan-os ends every one. Use `tmux` for work that must outlive that.
+- **Commands are recorded** — the **Commands** button lists what was run, where, by which system user and how it ended, so you can look back. The shell reports them (zsh, and bash 4.4 or newer), not the keyboard, so passwords typed at a prompt are not in it. A password written in a command is: start the command with a space to leave it out. What runs inside `sudo -i`, `ssh`, a script or another shell is not listed, and bash leaves out a repeat of the previous command where its history does. A bash startup file that sets `PROMPT_COMMAND` without keeping what was in it turns recording off for that user. The latest 10,000 are kept, in anpan-os's database, so they are part of a system backup.
+- **Who can use it** — only a signed-in browser. API keys and MCP clients cannot open a terminal or read the record.
+- **Reverse proxy** — it must allow WebSockets. Use HTTPS: without it, others on the network could read the password you type.
+- **Turning it off** — `enabled = false` under `[terminal]` removes the terminal, and `record_commands = false` stops the recording. Restart anpan-os after the change.
+
+---
+
 ## Configuration
 
 On first run, a config file is created at `/var/lib/anpan-os/config.toml`:
@@ -400,6 +413,10 @@ bind = "local"   # "local" = 127.0.0.1 | "public" = 0.0.0.0
 
 [files]
 root = "/"   # root path the file manager can browse
+
+[terminal]
+# enabled = true           # false removes the terminal in the browser
+# record_commands = true   # false stops keeping a record of the commands run in it
 ```
 
 All runtime data (config, database, compose files) lives under `/var/lib/anpan-os/` by default — easy to back up or relocate.

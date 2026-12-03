@@ -10,3 +10,13 @@ declare module "*.sql" {
   const content: string;
   export default content;
 }
+
+/** The shell hooks in src/shell, compiled in the same way. */
+declare module "*.zsh" {
+  const content: string;
+  export default content;
+}
+declare module "*.bash" {
+  const content: string;
+  export default content;
+}

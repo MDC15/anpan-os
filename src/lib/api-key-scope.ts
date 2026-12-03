@@ -59,6 +59,12 @@ export const API_KEY_RULES: readonly ApiKeyRule[] = [
             "download one could sign in after it was revoked.",
   },
 
+  {
+    prefix: "/api/terminal", methods: "*", minScope: null,
+    reason: "A terminal is for the person at the browser, who logs in to it with a system " +
+            "password. Its plugin refuses keys itself as well.",
+  },
+
   // ── Open to every key, narrowed further in ───────────────────────────────────
   {
     prefix: "/api/mcp", methods: "*", minScope: "read",

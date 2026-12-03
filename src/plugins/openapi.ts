@@ -14,12 +14,14 @@ export const OPENAPI_SPEC_PATH = "/api/openapi.json";
  * - `/api/auth/*` (login, setup, logout, passkeys, account settings) is for the person at the
  *   browser, not for an API key, so documenting it would only invite calls that are refused.
  * - `/api/api-keys/*` is cookie-only by design: a key must not be able to mint or revoke keys.
+ * - `/api/terminal` is a WebSocket for the browser, and takes the browser session only.
  * - `/`, `/*` are the SPA's HTML routes, and `/api/*` is the catch-all 404 for unknown API
  *   paths; none of them is an endpoint.
  */
 const EXCLUDED_PATHS: (string | RegExp)[] = [
   /^\/api\/auth(\/|$)/,
   /^\/api\/api-keys(\/|$)/,
+  /^\/api\/terminal(\/|$)/,
   "/",
   "/*",
   "/api/*",

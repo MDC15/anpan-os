@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from "react";
-import { Menu, X, LayoutGrid, FolderOpen, Activity, Network, RotateCcw, PowerOff, ShoppingBag, HardDrive, Archive, UserRound, LogOut, ChevronDown } from "lucide-react";
+import { Menu, X, LayoutGrid, FolderOpen, Activity, Network, RotateCcw, PowerOff, ShoppingBag, HardDrive, Archive, UserRound, LogOut, ChevronDown, SquareTerminal } from "lucide-react";
 import { DoctorDialog }   from "../../components/DoctorDialog";
 import { DiskCleanupDialog } from "../../components/DiskCleanupDialog";
 import { VersionDialog }  from "../../components/VersionDialog";
@@ -9,7 +9,7 @@ import { Avatar }         from "../../components/Avatar";
 import { AnchoredMenu }   from "../../components/AnchoredMenu";
 import { signOut }        from "../../lib/sign-out";
 import { TARGET }         from "../account/styles";
-import { useSystemStore } from "../../stores/systemStore";
+import { useSystemStore, type PlatformFeatures } from "../../stores/systemStore";
 import { useAuthStore } from "../../stores/authStore";
 import { usePowerStore } from "../../stores/powerStore";
 import type { PowerAction } from "../../lib/power-flow";
@@ -23,6 +23,8 @@ interface NavItem {
   section?: string;
   /** Open in a new tab instead of replacing the current page. */
   newTab?: boolean;
+  /** Shown only where the server reports this feature as usable. */
+  feature?: keyof PlatformFeatures;
 }
 
 const MENU_ITEMS: NavItem[] = [
@@ -30,6 +32,7 @@ const MENU_ITEMS: NavItem[] = [
   { icon: <FolderOpen   size={14} />, label: "Files",      path: "/files",  section: "Navigation", newTab: true },
   { icon: <ShoppingBag  size={14} />, label: "App Store",  path: "/store",  section: "Navigation" },
   { icon: <Archive      size={14} />, label: "Backups",    path: "/backups", section: "Navigation" },
+  { icon: <SquareTerminal size={14} />, label: "Terminal", path: "/terminal", section: "Tools", newTab: true, feature: "terminal" },
   { icon: <Activity     size={14} />, label: "Doctor",     path: "/doctor", section: "Tools"      },
   { icon: <Network      size={14} />, label: "Port Scan",  path: "/ports",  section: "Tools"      },
   { icon: <HardDrive    size={14} />, label: "Disk Cleanup", path: "/cleanup", section: "Tools"    },
@@ -133,7 +136,7 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
     itemPath === "/"
       ? currentPath === "/"
       : currentPath === itemPath || currentPath.startsWith(itemPath + "/");
-  const visibleItems = MENU_ITEMS.filter(item => !isActive(item.path));
+  const visibleItems = MENU_ITEMS.filter(item => !isActive(item.path) && (!item.feature || features[item.feature]));
 
   // Group items by section
   const sections = visibleItems.reduce<Record<string, NavItem[]>>((acc, item) => {

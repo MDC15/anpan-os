@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../src/app";
-import { crossSiteRefusal } from "../src/lib/origin-check";
+import { crossSiteRefusal, crossSiteSocketRefusal } from "../src/lib/origin-check";
 import { TEST_JWT, loginAs } from "./helpers";
 
 /**
@@ -74,6 +74,24 @@ describe("crossSiteRefusal", () => {
   });
 });
 
+describe("crossSiteSocketRefusal", () => {
+  const open = (headers: Record<string, string>, allowed: string[] = []) => crossSiteSocketRefusal(req("GET", headers), allowed);
+
+  test("judges the GET that opens a WebSocket, and wants an Origin", () => {
+    const host = "anpan.local:5000";
+    expect(open({ host, origin: "http://anpan.local:5000" })).toBeNull();
+    expect(open({ host, origin: EVIL })).toContain(EVIL);
+    expect(open({ host })).not.toBeNull();
+    expect(open({ host, referer: "http://anpan.local:5000/" })).not.toBeNull();
+  });
+
+  test("a configured origin passes behind a proxy that rewrites Host", () => {
+    const rewritten = { host: "127.0.0.1:5000", origin: "https://anpan.example" };
+    expect(open(rewritten)).not.toBeNull();
+    expect(open(rewritten, ["https://anpan.example"])).toBeNull();
+  });
+});
+
 describe("every state-changing API route", () => {
   const app = createApp(TEST_JWT);
 
@@ -83,7 +101,7 @@ describe("every state-changing API route", () => {
     // machine. Transform runs before both validation and the session check, so a covered
     // route answers 403 whatever the body or the cookie.
     const routes = (app as unknown as { routes: { method: string; path: string }[] }).routes
-      .filter(r => r.path.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(r.method));
+      .filter(r => r.path.startsWith("/api/") && !["GET", "HEAD", "OPTIONS", "WS"].includes(r.method));
     expect(routes.length).toBeGreaterThan(50);       // the enumeration itself must not go empty
 
     const uncovered: string[] = [];
@@ -97,6 +115,15 @@ describe("every state-changing API route", () => {
       if (res.status !== 403) uncovered.push(`${r.method} ${r.path} → ${res.status}`);
     }
     expect(uncovered).toEqual([]);
+  });
+
+  test("a WebSocket route has a cross-site test of its own", () => {
+    // It opens with a GET, so the guard lets it through, and app.handle cannot open one. A
+    // route added here needs crossSiteSocketRefusal and a test over a real connection, as
+    // /api/terminal has in terminals.test.ts.
+    const sockets = (app as unknown as { routes: { method: string; path: string }[] }).routes
+      .filter(r => r.method === "WS").map(r => r.path);
+    expect(sockets).toEqual(["/api/terminal/"]);
   });
 });
 

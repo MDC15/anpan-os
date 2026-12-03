@@ -24,6 +24,8 @@ export interface PlatformFeatures {
   powerControl:    boolean;
   samba:           boolean;
   selfUpdate:      boolean;
+  /** A terminal can be opened: the server is root, has `login`, and it is not turned off. */
+  terminal:        boolean;
 }
 
 /** Assume nothing works until the server says otherwise — a missing button is recoverable. */
@@ -32,6 +34,7 @@ const NO_FEATURES: PlatformFeatures = {
   powerControl:    false,
   samba:           false,
   selfUpdate:      false,
+  terminal:        false,
 };
 
 interface SystemState {

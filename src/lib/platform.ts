@@ -340,6 +340,8 @@ export interface PlatformFeatures {
   samba: boolean;
   /** Replace the running binary from a GitHub release and restart the service. */
   selfUpdate: boolean;
+  /** Open a terminal in the browser, through the system's login program. */
+  terminal: boolean;
 }
 
 export const FEATURES: PlatformFeatures = {
@@ -350,6 +352,8 @@ export const FEATURES: PlatformFeatures = {
   // which cannot be answered without running something — see detectSamba().
   samba:           IS_LINUX || IS_MACOS,
   selfUpdate:      IS_LINUX || IS_MACOS,
+  // Also needs root and the login program, and can be turned off — see lib/terminals.
+  terminal:        IS_LINUX || IS_MACOS,
 };
 
 // ─── SMB server detection ────────────────────────────────────────────────────

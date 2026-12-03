@@ -62,6 +62,23 @@ export function crossSiteRefusal(request: Request, allowedOrigins: readonly stri
 
   const origin = request.headers.get("origin") ?? originOfReferer(request.headers.get("referer"));
   if (origin === null) return null;                    // not sent by a browser page
+  return originRefusal(origin, request, allowedOrigins);
+}
+
+/**
+ * The same for a request that opens a WebSocket. It is a GET, yet what follows can change
+ * anything, and neither CORS nor a preflight stands in another site's way: the browser just
+ * opens it, with the session cookie. Browsers always send `Origin` here, so one without it
+ * is refused too.
+ */
+export function crossSiteSocketRefusal(request: Request, allowedOrigins: readonly string[]): string | null {
+  const origin = request.headers.get("origin");
+  if (origin === null) return "Request refused: a WebSocket needs an Origin header";
+  return originRefusal(origin, request, allowedOrigins);
+}
+
+/** Why a page at `origin` may not send this request, or null if it may. */
+function originRefusal(origin: string, request: Request, allowedOrigins: readonly string[]): string | null {
   if (origin === "null") return "Request refused: it came from an opaque origin";
 
   const source = normaliseOrigin(origin);

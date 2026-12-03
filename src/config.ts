@@ -48,6 +48,10 @@ root = "/"   # root path the file manager is allowed to browse
 [samba]
 # smb_conf = "..."   # system smb.conf (anpan-os adds one include line here)
 #                    # defaults: /etc/samba/smb.conf (Linux), <brew prefix>/etc/smb.conf (macOS)
+
+[terminal]
+# enabled = true           # false removes the terminal in the browser
+# record_commands = true   # false stops keeping a record of the commands run in it
 `;
 
 interface ServerConfig {
@@ -112,6 +116,14 @@ interface SambaConfig {
   smb_conf?: string;
 }
 
+/** `[terminal]`: the terminal in the browser. */
+interface TerminalConfig {
+  /** On unless set to false. Opening one always asks for a system username and password. */
+  enabled?: boolean;
+  /** Keep a record of the commands run in it. On unless set to false. */
+  record_commands?: boolean;
+}
+
 interface AppConfig {
   server:  ServerConfig;
   auth:    AuthConfig;
@@ -120,12 +132,13 @@ interface AppConfig {
   backups: BackupsConfig;
   files:   FilesConfig;
   samba:   SambaConfig;
+  terminal: TerminalConfig;
 }
 
 /** Reads RUNTIME_CONFIG_DIR/config.toml. Creates a template on first run. */
 class Config {
   private static instance: Config;
-  private data: AppConfig = { server: {}, auth: {}, compose: {}, apps: {}, backups: {}, files: {}, samba: {} };
+  private data: AppConfig = { server: {}, auth: {}, compose: {}, apps: {}, backups: {}, files: {}, samba: {}, terminal: {} };
   private configPath: string;
   private _tlsEnabled = false;
 
@@ -163,6 +176,7 @@ class Config {
       backups: parsed.backups ?? {},
       files:   parsed.files   ?? {},
       samba:   parsed.samba   ?? {},
+      terminal: parsed.terminal ?? {},
     };
 
     // Resolve TLS availability once so callers don't need async checks.
@@ -263,6 +277,16 @@ class Config {
   /** Whether online metadata lookup is permitted. Off unless explicitly enabled. */
   get metadataLookupEnabled(): boolean {
     return this.data.files.metadata_lookup === true;
+  }
+
+  /** Whether terminals can be opened in the browser. Anything but `false` leaves them on. */
+  get terminalEnabled(): boolean {
+    return this.data.terminal.enabled !== false;
+  }
+
+  /** Whether commands run in those terminals are recorded. Anything but `false` leaves it on. */
+  get recordCommands(): boolean {
+    return this.data.terminal.record_commands !== false;
   }
 
   /**

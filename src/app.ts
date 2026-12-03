@@ -16,6 +16,7 @@ import { jobsPlugin } from "./plugins/routeJobs";
 import { backupsPlugin }    from "./plugins/routeBackups";
 import { mcpPlugin }        from "./plugins/routeMcp";
 import { apiKeysPlugin }    from "./plugins/routeApiKeys";
+import { terminalPlugin }   from "./plugins/routeTerminal";
 import { openapiPlugin }    from "./plugins/openapi";
 
 /** This server process: random, new on every start, and says nothing else about it. */
@@ -113,6 +114,8 @@ export function createApp(jwtSecret: string) {
     .use(mcpPlugin(jwtSecret, request => handle(request)))
     // Cookie-only key management -- not behind authGuard, which accepts keys.
     .use(apiKeysPlugin(jwtSecret))
+    // WS /api/terminal -- cookie-only too, for the same reason.
+    .use(terminalPlugin(jwtSecret))
     // GET /api/openapi.json -- the spec for API-key clients; see plugins/openapi.ts.
     .use(openapiPlugin(jwtSecret))
     // `instance` tells one server process from the next, so a page waiting out a restart can
