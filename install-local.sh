@@ -416,6 +416,9 @@ passkey_allowed_origins = []
 root = "/"
 
 [samba]
+
+[terminal]
+# enabled = true   # false removes the terminal in the browser
 EOF
   } | sudo tee "${CONFIG_DIR}/config.toml" >/dev/null
   success "Config created at ${CONFIG_DIR}/config.toml (port ${CHOSEN_PORT})"

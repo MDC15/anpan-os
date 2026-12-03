@@ -64,6 +64,7 @@ describe("GET /api/openapi.json", () => {
     expect(paths).not.toContain("/api/auth/login");
     expect(paths.some((p) => p.startsWith("/api/auth"))).toBe(false);
     expect(paths.some((p) => p.startsWith("/api/api-keys"))).toBe(false);
+    expect(paths.some((p) => p.startsWith("/api/terminal"))).toBe(false);
     expect(paths).not.toContain("/");
     expect(paths).not.toContain("/*");
     expect(paths).not.toContain("/api/*");

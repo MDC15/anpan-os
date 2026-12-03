@@ -83,7 +83,7 @@ describe("every state-changing API route", () => {
     // machine. Transform runs before both validation and the session check, so a covered
     // route answers 403 whatever the body or the cookie.
     const routes = (app as unknown as { routes: { method: string; path: string }[] }).routes
-      .filter(r => r.path.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(r.method));
+      .filter(r => r.path.startsWith("/api/") && !["GET", "HEAD", "OPTIONS", "WS"].includes(r.method));
     expect(routes.length).toBeGreaterThan(50);       // the enumeration itself must not go empty
 
     const uncovered: string[] = [];
@@ -97,6 +97,15 @@ describe("every state-changing API route", () => {
       if (res.status !== 403) uncovered.push(`${r.method} ${r.path} → ${res.status}`);
     }
     expect(uncovered).toEqual([]);
+  });
+
+  test("a WebSocket route has a cross-site test of its own", () => {
+    // It opens with a GET, so the guard lets it through, and app.handle cannot open one. A
+    // route added here needs crossSiteSocketRefusal and a test over a real connection, as
+    // /api/terminal has in terminals.test.ts.
+    const sockets = (app as unknown as { routes: { method: string; path: string }[] }).routes
+      .filter(r => r.method === "WS").map(r => r.path);
+    expect(sockets).toEqual(["/api/terminal/"]);
   });
 });
 

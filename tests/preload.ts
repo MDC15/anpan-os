@@ -35,3 +35,8 @@ const refuse = (argv: string[]): never => {
 };
 processRunner.run = async (argv) => refuse(argv);
 processRunner.capture = async (argv) => refuse(argv);
+
+// The same for the terminal: no test may reach the machine's login program. A test that
+// needs a terminal replaces spawn with a fake.
+const { loginProgram } = await import("../src/lib/terminals");
+loginProgram.spawn = () => refuse(["login"]);

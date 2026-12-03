@@ -8,6 +8,7 @@ import {
 import { bins, commands } from "../lib/commands";
 import { envConfig } from "../env-config";
 import { listDrives } from "../lib/drives";
+import { terminalUnavailable } from "../lib/terminals";
 import { hasPowerCommand, runPowerCommand, spawnPower } from "../lib/power";
 import { UpdateError, downloadVerified, fetchLatestRelease, installBinary, isNewer, withUpdateLock } from "../lib/self-update";
 
@@ -40,6 +41,7 @@ export function systemPlugin(jwtSecret: string) {
           ...FEATURES,
           samba:        provider !== null,
           powerControl: FEATURES.powerControl && hasPowerCommand(service.rebootCommand()),
+          terminal:     terminalUnavailable() === null,
         },
         // `reason` is advice for a host that cannot manage shares at all. Emitting it
         // beside a working provider produced a self-contradicting payload — "installed,

@@ -63,6 +63,8 @@ const MATRIX: Row[] = [
   ["GET",    "/api/backups",                             false, false, false],
   ["GET",    "/api/backups/20261128-093000/download",    false, false, false],
   ["POST",   "/api/backups/20261128-093000/restore",     false, false, false],
+  ["GET",    "/api/terminal",                            false, false, false],
+  ["POST",   "/api/terminal/check",                      false, false, false],
   ["GET",    "/api/auth/status",                         false, false, false],
   ["PUT",    "/api/auth/password",                       false, false, false],
   ["POST",   "/api/auth/passkey/register-options",       false, false, false],

@@ -13,6 +13,7 @@ import { PowerDialog }      from "./components/PowerDialog";
 import { AppStorePage }     from "./pages/store/AppStorePage";
 import { AccountPage }      from "./pages/AccountPage";
 import { BackupsPage }      from "./pages/BackupsPage";
+import { TerminalPage }     from "./pages/TerminalPage";
 
 /** The app: the current page, and over any of them a restart or shutdown in progress. */
 export function App() {
@@ -66,6 +67,7 @@ function CurrentPage() {
   if (path.startsWith("/files"))  return <><FilesPage onNavigate={navigate} /><ToastContainer /></>;
   if (path.startsWith("/store"))  return <><AppStorePage onNavigate={navigate} /><ToastContainer /></>;
   if (path.startsWith("/account")) return <><AccountPage onNavigate={navigate} /><ToastContainer /></>;
+  if (path.startsWith("/terminal")) return <><TerminalPage onNavigate={navigate} /><ToastContainer /></>;
   if (path.startsWith("/backups")) return <><BackupsPage onNavigate={navigate} /><ToastContainer /></>;
 
   return <><HomePage onNavigate={navigate} /><ToastContainer /></>;

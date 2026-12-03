@@ -11,6 +11,7 @@ import { KeyedLock } from "../lib/keyed-lock";
 import { forgetApiKeyUse } from "../lib/api-key-auth";
 import { LoginThrottle } from "../lib/login-throttle";
 import { SignInLimiter } from "../lib/sign-in-limiter";
+import { terminals } from "../lib/terminals";
 import { originGuard } from "./originGuard";
 import { bearerCredential } from "../lib/api-key-auth";
 import {
@@ -287,7 +288,10 @@ export function authPlugin(jwtSecret: string) {
       // verified signature is needed: the id is unguessable, and ending a session must not
       // depend on the session still being valid.
       const sid = await sessionIdOf(jwtCtx, anpan_session.value);
-      if (sid) await SessionStore.revoke(sid);
+      if (sid) {
+        await SessionStore.revoke(sid);
+        terminals.closeSession(sid);
+      }
       anpan_session.remove();
       return { ok: true };
     })
@@ -461,6 +465,7 @@ export function authPlugin(jwtSecret: string) {
           // changePasswordAndRevoke. This browser then gets a fresh session, so the user who
           // just changed it stays signed in.
           for (const id of UserStore.changePasswordAndRevoke(user.id, hash)) forgetApiKeyUse(id);
+          terminals.closeUser(user.id);
           const updated = await UserStore.findById(user.id);
           if (updated) await issueSession(jwtCtx, anpan_session, updated, request);
 

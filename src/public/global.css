@@ -1,6 +1,7 @@
 @import "tailwindcss";
 @import "plyr/dist/plyr.css";
 @import "viewerjs/dist/viewer.css";
+@import "@xterm/xterm/css/xterm.css";
 
 /* Self-hosted fonts */
 @import "@fontsource/inter/400.css";
@@ -8,6 +9,24 @@
 @import "@fontsource/inter/600.css";
 @import "@fontsource/fira-code/400.css";
 @import "@fontsource/fira-code/500.css";
+
+/*
+ * The terminal's font: Fira Code with the icons shell prompts use, all one cell wide. From
+ * Nerd Fonts v3.5.1 (FiraCode.tar.xz), converted to WOFF2; the license is beside the files.
+ * Only the Terminal page names it, so no other page downloads it.
+ */
+@font-face {
+  font-family: "FiraCode Nerd Font Mono";
+  src: url("./fonts/FiraCodeNerdFontMono-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-display: block;
+}
+@font-face {
+  font-family: "FiraCode Nerd Font Mono";
+  src: url("./fonts/FiraCodeNerdFontMono-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-display: block;
+}
 
 /* Tailwind v4 font theme overrides */
 @theme {

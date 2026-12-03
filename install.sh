@@ -663,6 +663,9 @@ passkey_allowed_origins = []
 root = "/"
 
 [samba]
+
+[terminal]
+# enabled = true   # false removes the terminal in the browser
 EOF
   } > "${CONFIG_DIR}/config.toml"
   success "Config created at ${CONFIG_DIR}/config.toml (port ${CHOSEN_PORT})"
