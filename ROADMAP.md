@@ -1,5 +1,25 @@
 # Roadmap
 
+## v0.14.4 — 2026-12-03
+
+Restart and Shut down are in the menu on macOS.
+
+### Bug fixes
+- **The menu on a Mac now has Restart and Shut down.** anpan-os could already do both there, but the menu showed them only where `systemctl` is installed, which is never the case on a Mac. The menu now goes by what the server says it can do. As before, anpan-os has to run as root
+- **The restart confirmation tells Mac users what to expect.** It promised that every app comes back. On a Mac, apps come back only if Docker (Docker Desktop, Colima, …) is set to start by itself, and with FileVault on, the Mac may wait for a password before anpan-os can start
+- **A slow shutdown no longer points Mac users to `systemctl list-jobs`.** That hint is now shown on Linux only
+
+### Upgrading
+- `sudo anpan-os --upgrade`, or **Update now** in the version dialog. No database migrations
+- Reload any tab that was open during the upgrade to get the new menu
+
+### Notes
+- `/api/system/info` reports `powerControl` only when the host has the command it would run, so Linux without systemd, such as a container, still hides the two items
+- Tried in Chrome on macOS with the power requests intercepted, not yet with a real restart or shutdown of a Mac
+- Test suite **718 → 722**
+
+---
+
 ## v0.14.3 — 2026-12-02
 
 Restart and Shut down now show what the machine is doing, from the click until it is back or off.
