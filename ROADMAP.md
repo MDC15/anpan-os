@@ -1,5 +1,19 @@
 # Roadmap
 
+## v0.15.0 — 2026-12-03
+
+A terminal in the browser, behind the system's own login, with a record of the commands run in it.
+
+### New features
+- **Menu → Terminal opens a shell on the machine.** It starts at the system's login prompt, so you sign in with a Linux or macOS username and password and use `sudo` from there. anpan-os runs as root, but the terminal is never root's by itself
+- **It survives a reload or a lost connection.** The same terminal is there again for up to 10 minutes, while that browser is still signed in. Signing out of anpan-os ends its terminals, and changing the password ends all of yours
+- **Commands lists what was run**, where, by which system user and how it ended, with search and a way to clear it. zsh and bash report the commands themselves, so passwords typed at a prompt are not recorded. Start a command with a space to leave it out
+- **Prompt icons show on any computer.** FiraCode Nerd Font Mono is built in
+- **Only a signed-in browser can use it.** API keys and MCP clients can neither open a terminal nor read the commands
+- **Both can be turned off** in `config.toml`, under `[terminal]`: `enabled = false` removes the terminal, and `record_commands = false` stops the recording. The README's new **Terminal** section has the details
+
+---
+
 ## v0.14.4 — 2026-12-03
 
 Restart and Shut down are in the menu on macOS.
