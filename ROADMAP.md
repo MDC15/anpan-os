@@ -9,15 +9,6 @@ Restart and Shut down are in the menu on macOS.
 - **The restart confirmation tells Mac users what to expect.** It promised that every app comes back. On a Mac, apps come back only if Docker (Docker Desktop, Colima, …) is set to start by itself, and with FileVault on, the Mac may wait for a password before anpan-os can start
 - **A slow shutdown no longer points Mac users to `systemctl list-jobs`.** That hint is now shown on Linux only
 
-### Upgrading
-- `sudo anpan-os --upgrade`, or **Update now** in the version dialog. No database migrations
-- Reload any tab that was open during the upgrade to get the new menu
-
-### Notes
-- `/api/system/info` reports `powerControl` only when the host has the command it would run, so Linux without systemd, such as a container, still hides the two items
-- Tried in Chrome on macOS with the power requests intercepted, not yet with a real restart or shutdown of a Mac
-- Test suite **718 → 722**
-
 ---
 
 ## v0.14.3 — 2026-12-02
@@ -28,16 +19,6 @@ Restart and Shut down now show what the machine is doing, from the click until i
 - **A dialog follows a restart to its end.** It waits until the server can no longer be reached, then until it is back online, and reloads the page by itself
 - **A dialog follows a shutdown too.** Once the server can no longer be reached, it says the tab can be closed
 - **It says when something is wrong.** A refused command shows the reason. A machine that accepts the command but is still running a minute later is reported, with `systemctl list-jobs` as the place to look, and a restart that takes over five minutes says so. In each case the dialog can be closed; otherwise it stays over the page, also when you press Back
-
-### Upgrading
-- `sudo anpan-os --upgrade`, or **Update now** in the version dialog. No database migrations
-- Reload any tab that was open during the upgrade to get the new dialog
-
-### Notes
-- `/api/health` now also returns `instance`, a random id for each run of the server. The page reloads only when a different run answers, so a short network drop is not taken for a restart
-- If the connection drops before the server answers the command, the dialog keeps watching, since the machine may still be going down
-- Tried in Chrome against a stand-in server, not yet with a real restart or shutdown
-- Test suite **699 → 718**
 
 ---
 
@@ -52,17 +33,6 @@ AI agents can manage apps through anpan-os over the Model Context Protocol, with
 - **Start a stopped stack.** A new `POST /api/compose/stacks/:name/up` runs as a job. It is refused while the stack is being stopped or restarted, and while another app's restore is replacing a folder the stack mounts
 - **Connecting an agent** is explained on Account → API keys (a `claude mcp add` command and a `.mcp.json` entry) and in the README's new **MCP access** section
 
-### Upgrading
-- `sudo anpan-os --upgrade`, or **Update now** in the version dialog. No database migrations
-- Create a key on Account → API keys; a `read` key is enough to try it
-
-### Notes
-- Stateless Streamable HTTP with JSON responses, built on the official `@modelcontextprotocol/sdk`; GET and DELETE answer 405 and a browser session is refused
-- Claude Desktop and claude.ai custom connectors connect from Anthropic's cloud, so they cannot reach anpan-os on a LAN address; on the same network the third-party `mcp-remote` bridge works
-- Stop and restart now hold their stack while Compose runs, so a start cannot slip in between
-- Not yet tried with a live client outside the test suite
-- Test suite **684 → 699**
-
 ---
 
 ## v0.14.1 — 2026-11-30
@@ -75,14 +45,6 @@ Restart and Shut down say what happened, and the Backups page uses the whole win
 
 ### New features
 - **The Backups page uses the full width**: two columns on a wide window (Back up now beside the backups), three on a very wide one with a running job's log in the third. A backup's Restore, Download and Delete wrap together in a narrow column
-
-### Upgrading
-- `sudo anpan-os --upgrade`, or **Update now** in the version dialog. No database migrations
-- If Restart still does not restart the machine, the message it shows now names the cause; `journalctl -u anpan-os` has it too
-
-### Notes
-- The power command's answer is read in `src/lib/power.ts`, tested with fake processes only, so no test can restart the machine it runs on
-- Test suite **680 → 684**
 
 ---
 
@@ -110,17 +72,6 @@ with API keys; and the system and every app can be backed up and restored.
 - **Every Compose command names its project and file** (`-p <stack> -f <dir>/docker-compose.yml`), so a `COMPOSE_PROJECT_NAME` in `.env`, a top-level `name:` or a stray `compose.yaml` cannot send a command to a different project or file
 - **Uploads could not start on plain HTTP** (a LAN address) in browsers that offer `crypto.randomUUID` only on secure pages
 
-### Upgrading
-- **`sudo anpan-os --upgrade`**, or **Update now** in the version dialog
-- **On a CasaOS machine, set `data_root`** so App Store installs and backups use your existing app data: `[apps]` → `data_root = "/DATA/AppData"` in `config.toml`. Stacks already installed are not changed
-- **Scripts calling the stack routes**: `POST /api/compose/stacks`, `PUT /api/compose/stacks/:name/file`, `POST …/pull`, `POST …/repair` and `POST /api/casaos/migrate/:name` answered with an event stream; they now answer `202` with a job, followed at `/api/jobs`
-- Database migrations `0017` (API keys, avatars) and `0018` (the per-app copy-while-running setting) run at the first start
-
-### Notes
-- Backups and restores were run end to end against real Docker with a throwaway stack; they have not yet been run against a live install's own apps, so take a first backup and look at it before relying on it
-- Archives are made by the system `tar`, which streams and keeps owners and modes. A restore of the system replaces the database at the next start only after checking the migration history matches this build, and keeps the originals until every file is in place
-- Test suite **344 → 680**
-
 ---
 
 ## v0.13.2 — 2026-10-24
@@ -130,11 +81,6 @@ A fix for the home page's tile menus, which the sidebar cut off.
 ### Bug fixes
 - **A tile's ⋮ menu was cut off in the leftmost column.** The menu was placed inside its tile, right-aligned to it, and the stack menu is 240 px wide while a tile can be 160 px. In the first column it therefore reached about 80 px past the tile, and the scrolling grid around it clipped that part where the sidebar begins, taking the icons and the start of each label. The stack menu, tall enough to run past the bottom of the window, could be cut off there too. Both tile menus now open over the whole page: lined up with their button, kept inside the window, and opened upwards when there is no room below. They follow their button as the page scrolls
 - **The tile menus work from the keyboard.** Opening one moves focus to its first action; Escape closes it and returns focus to the ⋮ button; tabbing out of it closes it rather than leaving it open over the page
-
-### Notes
-- The menu is a shared `AnchoredMenu`, rendered into the page body so no scrolling or transformed container can clip it, with its placement rules in a pure function that is tested directly
-- Checked with the real tiles in the home page's layout in headless Chrome, where v0.13.1 reproduces the cut-off menu, and on a local install
-- Test suite **338 → 344**
 
 ---
 
@@ -156,16 +102,6 @@ from whatever folder it happens to be started in.
 ### New features
 - **`anpan-os --upgrade`** installs the latest release over the running binary and restarts the service; **`--upgrade --check`** only reports whether one is available. It is the web updater's own code, moved out of the HTTP route so both use it: pick this machine's binary, verify its SHA-256, write it beside the current one and rename it into place, then restart through the service manager. It asks for root before downloading 100 MB rather than after, refuses to run from source, and shows progress
 - **One update at a time, across processes.** The web updater guarded against a second update with a flag inside the server, which a terminal upgrade — a separate process — could not see. Both now hold one lock beside the binary
-
-### Upgrading
-- **From v0.13.0, upgrade through the web UI** — the version dialog's **Update now** — since v0.13.0 has no `--upgrade`. From this release on, `sudo anpan-os --upgrade` works too
-- **Restarting the service after `--upgrade` has not yet been exercised on a live install.** It is the command the web updater already uses, and the first real run is the first `--upgrade` after this release. If the service does not come back, `sudo systemctl restart anpan-os` (or `launchctl kickstart`) finishes the job; the new binary is already in place
-- No database migrations
-
-### Notes
-- The update lock is the migration lock, moved into `src/lib/dir-lock.ts` rather than written a second time. Extracting it found a fault in the update path's first version that migrations never reached: with no wait, a caller that cleared a crashed update's lock then gave up anyway, reporting an update already in progress
-- Binaries are now about 108 MB rather than 90 MB. That is Bun 1.4.4's runtime, not anything in this release — v0.13.0's source builds to the same size
-- Test suite **307 → 338**, with the lock and the update steps covered directly for the first time; each new guard confirmed by restoring the old behaviour and watching its test fail
 
 ---
 
@@ -192,18 +128,6 @@ boundary through symlinks. **Everyone signs in once more after upgrading.**
 - **A deliberately refused request was reported as a server crash.** The error handler turned every status thrown on purpose into a 500
 - The upload dialog's auto-close no longer wipes a second upload started within its 800 ms window; abandoning an upload refuses `.` and `..` like uploading does; upload positions and `Content-Length` must be whole numbers; and a CasaOS migration request with no body no longer crashes
 
-### Upgrading
-- **Everyone signs in once more.** Session tokens from before this release carry no session id and are refused; accepting them would leave each one impossible to revoke for up to a week
-- **Behind a reverse proxy**, writes keep working when the proxy sends `X-Forwarded-Host` and `X-Forwarded-Proto` — Caddy, Nginx Proxy Manager and Cloudflare Tunnel do — or when your public address is in `auth.passkey_allowed_origins` or `server.allowed_origins`. A refused request names the setting to add
-- **Building from source needs Bun 1.4.3 or newer**, since the type check is now `bun check`. `install-local.sh` says so instead of reporting a type error that does not exist. The release binaries need no Bun
-- Database migration `0016` creates the `sessions` table and changes nothing else
-
-### Notes
-- Behind a reverse proxy every client shares the proxy's address, so an attacker's failed sign-ins can slow everyone's sign-in through it, by at most 30 s an attempt. Sign-in from the LAN keeps its own address and is unaffected
-- The cross-site check runs as a hook scoped to the API plugins, never a global one: any global hook stops Elysia serving the web UI's pages. Page serving was checked on a compiled binary, with and without TLS
-- Dependencies updated within their ranges — Elysia 1.4.30, React 19.3.1, viewerjs 1.15 among them
-- Test suite **217 → 307**, each new guard confirmed by restoring the old behaviour and watching its test fail. One test fires a cross-site request at every state-changing API route
-
 ---
 
 ## v0.12.0 — 2026-09-20
@@ -220,15 +144,6 @@ in front of you, and the end of a move that reported its own success as a failur
 ### New features
 - **Drive quick-access in the file manager's right panel.** Every drive and partition, each with its own usage bar, the current one highlighted, and a click to go there. It replaces a widget that showed usage for one disk only — whichever held the current directory, which is a readout rather than a way to reach a second disk or a thumbdrive
 - **Filter for the current folder** — narrows the listing by name as you type, with a match count and Esc to clear. Deliberately not recursive: the listing is already in hand, so it stays instant, where descending would need the server and an unknown amount of walking
-
-### Notes
-- `df` alone could not back the drive list: it reports what is *mounted*, so a drive nothing auto-mounted would be absent exactly when someone went looking for the one they had just plugged in. Block devices are read from sysfs and merged with `df`, so an unmounted partition is listed and says so. Labels come from `/dev/disk/by-label` and removability from sysfs, so no new external tool was needed
-- Mounts outside `files.root` are listed but refused, with the reason, rather than offering navigation the server would reject. The EFI partition is withheld: it is not content, and it is a bad thing to hand someone a delete key for
-- Disk containment is decided from the parent recorded while walking sysfs, not from a name prefix. `nvme0n10` is the tenth namespace on a controller rather than a partition of `nvme0n1`, and `sdaa` is the 27th SCSI disk rather than a partition of `sda`; either would have hidden a real disk
-- An assembled `md` array is treated as the volume it is. On a home server it is often the largest one present, and so exactly the disk this panel exists to reach
-- The sysfs half is Linux-only. On macOS those reads fail and the list falls back to mounted volumes, which is the useful subset there, since `/Volumes` carries the volume name in the mount path
-- The folder filter lives in the store rather than the component because selection is shared: filtered-out entries drop out of the selection, the same guard the dotfile toggle already applied, so a bulk action cannot include something that is not on screen
-- Test suite **214 → 217**, including route-level tests for the move contract this area kept breaking: a success ends in `ok` with the file moved, a missing source is named and yields no `ok`, and a gap in the middle of a batch does not stop the items after it
 
 ---
 
@@ -258,12 +173,6 @@ check at the call site.
 ### Tooling
 - **CI runs the test suite for the first time.** The only workflow fired on release publish and ran typecheck and build, never the tests — which is why eleven Linux regressions introduced during this work went unnoticed until the suite was run by hand in a container. `ci.yml` runs typecheck and tests on `ubuntu-latest` **and** `macos-latest` for every pull request, plus a build job checking all four targets exist. The macOS runner has no Docker, which is deliberate: the suite must pass without it
 - **The Docker image had never built.** `COPY --from=builder /build/dist ./dist` has been in the Dockerfile since the initial commit, but `build.ts` has never produced a `dist` directory, so every `docker build` failed at that line. Nothing noticed because the compiled binary embeds the frontend. With that fixed the image built and immediately died — architecture was read from `TARGETARCH`, which resolved to its `amd64` default, so an arm64 image shipped the x86-64 binary. Selection now comes from `uname -m`, which cannot disagree with the image it is building
-
-### Notes
-- Test suite **150 → 200**, passing on macOS and Linux. Eight bind-path tests had been failing on macOS before any of this work: their scratch directory sat under the OS temp dir, which canonicalises inside `/private/var` and is correctly refused as a system root
-- The parsers are now pure functions over captured output, which is the point of the split — previously they sat behind `if (IS_LINUX)` and the untaken branch could not be exercised at all. Four classes of bug are covered by the new tests: `MemAvailable` vs `MemFree` (a 15 GB error), `vm_stat` page size (16 KB on Apple Silicon against 4 KB on Intel — a 4× error), APFS snapshot double-counting (16 GB), and `lsof` command names containing spaces
-- CasaOS migration is hidden and refused off Linux; CasaOS does not run there, so there is never anything to migrate from
-- Verified on M-series hardware: all four targets build, disk totals match `diskutil` byte-for-byte, the share API round-trips against real Open Directory, and the installer was run end to end — which is how the AirPlay collision and the delete bug were found
 
 ---
 
@@ -296,10 +205,6 @@ Both predate this work — they arrived with the launch-URL code:
 ### Dependencies
 - **TypeScript 7.0.2**
 
-### Notes
-- Test suite **58 pass / 6 fail → 150 pass / 0 fail**. The six long-standing failures were three different situations: one intentional canary (now `test.failing`), two stale tests written against a `diskUsed`/`diskTotal` API that had moved to per-mount `disks[]`, and three that were **right all along** — compose name validation lived inside an SSE generator, so a rejected name returned `200 OK` with an error event in the body. A browser coped; a script would have read it as success
-- `HEAD` is deliberate in the update checker: Docker Hub charges a manifest `GET` against the pull limit but not a `HEAD` — measured, with remaining held at 100 across repeated HEADs and dropping by one on a GET — so a full sweep costs nothing against the quota. The `GET` fallback for registries that reject `HEAD` is counted and surfaced, because that path does cost budget
-
 ---
 
 ## v0.9.0 — 2026-08-12
@@ -331,10 +236,6 @@ Both predate this work — they arrived with the launch-URL code:
 - lucide-react 1.28.0 → 1.31.0
 - **music-metadata** for reading tags (handles FLAC, so a file can be inspected before conversion) and **node-id3** for writing them. `node-taglib-sharp` was rejected despite being more capable: LGPL-2.1 does not sit well with shipping a single statically-bundled executable
 - **ffmpeg** is now a registered external tool and appears in System Doctor with an install hint
-
-### Notes
-- Open-ended ranges are capped at 8 MB per response. Serving fewer bytes than requested is allowed as long as `Content-Range` describes what was sent, and it keeps `bytes=0-` against a multi-gigabyte video off the heap
-- Range responses materialise the requested slice. Handing a lazily sliced `BunFile` to this plugin produced a body that honoured the start offset but streamed to EOF — a `206` contradicting its own `Content-Range`
 
 ---
 
