@@ -1,5 +1,16 @@
 # Roadmap
 
+## v0.15.1 — 2026-12-04
+
+Update now really restarts anpan-os.
+
+### Bug fixes
+- **Update now runs the version it installed.** It put the new version in place but never restarted anpan-os, so the old one kept running and the page still showed it
+- **Restart now on the Backups page restarts too.** It had the same fault, so a staged system restore was not applied until anpan-os was restarted some other way
+- **The page waits for the new process before it reloads.** It reloaded for the first answer, which could come from the old one. If the restart is refused, it shows why, and if nothing happens for two minutes, it says so
+
+---
+
 ## v0.15.0 — 2026-12-03
 
 A terminal in the browser, behind the system's own login, with a record of the commands run in it.
