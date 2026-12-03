@@ -50,15 +50,14 @@ export class ReportReader {
     for (;;) {
       let start = data.indexOf(this.prefix);
       if (start === -1) {
-        // Only an end that could be the beginning of a prefix is worth keeping.
-        const escape = data.lastIndexOf(0x1b);
-        const tail = escape === -1 ? data.subarray(data.length) : data.subarray(escape);
-        this.rest = this.prefix.subarray(0, tail.length).equals(tail) ? Buffer.from(tail) : Buffer.alloc(0);
+        this.rest = this.beginning(data);
         return;
       }
       const end = data.indexOf(BEL, start + this.prefix.length);
       if (end === -1) {
-        this.rest = data.length - start > MAX_REPORT ? Buffer.alloc(0) : Buffer.from(data.subarray(start));
+        // The newest, as below: an older one before it was cut short.
+        const open = data.subarray(data.lastIndexOf(this.prefix));
+        this.rest = open.length > MAX_REPORT ? this.beginning(data) : Buffer.from(open);
         return;
       }
       // A report cut short, such as by Ctrl+C, has the next one's beginning before its end.
@@ -66,6 +65,13 @@ export class ReportReader {
       if (end - start <= MAX_REPORT) this.parse(data.toString("latin1", start + this.prefix.length, end));
       data = data.subarray(end + 1);
     }
+  }
+
+  /** The end of `data`, if it could be the beginning of a prefix; else nothing. */
+  private beginning(data: Buffer): Buffer {
+    const escape = data.lastIndexOf(0x1b);
+    const tail = escape === -1 ? data.subarray(data.length) : data.subarray(escape);
+    return this.prefix.subarray(0, tail.length).equals(tail) ? Buffer.from(tail) : Buffer.alloc(0);
   }
 
   private parse(report: string): void {

@@ -63,6 +63,17 @@ describe("ReportReader", () => {
     expect(reports).toMatchObject([{ command: "ls" }]);
   });
 
+  test("a report right behind one that is given up is found, wherever it is cut", () => {
+    const unfinished = `\x1b]7337;anpan;k1;start;${"A".repeat(60_000)}`;
+    const next = startReport("k1", "ls");
+    for (const cut of [1, 5, 20, next.length - 1]) {
+      const { reports, read } = reader();
+      read(unfinished + next.slice(0, cut));
+      read(next.slice(cut));
+      expect(reports).toMatchObject([{ command: "ls" }]);
+    }
+  });
+
   test("a report that never ends is given up, and later ones are found", () => {
     const { reports, read } = reader();
     read("\x1b]7337;anpan;k1;start;");
@@ -177,9 +188,10 @@ test.each([
   ["in the same text", 404, 'PROMPT_COMMAND="mine=1; $PROMPT_COMMAND; other=1"'],
   // Arrays run in full since bash 5.1.
   ["as an array",      501, 'PROMPT_COMMAND=("mine=1" "${PROMPT_COMMAND[@]}" "other=1")'],
+  ["and twice",        501, 'PROMPT_COMMAND=("$PROMPT_COMMAND" "mine=1" "$PROMPT_COMMAND" "other=1")'],
 ] as const)("bash reports the right results with something in front of the hook, %s", async (_, since, setUp) => {
   if (Number(bashVersion) < since) return;
-  const first = join(dir, `first-${since}`);
+  const first = join(dir, `first-${crypto.randomUUID()}`);
   await Bun.write(join(first, ".bash_profile"), `PS1='READY> '\n${setUp}\n`);
   const { reports, output } = await inShell([bash!, "-l"], ["false", "echo is=$mine$other", "(exit 3)"], { HOME: first });
   expect(output).toContain("is=11");

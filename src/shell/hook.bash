@@ -5,6 +5,9 @@
 # One that sets PROMPT_COMMAND without keeping what was in it leaves this out, and the
 # commands unrecorded.
 
+# Loaded a second time, by a PROMPT_COMMAND that holds the loader twice: the key is gone by now.
+[[ -z ${__anpan_key-} ]] || return 0
+
 __anpan_key=${ANPAN_TERMINAL_KEY-}
 unset ANPAN_TERMINAL_KEY ZDOTDIR   # ZDOTDIR was meant for zsh
 declare +x PROMPT_COMMAND
@@ -42,12 +45,12 @@ __anpan_prompt() {
 # of that, ahead of it: only the first command sees the exit status of what was typed.
 __anpan_load="[ ! -r ${BASH_SOURCE[0]} ] || . ${BASH_SOURCE[0]}"
 if [[ ${PROMPT_COMMAND[0]} == "$__anpan_load"* ]]; then
-  PROMPT_COMMAND[0]=${PROMPT_COMMAND[0]/"$__anpan_load"/__anpan_prompt}
+  PROMPT_COMMAND[0]=__anpan_prompt${PROMPT_COMMAND[0]#"$__anpan_load"}
 else
-  # In every element, since bash 5.1 runs them all: left in one, it would load this again.
-  PROMPT_COMMAND=("${PROMPT_COMMAND[@]//"$__anpan_load"/:}")
   PROMPT_COMMAND[0]="__anpan_prompt; ${PROMPT_COMMAND[0]}"
 fi
+# Anywhere else it may be, since bash 5.1 runs every element: it would load this file again.
+PROMPT_COMMAND=("${PROMPT_COMMAND[@]//"$__anpan_load"/:}")
 if [[ -n $__anpan_key ]] && shopt -q promptvars; then
   __anpan_user=$(command id -un)
   __anpan_last=$(__anpan_history)
