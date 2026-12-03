@@ -8,6 +8,8 @@ import {
 import { bins, commands } from "../lib/commands";
 import { envConfig } from "../env-config";
 import { listDrives } from "../lib/drives";
+import { INSTANCE_ID } from "../lib/instance";
+import { selfRestart } from "../lib/self-restart";
 import { terminalUnavailable } from "../lib/terminals";
 import { hasPowerCommand, runPowerCommand, spawnPower } from "../lib/power";
 import { UpdateError, downloadVerified, fetchLatestRelease, installBinary, isNewer, withUpdateLock } from "../lib/self-update";
@@ -108,6 +110,8 @@ export function systemPlugin(jwtSecret: string) {
         return { updateAvailable: false, currentVersion: APP_VERSION, error: e instanceof Error ? e.message : String(e) };
       }
     })
+    // Asked by a page whose restart does not happen; see lib/self-restart.
+    .get("/restart-failure", () => ({ failure: selfRestart.failure }))
     .post("/update", async ({ set }) => {
       if ((process.getuid?.() ?? -1) !== 0) { set.status = 403; return { error: "Requires root" }; }
 
@@ -134,7 +138,9 @@ export function systemPlugin(jwtSecret: string) {
  * failures to HTTP statuses. The update lock is held across the download and the replace,
  * so neither a second click nor a CLI upgrade in another process can interleave with it.
  */
-async function runUpdate(set: { status?: number | string }): Promise<Record<string, unknown>> {
+async function runUpdate(
+  set: { status?: number | string },
+): Promise<{ ok: true; restarted: boolean; instance: string } | { error: string }> {
   try {
     await withUpdateLock(async () => {
       const release = await fetchLatestRelease();
@@ -145,10 +151,10 @@ async function runUpdate(set: { status?: number | string }): Promise<Record<stri
     throw e;
   }
 
-  // Fire-and-forget restart (the response is sent before the process dies).
   const restart = service.restartSelfCommand();
-  if (restart) void Bun.$`${restart}`.quiet().nothrow();
-  return { ok: true, restarted: restart !== null };
+  if (restart) void selfRestart.request(restart);
+  // Which process this was, for the page to know the next one by.
+  return { ok: true, restarted: restart !== null, instance: INSTANCE_ID };
 }
 
 // ─── Power control ───────────────────────────────────────────────────────────

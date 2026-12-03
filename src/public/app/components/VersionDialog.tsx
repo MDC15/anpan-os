@@ -1,7 +1,8 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { CheckCircle, Download, AlertCircle } from "lucide-react";
 import { Dialog } from "./Dialog";
 import { api } from "../lib/api";
+import { reloadAfterRestart } from "../lib/service-restart";
 
 interface UpdateCheckResult {
   currentVersion: string;
@@ -27,8 +28,14 @@ export function VersionDialog({ open, onClose, version }: {
   const [updateError, setUpdateError] = useState("");
   const [restarting, setRestarting] = useState(false);
 
+  // Set while an update is followed. Stops that when the dialog's page is left, so it cannot
+  // reload another.
+  const abort = useRef<AbortController | null>(null);
+  useEffect(() => () => abort.current?.abort(), []);
+
   useEffect(() => {
-    if (!open) return;
+    // Closed during an update and opened again: still showing that update.
+    if (!open || abort.current) return;
     setResult(null);
     setUpdateError("");
     setRestarting(false);
@@ -52,36 +59,28 @@ export function VersionDialog({ open, onClose, version }: {
   const handleUpdate = async () => {
     setUpdateError("");
     setUpdating(true);
-    try {
-      const { error } = await api.api.system.update.post();
-      if (error) {
-        const msg = (error as { value?: { error?: string } }).value?.error ?? "Update failed";
-        setUpdateError(msg);
-        setUpdating(false);
-        return;
-      }
-      setRestarting(true);
-      // Poll until the server responds after restart, then reload.
-      // Give up after ~90 s (3 s initial delay + 30 retries × 3 s).
-      const MAX_RETRIES = 30;
-      let attempts = 0;
-      const poll = () => {
-        void api.api.system.info.get()
-          .then(() => { window.location.reload(); })
-          .catch(() => {
-            attempts++;
-            if (attempts >= MAX_RETRIES) {
-              setRestarting(false);
-              setUpdateError("Service did not respond after restart — please reload manually.");
-              return;
-            }
-            setTimeout(poll, 3000);
-          });
-      };
-      setTimeout(poll, 3000);
-    } catch (e: unknown) {
-      setUpdateError(e instanceof Error ? e.message : String(e));
+    const controller = abort.current = new AbortController();
+    const fail = (message: string) => {
+      if (controller.signal.aborted) return;
+      abort.current = null;
+      setUpdateError(message);
       setUpdating(false);
+      setRestarting(false);
+    };
+    try {
+      const { data, error } = await api.api.system.update.post();
+      if (error) return fail((error as { value?: { error?: string } }).value?.error ?? "Update failed");
+      if (controller.signal.aborted) return;
+      if (!("instance" in data)) return fail(data.error);
+      if (!data.restarted) {
+        return fail("The new version is installed. Restart anpan-os yourself to run it.");
+      }
+
+      setRestarting(true);
+      const problem = await reloadAfterRestart(data.instance, controller.signal);
+      if (problem !== null) fail(`The new version is installed, but anpan-os did not restart: ${problem}`);
+    } catch (e: unknown) {
+      fail(e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -143,7 +142,7 @@ export function VersionDialog({ open, onClose, version }: {
               </div>
             )}
             {updateError && (
-              <p className="text-xs text-red-400">{updateError}</p>
+              <p role="alert" className="text-xs text-red-400 wrap-anywhere">{updateError}</p>
             )}
           </div>
         )}
