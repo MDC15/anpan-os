@@ -40,6 +40,14 @@ export async function runPowerCommand(
   return { ok: false, error: `${argv.join(" ")} refused: ${detail}` };
 }
 
+/**
+ * Whether the host has the program `argv` starts with. False for a Linux without systemd,
+ * such as a container, where the menu would only offer a command that fails.
+ */
+export function hasPowerCommand(argv: string[] | null): boolean {
+  return !!argv?.[0] && Bun.which(argv[0]) !== null;
+}
+
 /** The real spawner. */
 export const spawnPower: PowerSpawner = argv =>
   Bun.spawn(argv, { stdin: "ignore", stdout: "pipe", stderr: "pipe" });

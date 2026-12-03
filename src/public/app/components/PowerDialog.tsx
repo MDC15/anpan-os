@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef } from "react";
 import { CheckCircle, CircleAlert, Loader2, PowerOff, TriangleAlert } from "lucide-react";
 import { usePowerStore } from "../stores/powerStore";
+import { useSystemStore } from "../stores/systemStore";
 import type { PowerAction, PowerStatus } from "../lib/power-flow";
 
 const ICON = "shrink-0 mt-0.5";
@@ -29,6 +30,7 @@ function titleOf(action: PowerAction, status: PowerStatus): string {
 }
 
 function Progress({ action, status }: { action: PowerAction; status: PowerStatus }) {
+  const platform = useSystemStore(s => s.platform);
   switch (status.phase) {
     case "error":
       return (
@@ -55,8 +57,10 @@ function Progress({ action, status }: { action: PowerAction; status: PowerStatus
           )}
           {status.slow && status.answered && (
             <Step icon={warning} title="The machine is still running">
-              It accepted the command over a minute ago. A service may be slow to stop:{" "}
-              <code className="font-mono text-gray-300">systemctl list-jobs</code> on the machine shows what it is waiting for.
+              It accepted the command over a minute ago. A service may be slow to stop
+              {platform === "linux"
+                ? <>: <code className="font-mono text-gray-300">systemctl list-jobs</code> on the machine shows what it is waiting for.</>
+                : "."}
             </Step>
           )}
         </>

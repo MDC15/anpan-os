@@ -56,12 +56,12 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
   /** Docker image update checker. Off on pages that have nothing to do with stacks. */
   showUpdates?: boolean;
 }) {
-  const { isRoot, hasBin, platformLabel } = useSystemStore();
+  const { isRoot, features, platform, platformLabel } = useSystemStore();
 
   // "macOS (Apple Silicon)" is more than the bar has room for; the parenthetical is the
   // part a glance does not need, and the full string stays in the tooltip.
   const shortOs = platformLabel.replace(/\s*\(.*\)\s*$/, "");
-  const canPowerCtl = isRoot && hasBin("systemctl");
+  const canPowerCtl = isRoot && features.powerControl;
   const username  = useAuthStore(s => s.username);
   const avatarUrl = useAuthStore(s => s.avatarUrl);
   const onAccountPage = currentPath === "/account" || currentPath.startsWith("/account/");
@@ -320,7 +320,10 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
       title={confirm === "shutdown" ? "Shut down this machine?" : "Restart this machine?"}
       message={confirm === "shutdown"
         ? "Every app stops, and anpan-os with them. The machine stays off until someone turns it on again."
-        : "Every app stops while the machine restarts, and anpan-os comes back with it."}
+        : platform === "darwin"
+          // Docker on a Mac is an app of its own, and FileVault holds startup at the login screen.
+          ? "Every app stops while the Mac restarts. Apps come back only if Docker (Docker Desktop, Colima, …) is set to start by itself. With FileVault on, the Mac may wait for a password before anpan-os can start."
+          : "Every app stops while the machine restarts, and anpan-os comes back with it."}
       confirmLabel={confirm === "shutdown" ? "Shut down" : "Restart"}
       danger
       onConfirm={() => { if (confirm) startPower(confirm); }}
