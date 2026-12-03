@@ -77,6 +77,8 @@ const RESET = Buffer.from("\x1bc");
 export class Replay {
   private chunks: Uint8Array[] = [];
   private size = 0;
+  /** Bytes ever printed, kept or not. */
+  total = 0;
   /** Whether older output was dropped, so the screen may not be fully reproduced. */
   truncated = false;
 
@@ -85,6 +87,7 @@ export class Replay {
   push(chunk: Uint8Array): void {
     this.chunks.push(chunk);
     this.size += chunk.length;
+    this.total += chunk.length;
     while (this.size > this.limit && this.chunks.length > 0) {
       const first = this.chunks[0]!;
       const excess = this.size - this.limit;
@@ -100,10 +103,11 @@ export class Replay {
   }
 
   /**
-   * A reset and the kept output. Output cut at its start begins at the next line, where
-   * there is one nearby, so it does not open with half an escape sequence or character.
+   * The kept output in two parts: a reset and what was printed up to `seen` (a value `total`
+   * had), and what came after. Output cut at its start begins at the next line, where there
+   * is one nearby, so it does not open with half an escape sequence or character.
    */
-  read(): Uint8Array {
+  read(seen: number): { again: Uint8Array; fresh: Uint8Array } {
     const all = Buffer.concat(this.chunks);
     let from = 0;
     if (this.truncated) {
@@ -111,7 +115,8 @@ export class Replay {
       // No line starts nearby: at least not in the middle of a UTF-8 character.
       while (from < 3 && (all[from]! & 0xc0) === 0x80) from++;
     }
-    return Buffer.concat([RESET, all.subarray(from)]);
+    const split = Math.max(from, all.length - (this.total - seen));
+    return { again: Buffer.concat([RESET, all.subarray(from, split)]), fresh: all.subarray(split) };
   }
 }
 
@@ -124,6 +129,8 @@ interface Terminal {
   socket: TerminalSocket | null;
   /** The browser could not keep up: nothing is sent until it has, then the replay is. */
   behind: boolean;
+  /** How much of the output, as `replay.total` counts it, some browser was sent. */
+  seen: number;
   /** Runs out when no browser came back. */
   keepTimer: Timer | null;
 }
@@ -167,8 +174,14 @@ export class TerminalManager {
 
     // Asked after the terminal is registered, not before. A sign-out that came first is seen
     // here, and one that comes later finds the terminal through closeSession.
-    const active = await this.deps.isActive(owner).catch(() => false);
-    if (!active) this.closeSession(owner.sid);
+    const active = await this.deps.isActive(owner).catch(() => null);
+    if (active === false) this.closeSession(owner.sid);
+    // The question failed, which says nothing about the session: its terminals stay, and this
+    // connection is dropped so that the browser asks again.
+    if (active === null) {
+      this.disconnect(socket);
+      socket.close(1011, "Could not check the session.");
+    }
   }
 
   private start(owner: TerminalOwner, socket: TerminalSocket, size: TerminalSize): boolean {
@@ -194,7 +207,7 @@ export class TerminalManager {
       socket.close(TERMINAL_CLOSE.failed, "The login program could not be started.");
       return false;
     }
-    terminal = { id, owner, pty, size, replay, socket, behind: false, keepTimer: null };
+    terminal = { id, owner, pty, size, replay, socket, behind: false, seen: 0, keepTimer: null };
     this.terminals.set(id, terminal);
     this.bySocket.set(socket, terminal);
     this.watchSessions();
@@ -300,12 +313,18 @@ export class TerminalManager {
     // be told to wait. Past this point the browser gets the latest output, not all of it.
     if (terminal.socket.buffered() > BEHIND_BYTES) { terminal.behind = true; return; }
     terminal.socket.send(data);
+    terminal.seen = terminal.replay.total;
   }
 
   private sendReplay(terminal: Terminal): void {
     if (!terminal.socket) return;
+    // Apart, because a program may have asked the terminal something that no browser was sent
+    // yet. It still waits for the answer, and the browser gives none to a replay.
+    const { again, fresh } = terminal.replay.read(terminal.seen);
     this.tell(terminal.socket, { type: "replay" });
-    terminal.socket.send(terminal.replay.read());
+    terminal.socket.send(again);
+    if (fresh.length > 0) terminal.socket.send(fresh);
+    terminal.seen = terminal.replay.total;
     // With its start cut off, the output may not draw a full-screen program's whole screen.
     // Such programs draw it again when the size changes.
     if (terminal.replay.truncated) this.redraw(terminal);

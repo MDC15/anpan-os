@@ -13,11 +13,17 @@ unset ANPAN_TERMINAL_KEY
 if [[ -o interactive && -n "$__anpan_key" ]]; then
   __anpan_b64() { builtin print -rn -- "$1" | command base64 | command tr -d '\n' }
 
+  # The line before zsh tidies it for the history. With HIST_REDUCE_BLANKS, preexec gets it
+  # without its first space, which is how someone says it should not be recorded.
+  __anpan_addhistory() {
+    __anpan_typed="$1"
+    return 0
+  }
+
   __anpan_preexec() {
     emulate -L zsh
     __anpan_recorded=
-    # $1 is the line as typed. One that starts with a space is kept out, as it is from history.
-    [[ -z "$1" || "$1" == [[:space:]]* ]] && return 0
+    [[ -z "$1" || -z "${__anpan_typed-}" || "$__anpan_typed" == [[:space:]]* ]] && return 0
     __anpan_recorded=1
     builtin printf '\e]7337;anpan;%s;start;%s;%s;%s\a' "$__anpan_key" \
       "$(__anpan_b64 "${(%):-%n}")" "$(__anpan_b64 "$PWD")" "$(__anpan_b64 "${1[1,4096]}")"
@@ -30,7 +36,8 @@ if [[ -o interactive && -n "$__anpan_key" ]]; then
     return $exit_status
   }
 
-  typeset -ga preexec_functions precmd_functions
+  typeset -ga zshaddhistory_functions preexec_functions precmd_functions
+  zshaddhistory_functions+=(__anpan_addhistory)
   preexec_functions+=(__anpan_preexec)
   precmd_functions=(__anpan_precmd $precmd_functions)
 fi

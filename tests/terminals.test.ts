@@ -139,7 +139,8 @@ describe("going back to a terminal", () => {
     expect(ptys).toHaveLength(1);
     expect(second.resumed).toBe(true);
     expect(second.events.map(e => e.type)).toEqual(["ready", "replay"]);
-    expect(second.output).toEqual(["\x1bcbefore meanwhile"]);
+    // Apart: what the first browser was sent, and what is new and may hold open questions.
+    expect(second.output).toEqual(["\x1bcbefore ", "meanwhile"]);
     expect(first.output).toEqual(["before "]);
   });
 
@@ -202,6 +203,20 @@ describe("signing out", () => {
     expect(manager.count).toBe(0);
   });
 
+  test("a check that fails drops the connection, and leaves every terminal", async () => {
+    let fail = false;
+    const { manager, ptys, connect } = setUp({ active: () => { if (fail) throw new Error("database is locked"); return true; } });
+    const first = await connect();
+    fail = true;
+    const second = await connect();
+    expect(second.closed?.code).toBe(1011);
+    expect(first.closed).toBeNull();
+    expect(manager.count).toBe(2);
+    fail = false;
+    expect((await connect(owner(), second.id)).resumed).toBe(true);
+    expect(ptys.some(p => p.hungUp)).toBe(false);
+  });
+
   test("a session that ends some other way is noticed later", async () => {
     let active = true;
     const { connect } = setUp({ active: () => active, sessionCheckMs: 10 });
@@ -230,7 +245,7 @@ describe("a browser that cannot keep up", () => {
     manager.drained(socket);
     ptys[0]!.print(bytes("d"));
     expect(socket.events.at(-1)).toEqual({ type: "replay" });
-    expect(socket.output).toEqual(["a", "\x1bcabc", "d"]);
+    expect(socket.output).toEqual(["a", "\x1bca", "bc", "d"]);
   });
 });
 
@@ -241,23 +256,37 @@ describe("Replay", () => {
     expect(replay.truncated).toBe(false);
     replay.push(bytes("two\nthree\n"));
     expect(replay.truncated).toBe(true);
-    expect(text(replay.read())).toBe("\x1bcthree\n");
+    expect(text(replay.read(replay.total).again)).toBe("\x1bcthree\n");
   });
 
   test("does not start in the middle of a character, and leaves short output alone", () => {
     const cut = new Replay(4);
     cut.push(bytes("aébc"));                             // 5 bytes: the cut is inside "é"
     cut.push(bytes("d"));
-    expect(text(cut.read())).toBe("\x1bcbcd");
+    expect(text(cut.read(cut.total).again)).toBe("\x1bcbcd");
     const whole = new Replay(10);
     whole.push(Uint8Array.of(0x9b, 0x41));
-    expect(Buffer.from(whole.read())).toEqual(Buffer.from([0x1b, 0x63, 0x9b, 0x41]));
+    expect(Buffer.from(whole.read(whole.total).again)).toEqual(Buffer.from([0x1b, 0x63, 0x9b, 0x41]));
   });
 
   test("a single chunk over the limit keeps its end", () => {
     const replay = new Replay(4);
     replay.push(bytes("abcdefgh"));
-    expect(text(replay.read())).toBe("\x1bcefgh");
+    expect(text(replay.read(replay.total).again)).toBe("\x1bcefgh");
+  });
+
+  test("tells apart what was seen, also when its beginning or all of it was dropped", () => {
+    const read = (replay: Replay, seen: number) => {
+      const { again, fresh } = replay.read(seen);
+      return [text(again).slice(2), text(fresh)];
+    };
+    const replay = new Replay(6);
+    replay.push(bytes("abcd"));
+    replay.push(bytes("efgh"));
+    expect(read(replay, 0)).toEqual(["", "cdefgh"]);
+    expect(read(replay, 1)).toEqual(["", "cdefgh"]);
+    expect(read(replay, 4)).toEqual(["cd", "efgh"]);
+    expect(read(replay, 8)).toEqual(["cdefgh", ""]);
   });
 });
 

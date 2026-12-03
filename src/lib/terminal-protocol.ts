@@ -20,9 +20,10 @@ export type TerminalEvent =
   /** The first message. `resumed` is false for a new login. */
   | { type: "ready"; id: string; resumed: boolean }
   /**
-   * The next binary frame is earlier output again, after a reconnect or when the browser
-   * fell behind. It begins with a full reset. Programs' questions to the terminal are in it
-   * too, so what the terminal answers while drawing it must not be sent.
+   * The next binary frame, and only that one, is output a browser was already sent, after a
+   * reconnect or when the browser fell behind. It begins with a full reset. Programs' questions
+   * to the terminal are in it too, so what the terminal answers while drawing it must not be
+   * sent. Output that no browser was sent yet follows as usual.
    */
   | { type: "replay" }
   | { type: "pong" };

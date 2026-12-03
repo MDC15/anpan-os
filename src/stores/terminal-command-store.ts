@@ -14,8 +14,9 @@ export class TerminalCommandStore {
   static async start(row: NewTerminalCommand): Promise<number> {
     const [added] = await db.insert(terminalCommands).values(row).returning({ id: terminalCommands.id });
     const id = added!.id;
-    // Now and then rather than every time; the limit need not be exact.
-    if (id % 100 === 0) await db.delete(terminalCommands).where(lte(terminalCommands.id, id - KEPT_COMMANDS));
+    // Ids only grow, so this is the oldest ones. Failing to drop them must not lose the new one.
+    await db.delete(terminalCommands).where(lte(terminalCommands.id, id - KEPT_COMMANDS))
+      .catch(e => console.error("[terminal] could not drop old commands:", e));
     return id;
   }
 

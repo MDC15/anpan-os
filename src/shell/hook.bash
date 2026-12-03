@@ -2,6 +2,8 @@
 #
 # bash reads this at its first prompt: the terminal is started with a PROMPT_COMMAND that
 # loads it. By then the user's own startup files have run, and nothing of them was replaced.
+# One that sets PROMPT_COMMAND without keeping what was in it leaves this out, and the
+# commands unrecorded.
 
 __anpan_key=${ANPAN_TERMINAL_KEY-}
 unset ANPAN_TERMINAL_KEY ZDOTDIR   # ZDOTDIR was meant for zsh
@@ -27,11 +29,12 @@ __anpan_start() {
     "$(__anpan_b64 "$__anpan_user")" "$(__anpan_b64 "$PWD")" "$(__anpan_b64 "${line:0:4096}")"
 }
 
+# At every prompt, whether or not a start was reported: PS0 runs in a subshell and cannot leave
+# word. The server ends the command that is running, if there is one.
 __anpan_prompt() {
-  local exit_status=$? entry
-  entry=$(__anpan_history)
-  [[ $entry != "$__anpan_last" ]] && builtin printf '\e]7337;anpan;%s;end;%s\a' "$__anpan_key" "$exit_status"
-  __anpan_last=$entry
+  local exit_status=$?
+  builtin printf '\e]7337;anpan;%s;end;%s\a' "$__anpan_key" "$exit_status"
+  __anpan_last=$(__anpan_history)
   return $exit_status
 }
 

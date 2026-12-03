@@ -48,7 +48,7 @@ export class ReportReader {
   read(output: Uint8Array): void {
     let data = this.rest.length > 0 ? Buffer.concat([this.rest, output]) : Buffer.from(output.buffer, output.byteOffset, output.byteLength);
     for (;;) {
-      const start = data.indexOf(this.prefix);
+      let start = data.indexOf(this.prefix);
       if (start === -1) {
         // Only an end that could be the beginning of a prefix is worth keeping.
         const escape = data.lastIndexOf(0x1b);
@@ -56,13 +56,14 @@ export class ReportReader {
         this.rest = this.prefix.subarray(0, tail.length).equals(tail) ? Buffer.from(tail) : Buffer.alloc(0);
         return;
       }
-      const from = start + this.prefix.length;
-      const end = data.indexOf(BEL, from);
+      const end = data.indexOf(BEL, start + this.prefix.length);
       if (end === -1) {
         this.rest = data.length - start > MAX_REPORT ? Buffer.alloc(0) : Buffer.from(data.subarray(start));
         return;
       }
-      this.parse(data.toString("latin1", from, end));
+      // A report cut short, such as by Ctrl+C, has the next one's beginning before its end.
+      start = data.lastIndexOf(this.prefix, end);
+      if (end - start <= MAX_REPORT) this.parse(data.toString("latin1", start + this.prefix.length, end));
       data = data.subarray(end + 1);
     }
   }

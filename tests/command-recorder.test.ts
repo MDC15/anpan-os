@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { ReportReader, createRecording, hookEnv, installHooks } from "../src/lib/command-recorder";
 import type { HookReport } from "../src/lib/command-recorder";
 import { spawnPty } from "../src/lib/terminals";
-import { COMMANDS_PAGE, TerminalCommandStore } from "../src/stores/terminal-command-store";
+import { db } from "../src/db/index";
+import { terminalCommands } from "../src/db/schema";
+import { COMMANDS_PAGE, KEPT_COMMANDS, TerminalCommandStore } from "../src/stores/terminal-command-store";
 import { createApp } from "../src/app";
 import { TEST_JWT, loginAs } from "./helpers";
 
@@ -44,6 +46,21 @@ describe("ReportReader", () => {
     read(startReport("guess", "rm -rf /"));
     read("\x1b]7337;anpan;k1;end;none\x07\x1b]7337;anpan;k1;start;x\x07");
     expect(reports).toEqual([]);
+  });
+
+  test("a report cut short does not take the next one with it", () => {
+    const { reports, read } = reader();
+    read("\x1b]7337;anpan;k1;start;YW5h;^C\r\n$ \x1b]7337;anpan;k1;end;130\x07");
+    expect(reports).toEqual([{ type: "end", exitCode: 130 }]);
+  });
+
+  test("a report that is too long is left out, in one read or in many", () => {
+    const { reports, read } = reader();
+    const long = startReport("k1", "x".repeat(60_000));
+    read(long);
+    for (let i = 0; i < long.length; i += 1000) read(long.slice(i, i + 1000));
+    read(startReport("k1", "ls"));
+    expect(reports).toMatchObject([{ command: "ls" }]);
   });
 
   test("a report that never ends is given up, and later ones are found", () => {
@@ -138,6 +155,19 @@ describe.each([
   });
 });
 
+test.skipIf(!zsh)("zsh leaves out a command that starts with a space, also where its history drops the space", async () => {
+  const tidy = join(dir, "tidy");
+  await Bun.write(join(tidy, ".zshrc"), "PS1='READY> '\nunsetopt zle prompt_cr\nHISTSIZE=100\nsetopt hist_reduce_blanks\n");
+  const { commands, output } = await inShell([zsh!, "-l"], ["  echo hid''den", "echo   shown"], { HOME: tidy });
+  expect(output).toContain("hidden");
+  expect(commands).toEqual(["echo shown"]);
+});
+
+test.skipIf(Number(bashVersion) < 404)("a bash command that clears the history still ends", async () => {
+  const { reports } = await inShell([bash!, "-l"], ["history -c"]);
+  expect(reports.map(r => r.type)).toEqual(["start", "end"]);
+});
+
 test.skipIf(!zsh)("zsh still reads the user's .zshenv", async () => {
   const { output } = await inShell([zsh!, "-l"], ["echo env=$FROM_ZSHENV"]);
   expect(output).toContain("env=1");
@@ -198,6 +228,14 @@ describe("the record", () => {
     const error = console.error;
     console.error = () => {};
     try { expect(createRecording("t1", "admin", "/proc/nope/shell")).toBeNull(); } finally { console.error = error; }
+  });
+
+  test("keeps only the latest, whatever their number is", async () => {
+    const first = await add("old");
+    await db.insert(terminalCommands).values({ id: first + KEPT_COMMANDS - 1, terminalId: "t", username: "admin", systemUser: "ana", cwd: "/", command: "near", startedAt: new Date() });
+    expect((await list()).commands.map(c => c.command)).toEqual(["near", "old"]);
+    await add("new");
+    expect((await list()).commands.map(c => c.command)).toEqual(["new", "near"]);
   });
 
   test("can be searched, with % and _ as themselves", async () => {
