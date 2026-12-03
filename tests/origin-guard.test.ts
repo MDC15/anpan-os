@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../src/app";
-import { crossSiteRefusal } from "../src/lib/origin-check";
+import { crossSiteRefusal, crossSiteSocketRefusal } from "../src/lib/origin-check";
 import { TEST_JWT, loginAs } from "./helpers";
 
 /**
@@ -71,6 +71,24 @@ describe("crossSiteRefusal", () => {
 
   test("an Origin that is not a valid origin is refused", () => {
     expect(crossSiteRefusal(req("POST", { host: "anpan.local:5000", origin: "not a url" }), [])).not.toBeNull();
+  });
+});
+
+describe("crossSiteSocketRefusal", () => {
+  const open = (headers: Record<string, string>, allowed: string[] = []) => crossSiteSocketRefusal(req("GET", headers), allowed);
+
+  test("judges the GET that opens a WebSocket, and wants an Origin", () => {
+    const host = "anpan.local:5000";
+    expect(open({ host, origin: "http://anpan.local:5000" })).toBeNull();
+    expect(open({ host, origin: EVIL })).toContain(EVIL);
+    expect(open({ host })).not.toBeNull();
+    expect(open({ host, referer: "http://anpan.local:5000/" })).not.toBeNull();
+  });
+
+  test("a configured origin passes behind a proxy that rewrites Host", () => {
+    const rewritten = { host: "127.0.0.1:5000", origin: "https://anpan.example" };
+    expect(open(rewritten)).not.toBeNull();
+    expect(open(rewritten, ["https://anpan.example"])).toBeNull();
   });
 });
 

@@ -17,8 +17,9 @@ import type { TerminalEvent } from "./terminal-protocol";
  * session would be a root prompt. `login` also sets up what a real login has — groups,
  * limits, the tty's owner, a session of its own outside the service's cgroup.
  *
- * The password goes through here as typed bytes and is neither kept nor logged. The output
- * kept for a reconnect does not hold it, since `login` does not echo it.
+ * The password goes through here as typed bytes and is neither kept nor logged. `login` does
+ * not echo it, so it is not in the output kept for a reconnect either — unless it was typed
+ * before the prompt for it, when any terminal shows it.
  */
 
 /** A program running in a pseudo-terminal. */
@@ -104,8 +105,13 @@ export class Replay {
    */
   read(): Uint8Array {
     const all = Buffer.concat(this.chunks);
-    const newline = this.truncated ? all.subarray(0, 8192).indexOf(0x0a) : -1;
-    return Buffer.concat([RESET, all.subarray(newline + 1)]);
+    let from = 0;
+    if (this.truncated) {
+      from = all.subarray(0, 8192).indexOf(0x0a) + 1;
+      // No line starts nearby: at least not in the middle of a UTF-8 character.
+      while (from < 3 && (all[from]! & 0xc0) === 0x80) from++;
+    }
+    return Buffer.concat([RESET, all.subarray(from)]);
   }
 }
 

@@ -244,6 +244,16 @@ describe("Replay", () => {
     expect(text(replay.read())).toBe("\x1bcthree\n");
   });
 
+  test("does not start in the middle of a character, and leaves short output alone", () => {
+    const cut = new Replay(4);
+    cut.push(bytes("aébc"));                             // 5 bytes: the cut is inside "é"
+    cut.push(bytes("d"));
+    expect(text(cut.read())).toBe("\x1bcbcd");
+    const whole = new Replay(10);
+    whole.push(Uint8Array.of(0x9b, 0x41));
+    expect(Buffer.from(whole.read())).toEqual(Buffer.from([0x1b, 0x63, 0x9b, 0x41]));
+  });
+
   test("a single chunk over the limit keeps its end", () => {
     const replay = new Replay(4);
     replay.push(bytes("abcdefgh"));

@@ -124,6 +124,7 @@ describe("TerminalLink", () => {
     expect(status()).toEqual({ phase: "reconnecting" });
     for (let t = 0; t <= TERMINAL_KEEP_MS; t += 5000) await pass(5000);
     expect(status()).toMatchObject({ phase: "ended", next: "new" });
+    expect(remembered).toBeNull();                      // a new session, not the old one
     const tries = statuses.length;
     await pass(60_000);
     expect(statuses).toHaveLength(tries);
@@ -132,7 +133,7 @@ describe("TerminalLink", () => {
   test.each([
     ["ended",     "new",    null],
     ["signedOut", "new",    null],
-    ["limit",     "new",    "t1"],
+    ["limit",     "new",    null],
     ["takenOver", "return", "t1"],
   ] as const)("when the server closes it (%s), it does not reconnect", async (why, next, kept) => {
     await start();
@@ -156,6 +157,18 @@ describe("TerminalLink", () => {
     for (let i = 0; i < 3; i++) { await pass(5000); last().drop(); }
     expect(status()).toMatchObject({ phase: "ended", reason: expect.stringContaining("must allow WebSockets") });
     expect(sockets).toHaveLength(3);
+  });
+
+  test("a connection on which nothing is ever said is given up and tried again", async () => {
+    link.start(SIZE);
+    await pass(0);
+    await pass(15_000);
+    expect(sockets[0]!.closedByPage).toBe(true);
+    expect(status()).toEqual({ phase: "reconnecting" });
+    await pass(500);
+    last().ready();
+    await pass(20_000);
+    expect(status()).toEqual({ phase: "open" });
   });
 
   test("a connection that died in silence is noticed, and one that answers is kept", async () => {

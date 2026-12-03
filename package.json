@@ -1,6 +1,6 @@
 {
   "name": "anpan-os",
-  "version": "0.14.4",
+  "version": "0.14.5",
   "module": "src/index.ts",
   "type": "module",
   "private": true,

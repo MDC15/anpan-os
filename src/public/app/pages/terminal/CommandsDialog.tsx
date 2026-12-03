@@ -40,6 +40,8 @@ function Commands() {
   const [search, setSearch] = useState("");
   const [rows, setRows] = useState<CommandRow[] | null>(null);
   const [more, setMore] = useState(false);
+  /** The search the rows answer, which is not the typed one until its answer is here. */
+  const [shown, setShown] = useState("");
   const [recording, setRecording] = useState(true);
   const [error, setError] = useState("");
   const [loadingMore, setLoadingMore] = useState(false);
@@ -57,6 +59,7 @@ function Commands() {
       if (error) throw new Error(`The server answered ${error.status}.`);
       setRows(old => (before === undefined ? data.commands : [...(old ?? []), ...data.commands]));
       setMore(data.more);
+      setShown(term);
       setRecording(data.recording);
       setError("");
     } catch (e) {
@@ -73,7 +76,7 @@ function Commands() {
     const last = rows?.at(-1);
     if (!last) return;
     setLoadingMore(true);
-    await load(search.trim(), last.id);
+    await load(shown, last.id);
     setLoadingMore(false);
   };
 
@@ -129,7 +132,7 @@ function Commands() {
           })}
         </ul>
       )}
-      {more && (
+      {more && shown === search.trim() && (
         <button type="button" onClick={() => void loadMore()} disabled={loadingMore} className={QUIET_BUTTON}>
           {loadingMore && <Loader2 size={12} aria-hidden="true" className="animate-spin motion-reduce:animate-none" />}
           Show older

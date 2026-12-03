@@ -82,7 +82,8 @@ export function TerminalPage({ onNavigate }: { onNavigate: (path: string) => voi
       },
       onOutput: (data, replay) => {
         if (!replay) return term.write(data);
-        replaying++;
+        // Writing is queued: output before the replay may still hold questions to answer.
+        term.write("", () => { replaying++; });
         term.write(data, () => { replaying--; });
       },
       onStartedOver: () => term.write("\x1bc\x1b[2mThe earlier session is gone. This is a new login.\x1b[0m\r\n\r\n"),

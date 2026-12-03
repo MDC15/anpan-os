@@ -44,6 +44,8 @@ const RETRY_MAX_MS = 5000;
 const PING_MS = 25_000;
 /** How long the answer may take before the connection counts as lost. */
 const PONG_MS = 10_000;
+/** How long the server may take to say the terminal is ready, once connected to. */
+const READY_MS = 15_000;
 /** Connections refused in a row, by a server that says yes, before it is called a proxy's doing. */
 const REFUSED_MAX = 3;
 /** Input is sent in pieces, so a large paste is not one frame a proxy may refuse. */
@@ -61,6 +63,7 @@ export class TerminalLink {
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private pingTimer: ReturnType<typeof setInterval> | undefined;
   private pongTimer: ReturnType<typeof setTimeout> | undefined;
+  private readyTimer: ReturnType<typeof setTimeout> | undefined;
   private retries = 0;
   private refused = 0;
   /** When the connection was lost, or null while it is up. */
@@ -130,6 +133,8 @@ export class TerminalLink {
     this.socket = socket;
     this.replayNext = false;
     let ready = false;
+    // A proxy may accept the connection and pass nothing on.
+    this.readyTimer = setTimeout(() => this.closed(1006, "", false), READY_MS);
     socket.onmessage = e => {
       clearTimeout(this.pongTimer);
       this.pongTimer = undefined;
@@ -142,6 +147,7 @@ export class TerminalLink {
       if (event.type === "replay") this.replayNext = true;
       if (event.type === "ready") {
         ready = true;
+        clearTimeout(this.readyTimer);
         this.retries = 0;
         this.refused = 0;
         this.lostAt = null;
@@ -165,8 +171,6 @@ export class TerminalLink {
       case TERMINAL_CLOSE.ended:
       case TERMINAL_CLOSE.failed:
       case TERMINAL_CLOSE.signedOut:
-        this.deps.remembered.set(null);
-        return this.finish(reason, "new");
       case TERMINAL_CLOSE.limit:
         return this.finish(reason, "new");
       case TERMINAL_CLOSE.takenOver:
@@ -194,6 +198,8 @@ export class TerminalLink {
 
   private finish(reason: string, next: "return" | "new"): void {
     this.stop();
+    // "New session" must not lead back to the old one, which the server may still have.
+    if (next === "new") this.deps.remembered.set(null);
     this.handlers.onStatus({ phase: "ended", reason, next });
   }
 
@@ -208,6 +214,7 @@ export class TerminalLink {
 
   private dropSocket(): void {
     clearInterval(this.pingTimer);
+    clearTimeout(this.readyTimer);
     clearTimeout(this.pongTimer);
     this.pongTimer = undefined;
     const socket = this.socket;
