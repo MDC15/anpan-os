@@ -173,11 +173,17 @@ test.skipIf(!zsh)("zsh still reads the user's .zshenv", async () => {
   expect(output).toContain("env=1");
 });
 
-test.skipIf(Number(bashVersion) < 404)("bash reports the right result with something in front of the hook", async () => {
-  const first = join(dir, "first");
-  await Bun.write(join(first, ".bash_profile"), "PS1='READY> '\nPROMPT_COMMAND=\"mine=1; $PROMPT_COMMAND; other=1\"\n");
-  const { reports } = await inShell([bash!, "-l"], ["false", "echo $mine$other"], { HOME: first });
-  expect(reports.filter(r => r.type === "end")).toEqual([{ type: "end", exitCode: 1 }, { type: "end", exitCode: 0 }]);
+test.each([
+  ["in the same text", 404, 'PROMPT_COMMAND="mine=1; $PROMPT_COMMAND; other=1"'],
+  // Arrays run in full since bash 5.1.
+  ["as an array",      501, 'PROMPT_COMMAND=("mine=1" "${PROMPT_COMMAND[@]}" "other=1")'],
+] as const)("bash reports the right results with something in front of the hook, %s", async (_, since, setUp) => {
+  if (Number(bashVersion) < since) return;
+  const first = join(dir, `first-${since}`);
+  await Bun.write(join(first, ".bash_profile"), `PS1='READY> '\n${setUp}\n`);
+  const { reports, output } = await inShell([bash!, "-l"], ["false", "echo is=$mine$other", "(exit 3)"], { HOME: first });
+  expect(output).toContain("is=11");
+  expect(reports.map(r => (r.type === "end" ? r.exitCode : r.command))).toEqual(["false", 1, "echo is=$mine$other", 0, "(exit 3)", 3]);
 });
 
 test.skipIf(!bash)("bash without the hook's file starts as usual", async () => {

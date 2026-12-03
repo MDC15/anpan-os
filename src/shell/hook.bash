@@ -44,7 +44,9 @@ __anpan_load="[ ! -r ${BASH_SOURCE[0]} ] || . ${BASH_SOURCE[0]}"
 if [[ ${PROMPT_COMMAND[0]} == "$__anpan_load"* ]]; then
   PROMPT_COMMAND[0]=${PROMPT_COMMAND[0]/"$__anpan_load"/__anpan_prompt}
 else
-  PROMPT_COMMAND[0]="__anpan_prompt; ${PROMPT_COMMAND[0]//"$__anpan_load"/:}"
+  # In every element, since bash 5.1 runs them all: left in one, it would load this again.
+  PROMPT_COMMAND=("${PROMPT_COMMAND[@]//"$__anpan_load"/:}")
+  PROMPT_COMMAND[0]="__anpan_prompt; ${PROMPT_COMMAND[0]}"
 fi
 if [[ -n $__anpan_key ]] && shopt -q promptvars; then
   __anpan_user=$(command id -un)
