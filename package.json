@@ -27,7 +27,7 @@
     "@simplewebauthn/server": "^13.3.3",
     "drizzle-orm": "^0.45.4",
     "elysia": "^1.4.32",
-    "lucide-react": "^1.82.0",
+    "lucide-react": "^1.86.0",
     "music-metadata": "^11.16.1",
     "node-id3": "^0.2.9",
     "plyr": "^3.8.5",
