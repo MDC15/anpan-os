@@ -3,7 +3,8 @@
  * spawner is never passed, so no test can restart or shut down the machine it runs on.
  */
 import { describe, expect, test } from "bun:test";
-import { runPowerCommand, type PowerProcess } from "../src/lib/power";
+import { hasPowerCommand, runPowerCommand, type PowerProcess } from "../src/lib/power";
+import { LaunchdServiceProvider, SystemdServiceProvider } from "../src/lib/providers/service";
 
 /** A fake process that exits with `code` after `afterMs`, having written `stderr`. */
 function fake(code: number | null, stderr = "", afterMs = 0): () => PowerProcess {
@@ -39,5 +40,27 @@ describe("runPowerCommand", () => {
   test("a refusal with nothing to say names its exit code", async () => {
     const result = await runPowerCommand(["shutdown", "-r", "now"], fake(3));
     expect(result).toEqual({ ok: false, error: "shutdown -r now refused: exit code 3" });
+  });
+});
+
+describe("hasPowerCommand", () => {
+  test("true for a program the host has", () => {
+    expect(hasPowerCommand(["sh", "-c", "true"])).toBe(true);
+  });
+
+  test("false for one it does not have, and for no command at all", () => {
+    expect(hasPowerCommand(["anpan-no-such-program"])).toBe(false);
+    expect(hasPowerCommand([])).toBe(false);
+    expect(hasPowerCommand(null)).toBe(false);
+  });
+
+  test("a Mac needs shutdown, not systemctl", () => {
+    expect(new LaunchdServiceProvider().rebootCommand()).toEqual(["shutdown", "-r", "now"]);
+    expect(new LaunchdServiceProvider().poweroffCommand()).toEqual(["shutdown", "-h", "now"]);
+    expect(new SystemdServiceProvider().rebootCommand()).toEqual(["systemctl", "reboot"]);
+  });
+
+  test.if(process.platform === "darwin")("a real Mac has it", () => {
+    expect(hasPowerCommand(new LaunchdServiceProvider().rebootCommand())).toBe(true);
   });
 });

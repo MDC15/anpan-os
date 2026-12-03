@@ -8,7 +8,7 @@ import {
 import { bins, commands } from "../lib/commands";
 import { envConfig } from "../env-config";
 import { listDrives } from "../lib/drives";
-import { runPowerCommand, spawnPower } from "../lib/power";
+import { hasPowerCommand, runPowerCommand, spawnPower } from "../lib/power";
 import { UpdateError, downloadVerified, fetchLatestRelease, installBinary, isNewer, withUpdateLock } from "../lib/self-update";
 
 // Injected at build time via define; falls back to reading package.json from CWD in dev.
@@ -36,7 +36,11 @@ export function systemPlugin(jwtSecret: string) {
         platform:  PLATFORM,
         arch:      ARCH,
         platformLabel: PLATFORM_LABEL,
-        features:  { ...FEATURES, samba: provider !== null },
+        features:  {
+          ...FEATURES,
+          samba:        provider !== null,
+          powerControl: FEATURES.powerControl && hasPowerCommand(service.rebootCommand()),
+        },
         // `reason` is advice for a host that cannot manage shares at all. Emitting it
         // beside a working provider produced a self-contradicting payload — "installed,
         // and also: no SMB server found" — so readiness comes from the provider instead.
