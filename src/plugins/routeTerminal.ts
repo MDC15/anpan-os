@@ -5,6 +5,7 @@ import { bearerCredential } from "../lib/api-key-auth";
 import { crossSiteSocketRefusal } from "../lib/origin-check";
 import { verifySession } from "../lib/session-auth";
 import { terminals, terminalUnavailable } from "../lib/terminals";
+import { TerminalCommandStore } from "../stores/terminal-command-store";
 import type { TerminalOwner, TerminalSocket } from "../lib/terminals";
 import type { TerminalEvent } from "../lib/terminal-protocol";
 import { originGuard } from "./originGuard";
@@ -55,6 +56,9 @@ function handleRequest(socket: TerminalSocket, message: unknown): void {
  *   POST /api/terminal/check → { ok: true }, or why a terminal cannot be opened. A browser is
  *                              not told why a WebSocket was refused; this is how it finds out.
  *   WS   /api/terminal       → ?cols&rows, and ?id to return to a terminal
+ *   GET    /api/terminal/commands → the commands run in terminals, newest first; ?search, and
+ *                                   ?before=<id> for older ones
+ *   DELETE /api/terminal/commands → forget them all
  *
  * Not behind authGuard, which accepts API keys: a key is for managing apps, and a Bearer
  * credential is refused here whatever its scope.
@@ -77,10 +81,28 @@ export function terminalPlugin(jwtSecret: string) {
       }
       const session = await verifySession(jwtCtx, anpan_session.value);
       if (!session) return status(401, { error: "Not authenticated" });
-      const unavailable = terminalUnavailable();
-      if (unavailable) return status(409, { error: unavailable });
       const owner: TerminalOwner = { sid: session.sid, userId: session.user.id, username: session.user.username };
       return { owner };
+    })
+
+    .get("/commands", async ({ query }) => ({
+      recording: config.recordCommands,
+      ...(await TerminalCommandStore.list(query)),
+    }), {
+      query: t.Object({
+        search: t.Optional(t.String({ maxLength: 200 })),
+        before: t.Optional(t.Numeric()),
+      }),
+    })
+    .delete("/commands", async () => {
+      await TerminalCommandStore.clear();
+      return { ok: true };
+    })
+
+    // For the routes below only: the record can still be read where terminals are turned off.
+    .resolve(() => {
+      const unavailable = terminalUnavailable();
+      return unavailable ? status(409, { error: unavailable }) : {};
     })
 
     .post("/check", () => ({ ok: true }))

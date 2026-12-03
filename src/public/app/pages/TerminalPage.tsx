@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { Loader2, RotateCw, TriangleAlert, X } from "lucide-react";
+import { History, Loader2, RotateCw, TriangleAlert, X } from "lucide-react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { TopBar } from "./home/TopBar";
+import { CommandsDialog } from "./terminal/CommandsDialog";
 import { PRIMARY_BUTTON, QUIET_BUTTON } from "./account/styles";
 import { TerminalLink, browserTerminalDeps, type TerminalStatus } from "../lib/terminal-link";
 import { useStacksStore } from "../stores/stacksStore";
@@ -40,6 +41,7 @@ function statusText(status: TerminalStatus): string | null {
 export function TerminalPage({ onNavigate }: { onNavigate: (path: string) => void }) {
   const version = useStacksStore(s => s.version);
   const [status, setStatus] = useState<TerminalStatus>({ phase: "connecting" });
+  const [commandsOpen, setCommandsOpen] = useState(false);
   const hostRef = useRef<HTMLDivElement>(null);
   const endRef  = useRef<HTMLButtonElement>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -158,12 +160,15 @@ export function TerminalPage({ onNavigate }: { onNavigate: (path: string) => voi
           <p className="ml-auto text-xs text-gray-500 hidden md:block">
             <kbd className="font-mono">Ctrl+Shift+↑</kbd> leaves the terminal
           </p>
+          <button type="button" onClick={() => setCommandsOpen(true)} className={`${QUIET_BUTTON} ml-auto md:ml-0`}>
+            <History size={12} aria-hidden="true" /> Commands
+          </button>
           <button
             ref={endRef}
             type="button"
             onClick={() => linkRef.current?.end()}
             aria-disabled={status.phase !== "open"}
-            className={`${QUIET_BUTTON} ml-auto md:ml-0 aria-disabled:opacity-50`}
+            className={`${QUIET_BUTTON} aria-disabled:opacity-50`}
           >
             <X size={12} aria-hidden="true" /> End session
           </button>
@@ -183,6 +188,7 @@ export function TerminalPage({ onNavigate }: { onNavigate: (path: string) => voi
           <div ref={hostRef} className="h-full overflow-hidden [font-variant-ligatures:none]" />
         </div>
       </main>
+      <CommandsDialog open={commandsOpen} onClose={() => setCommandsOpen(false)} />
     </div>
   );
 }

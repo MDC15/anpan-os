@@ -112,6 +112,28 @@ export const apiKeys = sqliteTable("api_keys", {
   lastUsedIp: text("last_used_ip"),
 });
 
+/**
+ * Commands run in browser terminals, as the shell reported them — see lib/command-recorder.
+ *
+ * `username` is the anpan-os user by name, not by reference: the record should outlive the
+ * account. `systemUser` is who was logged in to the terminal.
+ */
+export const terminalCommands = sqliteTable("terminal_commands", {
+  id:         integer("id").primaryKey({ autoIncrement: true }),
+  terminalId: text("terminal_id").notNull(),
+  username:   text("username").notNull(),
+  systemUser: text("system_user").notNull(),
+  cwd:        text("cwd").notNull(),
+  command:    text("command").notNull(),
+  startedAt:  integer("started_at", { mode: "timestamp_ms" }).notNull(),
+  /** Null while it runs, and for good if the terminal ended first. */
+  endedAt:    integer("ended_at", { mode: "timestamp_ms" }),
+  exitCode:   integer("exit_code"),
+});
+
+export type TerminalCommand    = typeof terminalCommands.$inferSelect;
+export type NewTerminalCommand = typeof terminalCommands.$inferInsert;
+
 export type User    = typeof users.$inferSelect;
 export type NewUser = typeof users.$inferInsert;
 

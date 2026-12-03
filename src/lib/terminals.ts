@@ -1,7 +1,8 @@
 import { config } from "../config";
 import { SessionStore } from "../stores/session-store";
 import { UserStore } from "../stores/user-store";
-import { FEATURES } from "./platform";
+import { createRecording } from "./command-recorder";
+import { FEATURES, IS_MACOS } from "./platform";
 import {
   TERMINAL_CLOSE, TERMINAL_KEEP_MS, TERMINAL_MAX_COLS, TERMINAL_MAX_ROWS,
 } from "./terminal-protocol";
@@ -30,8 +31,21 @@ export interface PtyProcess {
   ended: Promise<void>;
 }
 
-/** Starts the login program. Tests pass a fake, so they never log anyone in. */
-export type PtySpawner = (size: TerminalSize, onData: (data: Uint8Array) => void) => PtyProcess;
+/**
+ * Starts the login program, with `env` for the shell it leads to. Tests pass a fake, so they
+ * never log anyone in.
+ */
+export type PtySpawner = (
+  size: TerminalSize, onData: (data: Uint8Array) => void, env: Record<string, string>,
+) => PtyProcess;
+
+/** Takes down the commands run in one terminal. */
+export interface Recording {
+  /** What the shell needs to report them. */
+  env: Record<string, string>;
+  /** Everything the terminal prints, in which the reports are. */
+  read(output: Uint8Array): void;
+}
 
 export interface TerminalSize { cols: number; rows: number }
 
@@ -116,6 +130,8 @@ export interface TerminalManagerDeps {
   spawn: PtySpawner;
   /** Whether the browser session is still signed in. */
   isActive: (owner: TerminalOwner) => Promise<boolean>;
+  /** Starts recording a terminal's commands, or null to leave them unrecorded. */
+  record?: (terminalId: string, owner: TerminalOwner) => Recording | null;
   keepMs?: number;
   sessionCheckMs?: number;
 }
@@ -158,13 +174,15 @@ export class TerminalManager {
 
     const id = crypto.randomUUID();
     const replay = new Replay();
+    const recording = this.deps.record?.(id, owner) ?? null;
     let terminal: Terminal | null = null;
     let pty: PtyProcess;
     try {
       pty = this.deps.spawn(size, data => {
+        recording?.read(data);
         replay.push(data);
         if (terminal) this.output(terminal, data);
-      });
+      }, recording?.env ?? {});
     } catch (e) {
       console.error("[terminal] could not start login:", e);
       socket.close(TERMINAL_CLOSE.failed, "The login program could not be started.");
@@ -328,12 +346,14 @@ export class TerminalManager {
 // ─── The real thing ──────────────────────────────────────────────────────────
 
 /** Run `argv` in a pseudo-terminal. */
-export function spawnPty(argv: string[], size: TerminalSize, onData: (data: Uint8Array) => void): PtyProcess {
+export function spawnPty(
+  argv: string[], size: TerminalSize, onData: (data: Uint8Array) => void, env: Record<string, string> = {},
+): PtyProcess {
   const eof = Promise.withResolvers<void>();
   const proc = Bun.spawn(argv, {
     cwd: "/",
     // Nothing of the server's own environment: the login program builds the user's.
-    env: { TERM: "xterm-256color", PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" },
+    env: { TERM: "xterm-256color", PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", ...env },
     terminal: {
       ...size,
       name: "xterm-256color",
@@ -364,10 +384,13 @@ export function spawnPty(argv: string[], size: TerminalSize, onData: (data: Uint
 /** Finds and starts the login program. An object, so the test preload can replace it. */
 export const loginProgram = {
   path: (): string | null => Bun.which("login"),
-  spawn: ((size, onData) => {
+  spawn: ((size, onData, env) => {
     const login = loginProgram.path();
     if (!login) throw new Error("login not found");
-    return spawnPty([login], size, onData);
+    // -p keeps the environment, which is how `env` reaches the shell. It is only what
+    // spawnPty puts there. On Linux the system's own settings choose the language; macOS
+    // leaves that to the terminal program, and without it a shell cannot edit "é".
+    return spawnPty([login, "-p"], size, onData, { ...(IS_MACOS && { LANG: "en_US.UTF-8" }), ...env });
   }) as PtySpawner,
   isRoot: (): boolean => process.getuid?.() === 0,
 };
@@ -383,7 +406,8 @@ export function terminalUnavailable(): string | null {
 
 /** The server's terminals. */
 export const terminals = new TerminalManager({
-  spawn: (size, onData) => loginProgram.spawn(size, onData),
+  spawn: (size, onData, env) => loginProgram.spawn(size, onData, env),
+  record: (id, owner) => (config.recordCommands ? createRecording(id, owner.username) : null),
   isActive: async owner =>
     await SessionStore.isActive(owner.sid, owner.userId) && await UserStore.findById(owner.userId) !== null,
 });

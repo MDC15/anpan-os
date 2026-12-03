@@ -50,7 +50,8 @@ root = "/"   # root path the file manager is allowed to browse
 #                    # defaults: /etc/samba/smb.conf (Linux), <brew prefix>/etc/smb.conf (macOS)
 
 [terminal]
-# enabled = true   # false removes the terminal in the browser
+# enabled = true           # false removes the terminal in the browser
+# record_commands = true   # false stops keeping a record of the commands run in it
 `;
 
 interface ServerConfig {
@@ -119,6 +120,8 @@ interface SambaConfig {
 interface TerminalConfig {
   /** On unless set to false. Opening one always asks for a system username and password. */
   enabled?: boolean;
+  /** Keep a record of the commands run in it. On unless set to false. */
+  record_commands?: boolean;
 }
 
 interface AppConfig {
@@ -279,6 +282,11 @@ class Config {
   /** Whether terminals can be opened in the browser. Anything but `false` leaves them on. */
   get terminalEnabled(): boolean {
     return this.data.terminal.enabled !== false;
+  }
+
+  /** Whether commands run in those terminals are recorded. Anything but `false` leaves it on. */
+  get recordCommands(): boolean {
+    return this.data.terminal.record_commands !== false;
   }
 
   /**
