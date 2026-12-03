@@ -185,6 +185,13 @@ describe("TerminalLink", () => {
     expect(sockets[0]!.closedByPage).toBe(true);
   });
 
+  test("starting again while the first start is still asking opens one connection", async () => {
+    link.start(SIZE);
+    link.start(SIZE);
+    await pass(0);
+    expect(sockets).toHaveLength(1);
+  });
+
   test("leaving the page stops everything, also while it is still asking", async () => {
     link.start(SIZE);
     link.stop();

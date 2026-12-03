@@ -58,7 +58,8 @@ const INPUT_CHUNK = 32 * 1024;
 export class TerminalLink {
   private socket: WebSocket | null = null;
   private size = { cols: 80, rows: 24 };
-  private stopped = false;
+  /** Which start this is. An attempt still asking the server belongs to the one it began in. */
+  private run = 0;
   private replayNext = false;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private pingTimer: ReturnType<typeof setInterval> | undefined;
@@ -74,8 +75,8 @@ export class TerminalLink {
 
   /** Open the terminal: the one this tab had, if it is still there, else a new login. */
   start(size: { cols: number; rows: number }): void {
+    this.stop();
     this.size = size;
-    this.stopped = false;
     this.retries = 0;
     this.refused = 0;
     this.lostAt = null;
@@ -85,7 +86,7 @@ export class TerminalLink {
 
   /** Leave the terminal. It is kept for a while on the server. */
   stop(): void {
-    this.stopped = true;
+    this.run++;
     this.dropSocket();
     clearTimeout(this.retryTimer);
   }
@@ -119,8 +120,9 @@ export class TerminalLink {
 
   /** Ask first: a browser is never told why a WebSocket was refused. */
   private async attempt(): Promise<void> {
+    const run = this.run;
     const check = await this.deps.check();
-    if (this.stopped) return;
+    if (run !== this.run) return;
     if (check.answer === "no") return this.finish(check.reason, "return");
     if (check.answer === "none") return this.retry();
 
@@ -166,7 +168,6 @@ export class TerminalLink {
 
   private closed(code: number, reason: string, wasReady: boolean): void {
     this.dropSocket();
-    if (this.stopped) return;
     switch (code) {
       case TERMINAL_CLOSE.ended:
       case TERMINAL_CLOSE.failed:

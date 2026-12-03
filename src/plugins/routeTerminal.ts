@@ -59,6 +59,7 @@ function handleRequest(socket: TerminalSocket, message: unknown): void {
  *   GET    /api/terminal/commands → the commands run in terminals, newest first; ?search, and
  *                                   ?before=<id> for older ones
  *   DELETE /api/terminal/commands → forget them all
+ *                                   (the whole record: anpan-os has one account)
  *
  * Not behind authGuard, which accepts API keys: a key is for managing apps, and a Bearer
  * credential is refused here whatever its scope.

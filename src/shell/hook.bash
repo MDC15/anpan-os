@@ -35,9 +35,14 @@ __anpan_prompt() {
   return $exit_status
 }
 
-# In place of the loader (see lib/command-recorder), whatever the startup files put around it.
+# In place of the loader (see lib/command-recorder). Where a startup file put something in front
+# of that, ahead of it: only the first command sees the exit status of what was typed.
 __anpan_load="[ ! -r ${BASH_SOURCE[0]} ] || . ${BASH_SOURCE[0]}"
-PROMPT_COMMAND[0]=${PROMPT_COMMAND[0]//"$__anpan_load"/__anpan_prompt}
+if [[ ${PROMPT_COMMAND[0]} == "$__anpan_load"* ]]; then
+  PROMPT_COMMAND[0]=${PROMPT_COMMAND[0]/"$__anpan_load"/__anpan_prompt}
+else
+  PROMPT_COMMAND[0]="__anpan_prompt; ${PROMPT_COMMAND[0]//"$__anpan_load"/:}"
+fi
 if [[ -n $__anpan_key ]] && shopt -q promptvars; then
   __anpan_user=$(command id -un)
   __anpan_last=$(__anpan_history)

@@ -143,6 +143,13 @@ test.skipIf(!zsh)("zsh still reads the user's .zshenv", async () => {
   expect(output).toContain("env=1");
 });
 
+test.skipIf(Number(bashVersion) < 404)("bash reports the right result with something in front of the hook", async () => {
+  const first = join(dir, "first");
+  await Bun.write(join(first, ".bash_profile"), "PS1='READY> '\nPROMPT_COMMAND=\"mine=1; $PROMPT_COMMAND; other=1\"\n");
+  const { reports } = await inShell([bash!, "-l"], ["false", "echo $mine$other"], { HOME: first });
+  expect(reports.filter(r => r.type === "end")).toEqual([{ type: "end", exitCode: 1 }, { type: "end", exitCode: 0 }]);
+});
+
 test.skipIf(!bash)("bash without the hook's file starts as usual", async () => {
   const gone = hookEnv("k", join(dir, "gone"));
   const { output } = await inShell([bash!, "-l"], ["echo fi''ne"], gone);
