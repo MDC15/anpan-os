@@ -83,12 +83,24 @@ describe("TwoFactorSignIns", () => {
     let now = 0;
     const signIns = new TwoFactorSignIns(() => now);
     const ticket = signIns.start(7, 3);
-    for (let i = 0; i < 5; i++) expect(signIns.use(ticket)).toEqual({ userId: 7, tokenVersion: 3, verified: false });
+    for (let i = 0; i < 5; i++) {
+      expect(signIns.use(ticket)).toEqual({ userId: 7, tokenVersion: 3, verified: false });
+      expect(signIns.spendTry(ticket)).toBe(true);
+    }
+    expect(signIns.spendTry(ticket)).toBe(false);
     expect(signIns.use(ticket)).toBeNull();
     const late = signIns.start(7, 3);
     now += 5 * 60_000 + 1;
     expect(signIns.use(late)).toBeNull();
     expect(signIns.use("made-up")).toBeNull();
+  });
+
+  test("a ticket whose code was right stays good after its last try", () => {
+    const signIns = new TwoFactorSignIns(() => 0);
+    const ticket = signIns.start(7, 3);
+    for (let i = 0; i < 5; i++) signIns.spendTry(ticket);
+    signIns.verified(ticket);
+    expect(signIns.use(ticket)).toEqual({ userId: 7, tokenVersion: 3, verified: true });
   });
 });
 
@@ -213,6 +225,16 @@ describe("signing in with two-factor sign-in on", () => {
     // Cleared for the next test: a right code would.
     const { twoFactorSignIns } = await import("../src/lib/two-factor-signin");
     twoFactorSignIns.throttle.recordSuccess(`2fa|${userId}`);
+  });
+
+  test("requests turned away by the slow-down do not use up the ticket", async () => {
+    const { twoFactorSignIns } = await import("../src/lib/two-factor-signin");
+    const key = `2fa|${userId}`;
+    for (let i = 0; i < 6; i++) twoFactorSignIns.throttle.recordFailure(key);
+    const { ticket } = await signIn();
+    for (let i = 0; i < 6; i++) expect((await call("POST", "/api/auth/login/2fa", { ticket, code: "000000" })).status).toBe(429);
+    twoFactorSignIns.throttle.recordSuccess(key);
+    expect((await call("POST", "/api/auth/login/2fa", { ticket, code: recovery[7] })).status).toBe(200);
   });
 
   afterAll(() => TwoFactorStore.disable(userId));
@@ -375,6 +397,23 @@ describe("passkeys", () => {
     }
     const [only] = await list();
     expect((await call("DELETE", `/api/auth/passkey/credentials/${only!.id}`, undefined, { cookie, origin, host: "localhost" })).status).toBe(200);
+  });
+
+  test("nor the last one for the address in use, while others work elsewhere", async () => {
+    const add = (rpId: string, i: number) => db.insert(passkeys).values({ userId, credentialId: `cred-${username}-rp-${i}`, publicKey: "x", counter: 0, rpId, deviceName: rpId });
+    await add("localhost", 0); await add("old.example", 1); await add("old.example", 2);
+    const at = (rpId: string) => list().then(l => (l as unknown as { id: number; rpId: string }[]).filter(p => p.rpId === rpId));
+    Object.defineProperty(config, "disabledLoginMethods", { value: new Set(["form"]), configurable: true });
+    try {
+      const del = (id: number) => call("DELETE", `/api/auth/passkey/credentials/${id}`, undefined, { cookie, origin, host: "localhost" });
+      const [here] = await at("localhost");
+      expect((await del(here!.id)).status).toBe(409);
+      const [elsewhere] = await at("old.example");
+      expect((await del(elsewhere!.id)).status).toBe(200);   // one for another address can go
+    } finally {
+      Reflect.deleteProperty(config, "disabledLoginMethods");
+    }
+    for (const p of await list()) await call("DELETE", `/api/auth/passkey/credentials/${p.id}`, undefined, { cookie, origin, host: "localhost" });
   });
 });
 

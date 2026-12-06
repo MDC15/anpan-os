@@ -37,12 +37,24 @@ export class TwoFactorSignIns {
     return ticket;
   }
 
-  /** Whom a ticket is for, counting this as one of its tries; null when it is not good. */
+  /**
+   * Whom a ticket is for; null when it is not good. Looking does not use up a try: a request
+   * the account throttle turns away never gets to check a code. A verified ticket is good
+   * whatever its tries, until it expires or is claimed.
+   */
   use(ticket: string): { userId: number; tokenVersion: number; verified: boolean } | null {
     const entry = this.tickets.get(ticket);
-    if (!entry || entry.expiresAt < this.now() || entry.claimed || entry.tries >= TICKET_TRIES) return null;
-    entry.tries++;
+    if (!entry || entry.expiresAt < this.now() || entry.claimed) return null;
+    if (!entry.verified && entry.tries >= TICKET_TRIES) return null;
     return { userId: entry.userId, tokenVersion: entry.tokenVersion, verified: entry.verified };
+  }
+
+  /** One of the ticket's tries, taken just before a code is checked; false when none are left. */
+  spendTry(ticket: string): boolean {
+    const entry = this.tickets.get(ticket);
+    if (!entry || entry.tries >= TICKET_TRIES) return false;
+    entry.tries++;
+    return true;
   }
 
   /** Its code was right. */

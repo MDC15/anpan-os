@@ -316,6 +316,10 @@ export function authPlugin(jwtSecret: string) {
           // A ticket whose code was right already, and whose session could not be made, is
           // finished without using up another code.
           if (!held.verified) {
+            if (!twoFactorSignIns.spendTry(body.ticket)) {
+              set.status = 401;
+              return { error: "This sign-in has expired — enter your password again" };
+            }
             if (!TwoFactorStore.verify(userId, body.code)) {
               twoFactorSignIns.throttle.recordFailure(key);
               set.status = 401;

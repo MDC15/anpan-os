@@ -55,11 +55,15 @@ export class PasskeyStore {
    * Delete a passkey unless it is the user's last. One synchronous transaction, so two removals
    * at once cannot each see the other's passkey still there and take both.
    */
-  static deleteUnlessLast(id: number, userId: number): "deleted" | "last" | "missing" {
+  static deleteUnlessLast(id: number, userId: number, hereRpId: string): "deleted" | "last" | "last-here" | "missing" {
     return db.transaction(tx => {
-      const mine = tx.select({ id: passkeys.id }).from(passkeys).where(eq(passkeys.userId, userId)).all();
-      if (!mine.some(p => p.id === id)) return "missing";
+      const mine = tx.select({ id: passkeys.id, rpId: passkeys.rpId }).from(passkeys).where(eq(passkeys.userId, userId)).all();
+      const target = mine.find(p => p.id === id);
+      if (!target) return "missing";
       if (mine.length <= 1) return "last";
+      // A passkey works only at its own address: the last one for the address in use is the
+      // last way in there, even with others left for other addresses.
+      if (target.rpId === hereRpId && mine.filter(p => p.rpId === hereRpId).length <= 1) return "last-here";
       tx.delete(passkeys).where(and(eq(passkeys.id, id), eq(passkeys.userId, userId))).run();
       return "deleted";
     });

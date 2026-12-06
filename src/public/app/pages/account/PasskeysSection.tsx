@@ -69,7 +69,7 @@ function PasskeyRow({ passkey, onChanged }: { passkey: Credential; onChanged: ()
           <label htmlFor={inputId} className="sr-only">Name for this passkey</label>
           <input id={inputId} value={name} onChange={e => setName(e.target.value)} maxLength={64} required autoFocus className={`${INPUT} flex-1 min-w-40`} />
           <button type="submit" disabled={busy || !name.trim()} className={PRIMARY_BUTTON}>Save</button>
-          <button type="button" onClick={() => { setRenaming(false); setName(passkey.deviceName ?? ""); }} className={QUIET_BUTTON}>Cancel</button>
+          <button type="button" disabled={busy} onClick={() => { setRenaming(false); setName(passkey.deviceName ?? ""); }} className={QUIET_BUTTON}>Cancel</button>
         </form>
       ) : (
         <div className="flex-1 min-w-48">
