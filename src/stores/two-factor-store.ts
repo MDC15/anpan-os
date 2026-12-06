@@ -1,7 +1,8 @@
-import { and, count, eq, isNull, lt, or } from "drizzle-orm";
+import { and, count, eq, gte, isNull, lt, or } from "drizzle-orm";
 import { db } from "../db/index";
 import { recoveryCodes, sessions, users } from "../db/schema";
 import { hashRecoveryCode, matchTotp } from "../lib/totp";
+import { SessionStore } from "./session-store";
 
 /**
  * Who asks for a change: the browser session, and the user's password version when it was
@@ -16,7 +17,8 @@ function stillValid(tx: Tx, userId: number, asker: Asker | undefined): boolean {
   if (!asker) return true;
   const user = tx.select({ v: users.tokenVersion }).from(users).where(eq(users.id, userId)).get();
   const session = tx.select({ id: sessions.id }).from(sessions)
-    .where(and(eq(sessions.id, asker.sid), eq(sessions.userId, userId))).get();
+    // Not past its lifetime either: one that ran out while the password was being checked.
+    .where(and(eq(sessions.id, asker.sid), eq(sessions.userId, userId), gte(sessions.createdAt, SessionStore.cutoff()))).get();
   return !!user && (user.v ?? 0) === asker.tokenVersion && !!session;
 }
 

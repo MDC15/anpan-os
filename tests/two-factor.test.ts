@@ -9,6 +9,7 @@ import {
   normaliseRecoveryCode, otpauthUri, stepAt,
 } from "../src/lib/totp";
 import { TwoFactorSignIns } from "../src/lib/two-factor-signin";
+import { SessionStore } from "../src/stores/session-store";
 import { TwoFactorStore } from "../src/stores/two-factor-store";
 import { UserStore } from "../src/stores/user-store";
 import { TEST_JWT, extractCookie } from "./helpers";
@@ -21,6 +22,11 @@ import { TEST_JWT, extractCookie } from "./helpers";
 // RFC 6238, appendix B: the SHA-1 secret, and the codes for these moments (last 6 digits).
 const RFC_SECRET = base32Encode(new TextEncoder().encode("12345678901234567890"));
 const code = (secret: string, ms: number = Date.now()) => hotp(base32Decode(secret), stepAt(ms));
+/** Six digits that are none of the codes `secret` gives around now: "000000" could be one. */
+const wrongFor = (secret: string) => {
+  const near = new Set([-30_000, 0, 30_000].map(d => code(secret, Date.now() + d)));
+  for (let n = 0; ; n++) { const guess = String(n).padStart(6, "0"); if (!near.has(guess)) return guess; }
+};
 
 describe("TOTP", () => {
   test("matches the RFC 6238 test vectors", () => {
@@ -123,7 +129,8 @@ const json = async (res: Response) => (await res.json()) as Record<string, unkno
 async function signIn(): Promise<{ cookie?: string; ticket?: string; status: number }> {
   const res = await call("POST", "/api/auth/login", { username, password });
   const body = await json(res);
-  if (typeof body.ticket === "string") return { ticket: body.ticket, status: res.status };
+  // A ticket comes without a session: a cookie alongside it would be a session for the password alone.
+  if (typeof body.ticket === "string") return { ticket: body.ticket, status: res.status, cookie: /anpan_session=[^;]/.test(res.headers.get("set-cookie") ?? "") ? "leaked" : undefined };
   return { cookie: res.status === 200 ? extractCookie(res).cookie : undefined, status: res.status };
 }
 
@@ -159,7 +166,7 @@ describe("signing in with two-factor sign-in on", () => {
 
   test("a wrong code, a used one, or another ticket's is refused", async () => {
     const { ticket } = await signIn();
-    expect((await call("POST", "/api/auth/login/2fa", { ticket, code: "000000" })).status).toBe(401);
+    expect((await call("POST", "/api/auth/login/2fa", { ticket, code: wrongFor(secret) })).status).toBe(401);
     const right = code(secret);
     expect((await call("POST", "/api/auth/login/2fa", { ticket, code: right })).status).toBe(200);
     const again = await signIn();
@@ -219,7 +226,7 @@ describe("signing in with two-factor sign-in on", () => {
     let last = 0;
     for (let i = 0; i < 7; i++) {
       const { ticket } = await signIn();
-      last = (await call("POST", "/api/auth/login/2fa", { ticket, code: "000000" })).status;
+      last = (await call("POST", "/api/auth/login/2fa", { ticket, code: wrongFor(secret) })).status;
     }
     expect(last).toBe(429);
     // Cleared for the next test: a right code would.
@@ -232,7 +239,7 @@ describe("signing in with two-factor sign-in on", () => {
     const key = `2fa|${userId}`;
     for (let i = 0; i < 6; i++) twoFactorSignIns.throttle.recordFailure(key);
     const { ticket } = await signIn();
-    for (let i = 0; i < 6; i++) expect((await call("POST", "/api/auth/login/2fa", { ticket, code: "000000" })).status).toBe(429);
+    for (let i = 0; i < 6; i++) expect((await call("POST", "/api/auth/login/2fa", { ticket, code: wrongFor(secret) })).status).toBe(429);
     twoFactorSignIns.throttle.recordSuccess(key);
     expect((await call("POST", "/api/auth/login/2fa", { ticket, code: recovery[7] })).status).toBe(200);
   });
@@ -252,7 +259,7 @@ describe("/api/auth/2fa", () => {
     const setup = await json(await call("POST", "/api/auth/2fa/setup", {}, { cookie }));
     expect(setup.qr).toStartWith("<svg");
     expect(String(setup.uri)).toStartWith("otpauth://totp/");
-    expect((await call("POST", "/api/auth/2fa/enable", { setupId: setup.setupId, code: "000000" }, { cookie })).status).toBe(400);
+    expect((await call("POST", "/api/auth/2fa/enable", { setupId: setup.setupId, code: wrongFor(String(setup.secret)) }, { cookie })).status).toBe(400);
     const enabled = await json(await call("POST", "/api/auth/2fa/enable", { setupId: setup.setupId, code: code(String(setup.secret)) }, { cookie }));
     expect(enabled.recoveryCodes).toHaveLength(10);
     expect(await json(await call("GET", "/api/auth/2fa", undefined, { cookie }))).toEqual({ enabled: true, recoveryCodesLeft: 10 });
@@ -287,19 +294,20 @@ describe("/api/auth/2fa", () => {
     const secret = newTotpSecret();
     const old = newRecoveryCodes();
     TwoFactorStore.enable(userId, secret, stepAt(Date.now()) - 2, old);
-    expect((await call("POST", "/api/auth/2fa/recovery-codes", { code: "000000" }, { cookie })).status).toBe(400);
+    expect((await call("POST", "/api/auth/2fa/recovery-codes", { code: wrongFor(secret) }, { cookie })).status).toBe(400);
     const fresh = await json(await call("POST", "/api/auth/2fa/recovery-codes", { code: old[0] }, { cookie }));
     expect(fresh.recoveryCodes).toHaveLength(10);
     expect(TwoFactorStore.verify(userId, old[1]!)).toBe(false);       // the old set is gone
-    expect((await call("POST", "/api/auth/2fa/disable", { code: "000000" }, { cookie })).status).toBe(400);
+    expect((await call("POST", "/api/auth/2fa/disable", { code: wrongFor(secret) }, { cookie })).status).toBe(400);
     expect((await call("POST", "/api/auth/2fa/disable", { code: code(secret) }, { cookie })).status).toBe(200);
     expect(await TwoFactorStore.isEnabled(userId)).toBe(false);
   });
 
   test("wrong codes while signed in count against the same limit as signing in", async () => {
-    TwoFactorStore.enable(userId, newTotpSecret(), stepAt(Date.now()) - 2, newRecoveryCodes());
+    const secret = newTotpSecret();
+    TwoFactorStore.enable(userId, secret, stepAt(Date.now()) - 2, newRecoveryCodes());
     let last = 0;
-    for (let i = 0; i < 7; i++) last = (await call("POST", "/api/auth/2fa/disable", { code: "000000" }, { cookie })).status;
+    for (let i = 0; i < 7; i++) last = (await call("POST", "/api/auth/2fa/disable", { code: wrongFor(secret) }, { cookie })).status;
     expect(last).toBe(429);
     const { twoFactorSignIns } = await import("../src/lib/two-factor-signin");
     twoFactorSignIns.throttle.recordSuccess(`2fa|${userId}`);
@@ -323,6 +331,17 @@ describe("/api/auth/2fa", () => {
     expect(TwoFactorStore.replaceRecoveryCodesWithCode(userId, codes[0]!, newRecoveryCodes(), gone)).toBe("signed-out");
     expect(await TwoFactorStore.status(userId)).toEqual({ enabled: true, recoveryCodesLeft: 10 });
     expect(TwoFactorStore.verify(userId, codes[0]!)).toBe(true);   // still good
+  });
+
+  test("a session that runs out while the password is checked cannot make a change", async () => {
+    const codes = newRecoveryCodes();
+    TwoFactorStore.disable(userId);
+    TwoFactorStore.enable(userId, newTotpSecret(), stepAt(Date.now()) - 2, codes);
+    const row = db.select().from(sessions).where(eq(sessions.userId, userId)).get()!;
+    const tokenVersion = (await UserStore.findById(userId))!.tokenVersion ?? 0;
+    await db.update(sessions).set({ createdAt: new Date(SessionStore.cutoff().getTime() - 60_000) }).where(eq(sessions.id, row.id));
+    expect(TwoFactorStore.disableWithCode(userId, codes[0]!, { sid: row.id, tokenVersion })).toBe("signed-out");
+    expect(await TwoFactorStore.isEnabled(userId)).toBe(true);
   });
 
   test("a change asked for before a password change does not go through after it", async () => {

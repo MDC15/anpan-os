@@ -123,6 +123,8 @@ export function TwoFactorSection() {
 
   // Whether the last request failed for want of the password, as opposed to anything else.
   const neededPassword = useRef(false);
+  // The HTTP status of the last refusal: 409 means the form's own setup is gone.
+  const refusedWith = useRef(0);
 
   /**
    * Runs a request; a 403 asking for the password shows the password field and returns null.
@@ -138,6 +140,7 @@ export function TwoFactorSection() {
       if (stale()) return undefined;
       if (failed) {
         const { message, passwordRequired } = readError(failed, fallback);
+        refusedWith.current = (failed as { status?: number }).status ?? 0;
         neededPassword.current = passwordRequired;
         if (passwordRequired && !askPassword) setAskPassword(true);
         else setError(message);
@@ -149,7 +152,8 @@ export function TwoFactorSection() {
       // The request may have been carried out before it failed: show what the server has now.
       setError("The request failed part-way, so it may or may not have gone through. Here is the setting as it is now.");
       neededPassword.current = false;
-      setStep({ kind: "idle" });
+      // The form closes: what was typed for it goes too.
+      setStep({ kind: "idle" }); setPassword(""); setAskPassword(false); setCode("");
       void load();
       return null;
     } finally {
@@ -174,7 +178,12 @@ export function TwoFactorSection() {
     const answer = await run(() => api.api.auth["2fa"].enable.post({ setupId, code }), "Could not turn it on");
     if (answer === undefined) return;
     if (answer && "recoveryCodes" in answer) { setCode(""); setStep({ kind: "codes", codes: answer.recoveryCodes }); void load(); }
-    else void load();
+    else {
+      // Its setup expired, or it was turned on in another tab: this QR code can never work,
+      // so the form closes and says why. A wrong code (400) leaves it open to try again.
+      if (refusedWith.current === 409) { setStep({ kind: "idle" }); setCode(""); }
+      void load();
+    }
   };
 
   const change = async (action: "disable" | "recovery-codes") => {

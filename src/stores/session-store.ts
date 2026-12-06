@@ -51,7 +51,7 @@ export class SessionStore {
   }
 
   /** Sessions created before this moment have expired. */
-  private static cutoff(): Date {
+  static cutoff(): Date {
     return new Date(Date.now() - SESSION_MAX_AGE_S * 1000);
   }
 }

@@ -83,7 +83,7 @@ function PasskeyRow({ passkey, onChanged }: { passkey: Credential; onChanged: ()
       )}
       {!renaming && (
         <div className="flex items-center gap-1.5 ml-auto">
-          <button type="button" onClick={() => setRenaming(true)} aria-label={`Rename ${label}`} className={QUIET_BUTTON}>
+          <button type="button" disabled={busy} onClick={() => { setConfirming(false); setName(passkey.deviceName ?? ""); setRenaming(true); }} aria-label={`Rename ${label}`} className={QUIET_BUTTON}>
             <Pencil size={12} aria-hidden="true" /> Rename
           </button>
           <InlineConfirm
@@ -119,12 +119,16 @@ export function PasskeysSection() {
   // Only the newest read's answer is shown: one that answers late cannot bring back a
   // passkey removed since.
   const generation = useRef(0);
+  // Left and come back to: an answer for the section that was there before must not land.
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; generation.current++; }; }, []);
   const load = useCallback(async () => {
+    if (!mounted.current) return;
     const mine = ++generation.current;
     setLoadError("");
     try {
       const { data, error: failed } = await api.api.auth.passkey.credentials.get();
-      if (mine !== generation.current) return;
+      if (mine !== generation.current || !mounted.current) return;
       if (!Array.isArray(data)) {
         setLoadError((failed?.value as { error?: string } | null)?.error ?? "Could not read your passkeys");
         return;
@@ -157,6 +161,8 @@ export function PasskeysSection() {
         // Cancelling the browser's own prompt is not worth an alarm.
         if (e instanceof Error && e.name === "InvalidStateError") setError("This device already has a passkey for anpan-os. Pick another device or security key, or remove the old one first.");
         else setError(e instanceof Error && e.name !== "NotAllowedError" ? e.message : "");
+        // Anything but the browser's prompt being cancelled may have saved it before failing.
+        if (!(e instanceof Error && (e.name === "NotAllowedError" || e.name === "InvalidStateError"))) void load();
       }
     } finally {
       setBusy(false);
