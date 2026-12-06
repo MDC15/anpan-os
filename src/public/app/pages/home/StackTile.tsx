@@ -27,16 +27,31 @@ interface TileMenuProps {
 
 /** The tile's action menu, opened from its ⋮ button. */
 function TileMenu({ stack, anchor, onAction, onClose }: TileMenuProps) {
+  const item = "w-full flex items-center gap-2.5 px-3 py-1.5 pointer-coarse:py-2.5 rounded-lg hover:bg-gray-700 text-gray-200 transition-colors";
   const allRunning = stack.state === "running";
   const allStopped = stack.state === "stopped";
   const act = (a: StackAction) => { onAction(a); onClose(); };
   const { isRoot, features } = useSystemStore();
-  // Found by the update check. Pull update then moves to the top and says so. Read once, when
-  // the menu opens: a result arriving meanwhile would swap the item under the keyboard's focus.
-  const [hasUpdate] = useState(() => useUpdateCheckStore.getState().hasUpdateFor(stack.name));
+  // Found by the update check: Pull update then says so. Where it sits is decided once, when
+  // the menu opens, since moving it would take it from under the keyboard's focus; what it
+  // says follows a check that finishes meanwhile.
+  const hasUpdate = useUpdateCheckStore(s => s.hasUpdateFor(stack.name));
+  const [atTop] = useState(() => useUpdateCheckStore.getState().hasUpdateFor(stack.name));
   const canPull = stack.origin !== null;
+  const pullItem = (
+    <button className={item} onClick={() => act("pull-update")}>
+      {hasUpdate ? (
+        <span aria-hidden="true" className="w-4 h-4 rounded-full bg-amber-500 flex items-center justify-center shrink-0">
+          <ArrowUp size={10} className="text-black" strokeWidth={3} />
+        </span>
+      ) : (
+        <RefreshCcw size={14} aria-hidden="true" className="text-sky-400 shrink-0" />
+      )}
+      Pull update
+      {hasUpdate && <span className="ml-auto text-[10px] text-amber-400">Update available</span>}
+    </button>
+  );
 
-  const item = "w-full flex items-center gap-2.5 px-3 py-1.5 pointer-coarse:py-2.5 rounded-lg hover:bg-gray-700 text-gray-200 transition-colors";
 
   return (
     <AnchoredMenu anchor={anchor} onClose={onClose} label={`Actions for ${stack.meta?.title ?? stack.name}`} className="w-60">
@@ -58,15 +73,7 @@ function TileMenu({ stack, anchor, onAction, onClose }: TileMenuProps) {
           <Pencil size={14} className="text-amber-400 shrink-0" /> Edit
         </button>
       )}
-      {canPull && hasUpdate && (
-        <button className={item} onClick={() => act("pull-update")}>
-          <span aria-hidden="true" className="w-4 h-4 rounded-full bg-amber-500 flex items-center justify-center shrink-0">
-            <ArrowUp size={10} className="text-black" strokeWidth={3} />
-          </span>
-          Pull update
-          <span className="ml-auto text-[10px] text-amber-400">Update available</span>
-        </button>
-      )}
+      {canPull && atTop && pullItem}
 
       <div role="separator" className="border-t border-gray-700 my-1 mx-1" />
 
@@ -86,11 +93,7 @@ function TileMenu({ stack, anchor, onAction, onClose }: TileMenuProps) {
       <button className={item} onClick={() => act("detail")}>
         <Settings2 size={14} className="text-gray-400 shrink-0" /> Stack Detail
       </button>
-      {canPull && !hasUpdate && (
-        <button className={item} onClick={() => act("pull-update")}>
-          <RefreshCcw size={14} className="text-sky-400 shrink-0" /> Pull update
-        </button>
-      )}
+      {canPull && !atTop && pullItem}
       <button className={item} onClick={() => act("browse-mounts")}>
         <HardDrive size={14} className="text-gray-400 shrink-0" /> Browse Mounted Volumes
       </button>
