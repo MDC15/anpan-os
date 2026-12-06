@@ -187,7 +187,10 @@ export function AccountPage({ onNavigate }: { onNavigate: (path: string) => void
 
           {shown("security") && (
             <Pane title="Security" description="How you sign in to anpan-os." hidden={current !== "security"}>
-              <div className="grid gap-4 items-start grid-cols-[repeat(auto-fit,minmax(min(100%,24rem),1fr))]">
+              {/* One column at every width, each card under the last: side by side on a wide
+                  screen, three cards of different heights read as a jumble. Capped so the
+                  forms and the passkey list do not stretch across a very wide screen. */}
+              <div className="flex flex-col gap-4 max-w-3xl">
                 <PasswordCard onChanged={() => setKeysGeneration(g => g + 1)} />
                 <TwoFactorSection />
                 <PasskeysSection />
