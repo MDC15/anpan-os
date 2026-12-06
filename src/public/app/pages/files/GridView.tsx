@@ -38,7 +38,7 @@ export function GridView(props: RowProps) {
                 onChange={() => onToggleSelect(entry.path)}
                 onClick={(e) => e.stopPropagation()}
                 className={`absolute top-1.5 left-1.5 w-3.5 h-3.5 rounded accent-blue-500 cursor-pointer transition-opacity ${
-                  anySelected ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+                  anySelected ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 no-hover:opacity-100 focus-visible:opacity-100"
                 }`}
               />
               {renamingPath === entry.path ? (

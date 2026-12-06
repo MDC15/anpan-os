@@ -49,9 +49,9 @@ export function ListingTable(props: RowProps) {
             />
           </th>
           <th className="pb-2 pr-4 font-medium">Name</th>
-          <th className="pb-2 pr-4 font-medium w-16">Type</th>
+          <th className="pb-2 pr-4 font-medium w-16 hidden sm:table-cell">Type</th>
           <th className="pb-2 pr-4 font-medium w-20 text-right">Size</th>
-          <th className="pb-2 font-medium w-20 text-right">Modified</th>
+          <th className="pb-2 font-medium w-20 text-right hidden sm:table-cell">Modified</th>
         </tr>
       </thead>
       <tbody>
@@ -81,7 +81,7 @@ export function ListingTable(props: RowProps) {
                 <input type="checkbox" checked={isSelected}
                   onChange={() => onToggleSelect(entry.path)}
                   className={`w-3.5 h-3.5 rounded accent-blue-500 cursor-pointer transition-opacity ${
-                    anySelected ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+                    anySelected ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 no-hover:opacity-100 focus-visible:opacity-100"
                   }`}
                 />
               </td>
@@ -98,9 +98,9 @@ export function ListingTable(props: RowProps) {
                   </span>
                 )}
               </td>
-              <td className="py-2 pr-4 text-gray-500">{entry.isDir ? "dir" : (entry.ext || "—")}</td>
+              <td className="py-2 pr-4 text-gray-500 hidden sm:table-cell">{entry.isDir ? "dir" : (entry.ext || "—")}</td>
               <td className="py-2 pr-4 text-gray-500 text-right">{entry.isDir ? "—" : formatSize(entry.size)}</td>
-              <td className="py-2 text-gray-500 text-right">{formatDate(entry.modified)}</td>
+              <td className="py-2 text-gray-500 text-right hidden sm:table-cell">{formatDate(entry.modified)}</td>
             </tr>
           );
         })}

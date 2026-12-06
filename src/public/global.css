@@ -28,6 +28,9 @@
   font-display: block;
 }
 
+/* Controls revealed on hover are always shown where there is no hover: phones and tablets. */
+@custom-variant no-hover (@media (hover: none));
+
 /* Tailwind v4 font theme overrides */
 @theme {
   --font-sans: "Inter", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
@@ -86,5 +89,90 @@
   .progress-bar::-moz-progress-bar {
     background: var(--color-blue-500);
     border-radius: 9999px;
+  }
+}
+
+/*
+ * A side panel as a drawer over the page (components/SidePanel.tsx): a modal dialog filling
+ * the screen, holding a horizontal scroller with two snap stops, open and closed. The swipe,
+ * its momentum and where it settles are the browser's own scrolling.
+ */
+.side-drawer {
+  /* On a phone, a strip of the page stays in view: tapping it closes the drawer. */
+  --drawer-width: min(20rem, 85dvw, 100dvw - 3rem);
+  --drawer-backdrop: 0;
+  inset: 0;
+  width: auto;
+  height: auto;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  overflow: visible;
+}
+.side-drawer::backdrop {
+  background: #000;
+  opacity: calc(var(--drawer-backdrop) * 0.6);
+}
+.side-drawer-scroller {
+  display: grid;
+  grid-template-columns: var(--drawer-width) 100%;
+  height: 100%;
+  overflow-x: scroll;
+  overscroll-behavior: none;
+  scrollbar-width: none;
+  /* Always comes to rest fully open or fully closed. */
+  scroll-snap-type: x mandatory;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .side-drawer-scroller { scroll-behavior: smooth; }
+}
+/* The empty part that makes the closed stop; the drawer opens from it. */
+.side-drawer-scroller::after {
+  content: "";
+  scroll-snap-align: end;
+  scroll-initial-target: nearest;
+}
+.side-drawer-sheet {
+  display: grid;
+  grid-template-rows: auto 1fr;
+  /* svh: the height does not jump when a phone's address bar comes and goes mid-swipe. */
+  height: 100svh;
+  overflow: hidden;
+  scroll-snap-align: start;
+  border-inline-end-width: 1px;
+}
+/* From the right: the closed stop comes first and the sheet second. */
+.side-drawer[data-side="right"] .side-drawer-scroller { grid-template-columns: 100% var(--drawer-width); }
+.side-drawer[data-side="right"] .side-drawer-scroller::after { content: none; }
+.side-drawer[data-side="right"] .side-drawer-scroller::before {
+  content: "";
+  scroll-snap-align: start;
+  scroll-initial-target: nearest;
+}
+.side-drawer[data-side="right"] .side-drawer-sheet {
+  scroll-snap-align: end;
+  border-inline-end-width: 0;
+  border-inline-start-width: 1px;
+}
+/* The dimming follows the swipe. Gated, or browsers without it would keep the backdrop dark. */
+@supports (animation-timeline: scroll()) {
+  .side-drawer {
+    timeline-scope: --drawer-fade;
+    animation: side-drawer-fade linear both;
+    animation-timeline: --drawer-fade;
+  }
+  .side-drawer[data-side="right"] { animation-direction: reverse; }
+  .side-drawer-scroller { scroll-timeline: --drawer-fade x; }
+  @property --drawer-backdrop {
+    syntax: "<number>";
+    inherits: true;
+    initial-value: 0;
+  }
+  @keyframes side-drawer-fade {
+    0%   { --drawer-backdrop: 1; }
+    100% { --drawer-backdrop: 0; }
   }
 }

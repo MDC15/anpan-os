@@ -73,7 +73,8 @@ function NoteCell({ entry, onSaved }: { entry: PortEntry; onSaved: (note: string
       </span>
       <button
         onClick={() => { setValue(entry.note ?? ""); setEditing(true); }}
-        className="opacity-0 group-hover/note:opacity-100 text-gray-500 hover:text-amber-400 transition-opacity shrink-0"
+        className="opacity-0 group-hover/note:opacity-100 focus-visible:opacity-100 no-hover:opacity-100 text-gray-500 hover:text-amber-400 transition-opacity shrink-0 p-1 pointer-coarse:min-h-11 pointer-coarse:min-w-11 flex items-center justify-center"
+        aria-label="Edit note"
       >
         <Pencil size={11} />
       </button>
