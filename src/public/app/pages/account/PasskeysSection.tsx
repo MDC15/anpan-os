@@ -189,7 +189,7 @@ export function PasskeysSection() {
               {busy && <Loader2 size={12} aria-hidden="true" className="animate-spin" />}
               {busy ? "Waiting for your device…" : "Continue"}
             </button>
-            <button type="button" onClick={() => { setAdding(false); setError(""); setAskPassword(false); setPassword(""); }} className={QUIET_BUTTON}>Cancel</button>
+            <button type="button" onClick={() => { setAdding(false); setError(""); setAskPassword(false); setPassword(""); }} disabled={busy} className={QUIET_BUTTON}>Cancel</button>
           </div>
         </form>
       )}

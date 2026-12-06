@@ -230,7 +230,7 @@ export function TwoFactorSection() {
           {error && <p role="alert" className="text-xs text-red-400">{error}</p>}
           <div className="flex gap-2">
             <button type="submit" disabled={busy || !password} className={PRIMARY_BUTTON}>Continue</button>
-            <button type="button" onClick={reset} className={QUIET_BUTTON}>Cancel</button>
+            <button type="button" onClick={reset} disabled={busy} className={QUIET_BUTTON}>Cancel</button>
           </div>
         </form>
       )}
@@ -262,7 +262,7 @@ export function TwoFactorSection() {
             <button type="submit" disabled={busy || !code.trim()} className={PRIMARY_BUTTON}>
               {busy && <Loader2 size={12} aria-hidden="true" className="animate-spin" />} Turn on
             </button>
-            <button type="button" onClick={reset} className={QUIET_BUTTON}>Cancel</button>
+            <button type="button" onClick={reset} disabled={busy} className={QUIET_BUTTON}>Cancel</button>
           </div>
         </form>
       )}
@@ -284,7 +284,7 @@ export function TwoFactorSection() {
               {busy && <Loader2 size={12} aria-hidden="true" className="animate-spin" />}
               {step.action === "disable" ? "Turn off" : "Make new codes"}
             </button>
-            <button type="button" onClick={reset} className={QUIET_BUTTON}>Cancel</button>
+            <button type="button" onClick={reset} disabled={busy} className={QUIET_BUTTON}>Cancel</button>
           </div>
         </form>
       )}

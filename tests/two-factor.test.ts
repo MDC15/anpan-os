@@ -1,4 +1,4 @@
-import { test, expect, describe, beforeAll, afterAll, beforeEach } from "bun:test";
+import { test, expect, describe, beforeAll, afterAll, beforeEach, spyOn } from "bun:test";
 import { eq } from "drizzle-orm";
 import { createApp } from "../src/app";
 import { config } from "../src/config";
@@ -83,7 +83,7 @@ describe("TwoFactorSignIns", () => {
     let now = 0;
     const signIns = new TwoFactorSignIns(() => now);
     const ticket = signIns.start(7, 3);
-    for (let i = 0; i < 5; i++) expect(signIns.use(ticket)).toEqual({ userId: 7, tokenVersion: 3 });
+    for (let i = 0; i < 5; i++) expect(signIns.use(ticket)).toEqual({ userId: 7, tokenVersion: 3, verified: false });
     expect(signIns.use(ticket)).toBeNull();
     const late = signIns.start(7, 3);
     now += 5 * 60_000 + 1;
@@ -159,6 +159,21 @@ describe("signing in with two-factor sign-in on", () => {
     const { ticket } = await signIn();
     const results = await Promise.all([recovery[0], recovery[1]].map(c => call("POST", "/api/auth/login/2fa", { ticket, code: c })));
     expect(results.filter(r => r.status === 200)).toHaveLength(1);
+  });
+
+  test("a sign-in whose session could not be made can be finished without another code", async () => {
+    const sessionAuth = await import("../src/lib/session-auth");
+    const { ticket } = await signIn();
+    const broken = spyOn(sessionAuth, "issueSession").mockRejectedValueOnce(new Error("database is locked"));
+    const quiet = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect((await call("POST", "/api/auth/login/2fa", { ticket, code: recovery[5] })).status).toBe(500);
+    } finally { broken.mockRestore(); quiet.mockRestore(); }
+    // The same ticket, any text for the code: it was right already, and is not asked for again.
+    const retry = await call("POST", "/api/auth/login/2fa", { ticket, code: "-" });
+    expect(retry.status).toBe(200);
+    expect(await TwoFactorStore.status(userId)).toEqual({ enabled: true, recoveryCodesLeft: 9 });
+    expect((await call("POST", "/api/auth/login/2fa", { ticket, code: "-" })).status).toBe(401);   // and only once
   });
 
   test("a recovery code works once, in any case and spacing", async () => {
@@ -277,6 +292,17 @@ describe("/api/auth/2fa", () => {
     expect(TwoFactorStore.verify(userId, code(String(first.secret), Date.now() + 30_000))).toBe(true);   // the first one's app still works
   });
 
+  test("a change that does not go through does not use up the code", async () => {
+    const codes = newRecoveryCodes();
+    TwoFactorStore.disable(userId);
+    TwoFactorStore.enable(userId, newTotpSecret(), stepAt(Date.now()) - 2, codes);
+    const gone = { sid: "no-such-session", tokenVersion: 0 };
+    expect(TwoFactorStore.disableWithCode(userId, codes[0]!, gone)).toBe("signed-out");
+    expect(TwoFactorStore.replaceRecoveryCodesWithCode(userId, codes[0]!, newRecoveryCodes(), gone)).toBe("signed-out");
+    expect(await TwoFactorStore.status(userId)).toEqual({ enabled: true, recoveryCodesLeft: 10 });
+    expect(TwoFactorStore.verify(userId, codes[0]!)).toBe(true);   // still good
+  });
+
   test("a change asked for before a password change does not go through after it", async () => {
     const secret = newTotpSecret();
     TwoFactorStore.enable(userId, secret, stepAt(Date.now()) - 2, newRecoveryCodes());
@@ -284,8 +310,8 @@ describe("/api/auth/2fa", () => {
     const row = db.select({ id: table.id }).from(table).where(eq(table.userId, userId)).get()!;
     const before = (await UserStore.findById(userId))!.tokenVersion ?? 0;
     UserStore.changePasswordAndRevoke(userId, await Bun.password.hash(password));
-    expect(TwoFactorStore.disable(userId, { sid: row.id, tokenVersion: before })).toBe(false);
-    expect(TwoFactorStore.replaceRecoveryCodes(userId, newRecoveryCodes(), { sid: row.id, tokenVersion: before })).toBe(false);
+    expect(TwoFactorStore.disableWithCode(userId, code(secret), { sid: row.id, tokenVersion: before })).toBe("signed-out");
+    expect(TwoFactorStore.replaceRecoveryCodesWithCode(userId, code(secret), newRecoveryCodes(), { sid: row.id, tokenVersion: before })).toBe("signed-out");
     expect(await TwoFactorStore.isEnabled(userId)).toBe(true);
   });
 

@@ -312,18 +312,29 @@ export function authPlugin(jwtSecret: string) {
             set.status = 401;
             return { error: "This sign-in has expired — enter your password again" };
           }
-          if (!user || !TwoFactorStore.verify(userId, body.code)) {
-            twoFactorSignIns.throttle.recordFailure(key);
-            set.status = 401;
-            return { error: "That code is not right" };
+          if (!user) { set.status = 401; return { error: "That code is not right" }; }
+          // A ticket whose code was right already, and whose session could not be made, is
+          // finished without using up another code.
+          if (!held.verified) {
+            if (!TwoFactorStore.verify(userId, body.code)) {
+              twoFactorSignIns.throttle.recordFailure(key);
+              set.status = 401;
+              return { error: "That code is not right" };
+            }
+            twoFactorSignIns.throttle.recordSuccess(key);
+            twoFactorSignIns.verified(body.ticket);
           }
-          twoFactorSignIns.throttle.recordSuccess(key);
           if (!twoFactorSignIns.claim(body.ticket)) {
             set.status = 401;
             return { error: "This sign-in has already been completed" };
           }
+          try {
+            await issueSession(jwtCtx, anpan_session, user, request);
+          } catch (e) {
+            twoFactorSignIns.unclaim(body.ticket);
+            throw e;
+          }
           twoFactorSignIns.finish(body.ticket);
-          await issueSession(jwtCtx, anpan_session, user, request);
           return { ok: true, username: user.username, avatarUrl: avatarUrlOf(user) };
         } finally {
           twoFactorSignIns.throttle.release(key);

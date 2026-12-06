@@ -5,7 +5,7 @@ import { bearerCredential } from "../lib/api-key-auth";
 import { reauthenticate } from "../lib/reauth";
 import { verifySession, type ActiveSession } from "../lib/session-auth";
 import { newRecoveryCodes, newTotpSecret, matchTotp, otpauthUri } from "../lib/totp";
-import { TwoFactorStore } from "../stores/two-factor-store";
+import { TwoFactorStore, type Outcome } from "../stores/two-factor-store";
 import { originGuard } from "./originGuard";
 import { twoFactorSignIns } from "../lib/two-factor-signin";
 
@@ -19,10 +19,15 @@ const SETUP_MS = 10 * 60_000;
 const pendingSetups = new Map<string, { sid: string; userId: number; secret: string; expiresAt: number }>();
 
 /**
- * Check a code for a change made while signed in, under the same per-account limit on wrong
- * codes as signing in: a session is no licence to guess. Null when it was right.
+ * A change made with a code while signed in, under the same per-account limit on wrong codes
+ * as signing in: a session is no licence to guess. `change` checks the code and makes the change
+ * in one transaction. Null when it was done; otherwise the answer to send.
  */
-function checkCode(userId: number, code: string, set: { headers: Record<string, string | number> }) {
+function withCode(
+  userId: number,
+  set: { headers: Record<string, string | number> },
+  change: () => Outcome,
+) {
   const key = `2fa|${userId}`;
   const wait = twoFactorSignIns.throttle.acquire(key);
   if (wait > 0) {
@@ -31,12 +36,13 @@ function checkCode(userId: number, code: string, set: { headers: Record<string, 
     return status(429, { error: `Too many wrong codes — try again in ${seconds} s` });
   }
   try {
-    if (!TwoFactorStore.verify(userId, code)) {
+    const outcome = change();
+    if (outcome === "wrong") {
       twoFactorSignIns.throttle.recordFailure(key);
       return status(400, { error: "That code is not right" });
     }
     twoFactorSignIns.throttle.recordSuccess(key);
-    return null;
+    return outcome === "signed-out" ? status(401, { error: "You were signed out meanwhile" }) : null;
   } finally {
     twoFactorSignIns.throttle.release(key);
   }
@@ -118,9 +124,8 @@ export function twoFactorPlugin(jwtSecret: string) {
         if (who.retryAfterS) set.headers["retry-after"] = String(who.retryAfterS);
         return status(who.status, { error: who.error, passwordRequired: true });
       }
-      const wrong = checkCode(session.user.id, body.code, set);
-      if (wrong) return wrong;
-      if (!TwoFactorStore.disable(session.user.id, askerOf(session))) return status(401, { error: "You were signed out meanwhile" });
+      const refused = withCode(session.user.id, set, () => TwoFactorStore.disableWithCode(session.user.id, body.code, askerOf(session)));
+      if (refused) return refused;
       console.log(`[auth] two-factor sign-in turned off for ${session.user.username}`);
       return { ok: true };
     }, { body: t.Object({ password: passwordField, code: codeField }) })
@@ -131,12 +136,10 @@ export function twoFactorPlugin(jwtSecret: string) {
         if (who.retryAfterS) set.headers["retry-after"] = String(who.retryAfterS);
         return status(who.status, { error: who.error, passwordRequired: true });
       }
-      const wrong = checkCode(session.user.id, body.code, set);
-      if (wrong) return wrong;
       const recoveryCodes = newRecoveryCodes();
-      if (!TwoFactorStore.replaceRecoveryCodes(session.user.id, recoveryCodes, askerOf(session))) {
-        return status(401, { error: "You were signed out meanwhile" });
-      }
+      const refused = withCode(session.user.id, set,
+        () => TwoFactorStore.replaceRecoveryCodesWithCode(session.user.id, body.code, recoveryCodes, askerOf(session)));
+      if (refused) return refused;
       return { recoveryCodes };
     }, { body: t.Object({ password: passwordField, code: codeField }) });
 }

@@ -78,23 +78,56 @@ export class TwoFactorStore {
    * the check and the write.
    */
   static verify(userId: number, code: string, nowMs: number = Date.now()): boolean {
-    const user = db.select({ secret: users.totpSecret, last: users.totpLastStep }).from(users).where(eq(users.id, userId)).get();
-    if (!user?.secret) return false;
-    const digits = code.replace(/\s/g, "");
-    // Exactly six digits is a code from the app; anything else is tried as a recovery code,
-    // which could, rarely, be made of digits alone.
-    if (/^\d{6}$/.test(digits)) {
-      const step = matchTotp(user.secret, digits, nowMs, user.last);
-      if (step === null) return false;
-      // Taken only if no later or equal step was taken since it was read: one write that checks.
-      const taken = db.update(users).set({ totpLastStep: step })
-        .where(and(eq(users.id, userId), or(isNull(users.totpLastStep), lt(users.totpLastStep, step))))
-        .returning({ id: users.id }).all();
-      return taken.length > 0;
-    }
-    const used = db.update(recoveryCodes).set({ usedAt: new Date(nowMs) })
-      .where(and(eq(recoveryCodes.userId, userId), eq(recoveryCodes.codeHash, hashRecoveryCode(code)), isNull(recoveryCodes.usedAt)))
-      .returning({ id: recoveryCodes.id }).all();
-    return used.length > 0;
+    return db.transaction(tx => consume(tx, userId, code, nowMs));
   }
+
+  /**
+   * Turn it off with a code, in one transaction: the code is used up only if it is turned off.
+   * A failure part-way leaves both as they were, so a last recovery code is not lost to it.
+   */
+  static disableWithCode(userId: number, code: string, asker: Asker, nowMs: number = Date.now()): Outcome {
+    return db.transaction(tx => {
+      if (!stillValid(tx, userId, asker)) return "signed-out";
+      if (!consume(tx, userId, code, nowMs)) return "wrong";
+      tx.update(users).set({ totpSecret: null, totpLastStep: null }).where(eq(users.id, userId)).run();
+      tx.delete(recoveryCodes).where(eq(recoveryCodes.userId, userId)).run();
+      return "done";
+    });
+  }
+
+  /** New recovery codes for a code, in one transaction, as {@link disableWithCode}. */
+  static replaceRecoveryCodesWithCode(userId: number, code: string, codes: string[], asker: Asker, nowMs: number = Date.now()): Outcome {
+    return db.transaction(tx => {
+      if (!stillValid(tx, userId, asker)) return "signed-out";
+      if (!consume(tx, userId, code, nowMs)) return "wrong";
+      tx.delete(recoveryCodes).where(eq(recoveryCodes.userId, userId)).run();
+      for (const c of codes) tx.insert(recoveryCodes).values({ userId, codeHash: hashRecoveryCode(c) }).run();
+      return "done";
+    });
+  }
+}
+
+/** How a change made with a code went. */
+export type Outcome = "done" | "wrong" | "signed-out";
+
+/** Use up a code, inside the caller's transaction; see {@link TwoFactorStore.verify}. */
+function consume(tx: Tx, userId: number, code: string, nowMs: number): boolean {
+  const user = tx.select({ secret: users.totpSecret, last: users.totpLastStep }).from(users).where(eq(users.id, userId)).get();
+  if (!user?.secret) return false;
+  const digits = code.replace(/\s/g, "");
+  // Exactly six digits is a code from the app; anything else is tried as a recovery code,
+  // which could, rarely, be made of digits alone.
+  if (/^\d{6}$/.test(digits)) {
+    const step = matchTotp(user.secret, digits, nowMs, user.last);
+    if (step === null) return false;
+    // Taken only if no later or equal step was taken since it was read: one write that checks.
+    const taken = tx.update(users).set({ totpLastStep: step })
+      .where(and(eq(users.id, userId), or(isNull(users.totpLastStep), lt(users.totpLastStep, step))))
+      .returning({ id: users.id }).all();
+    return taken.length > 0;
+  }
+  const used = tx.update(recoveryCodes).set({ usedAt: new Date(nowMs) })
+    .where(and(eq(recoveryCodes.userId, userId), eq(recoveryCodes.codeHash, hashRecoveryCode(code)), isNull(recoveryCodes.usedAt)))
+    .returning({ id: recoveryCodes.id }).all();
+  return used.length > 0;
 }

@@ -14,7 +14,11 @@ const TICKET_MS = 5 * 60_000;
 const TICKET_TRIES = 5;
 
 /** `tokenVersion`: the user's when the password was checked. A password change since voids it. */
-interface Ticket { userId: number; tokenVersion: number; expiresAt: number; tries: number; claimed: boolean }
+/**
+ * `verified`: its code was right, so a retry after a failed session write needs no second code.
+ * `claimed`: a session is being made for it, so a second one is not.
+ */
+interface Ticket { userId: number; tokenVersion: number; expiresAt: number; tries: number; verified: boolean; claimed: boolean }
 
 export class TwoFactorSignIns {
   private readonly tickets = new Map<string, Ticket>();
@@ -29,16 +33,28 @@ export class TwoFactorSignIns {
   start(userId: number, tokenVersion: number): string {
     this.prune();
     const ticket = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
-    this.tickets.set(ticket, { userId, tokenVersion, expiresAt: this.now() + TICKET_MS, tries: 0, claimed: false });
+    this.tickets.set(ticket, { userId, tokenVersion, expiresAt: this.now() + TICKET_MS, tries: 0, verified: false, claimed: false });
     return ticket;
   }
 
   /** Whom a ticket is for, counting this as one of its tries; null when it is not good. */
-  use(ticket: string): { userId: number; tokenVersion: number } | null {
+  use(ticket: string): { userId: number; tokenVersion: number; verified: boolean } | null {
     const entry = this.tickets.get(ticket);
     if (!entry || entry.expiresAt < this.now() || entry.claimed || entry.tries >= TICKET_TRIES) return null;
     entry.tries++;
-    return { userId: entry.userId, tokenVersion: entry.tokenVersion };
+    return { userId: entry.userId, tokenVersion: entry.tokenVersion, verified: entry.verified };
+  }
+
+  /** Its code was right. */
+  verified(ticket: string): void {
+    const entry = this.tickets.get(ticket);
+    if (entry) entry.verified = true;
+  }
+
+  /** Making the session failed: the ticket, verified, can be tried again without a new code. */
+  unclaim(ticket: string): void {
+    const entry = this.tickets.get(ticket);
+    if (entry) entry.claimed = false;
   }
 
   /**
