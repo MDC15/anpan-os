@@ -439,11 +439,15 @@ describe("passkeys", () => {
       const del = (id: number) => call("DELETE", `/api/auth/passkey/credentials/${id}`, undefined, { cookie, origin, host: "localhost" });
       const [here] = await at("localhost");
       expect((await del(here!.id)).status).toBe(409);
-      // Not from a browser page, through a proxy that rewrote Host: the address it was sent to.
-      const proxied = new Request(`http://127.0.0.1:3000/api/auth/passkey/credentials/${here!.id}`, { method: "DELETE", headers: { cookie, host: "127.0.0.1:3000", "x-forwarded-host": "localhost" } });
-      expect((await app.handle(proxied)).status).toBe(409);
+      // Not from a browser page: no header it carries names the address, so none loses its
+      // last passkey, whatever X-Forwarded-Host says.
+      const bare = new Request(`http://127.0.0.1:3000/api/auth/passkey/credentials/${here!.id}`, { method: "DELETE", headers: { cookie, host: "127.0.0.1:3000", "x-forwarded-host": "old.example" } });
+      expect((await app.handle(bare)).status).toBe(409);
       const [elsewhere] = await at("old.example");
       expect((await del(elsewhere!.id)).status).toBe(200);   // one for another address can go
+      const [lastOld] = await at("old.example");
+      const bareOld = new Request(`http://127.0.0.1:3000/api/auth/passkey/credentials/${lastOld!.id}`, { method: "DELETE", headers: { cookie } });
+      expect((await app.handle(bareOld)).status).toBe(409);   // and without an Origin, no address loses its last
     } finally {
       Reflect.deleteProperty(config, "disabledLoginMethods");
     }

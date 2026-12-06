@@ -51,18 +51,6 @@ function rpIdFromOrigin(origin: string): string {
 }
 
 /**
- * The hostname a request was sent to: its page's origin, or without one (not a browser page)
- * the address a reverse proxy passes on in X-Forwarded-Host, then Host. Never the request
- * URL alone, which a proxy that rewrites Host makes the internal address.
- */
-function rpIdAddressed(request: Request): string {
-  const origin = request.headers.get("origin");
-  if (origin) return rpIdFromOrigin(origin);
-  const host = request.headers.get("x-forwarded-host")?.split(",")[0]?.trim() || request.headers.get("host") || new URL(request.url).host;
-  return rpIdFromOrigin(`http://${host}`);
-}
-
-/**
  * Check that the request origin is permitted.
  * If passkey_allowed_origins is empty, every origin is accepted.
  */
@@ -370,7 +358,12 @@ export function passkeyPlugin(jwtSecret: string) {
         if (!dbUser) { set.status = 404; return { error: "User not found" }; }
         // With password sign-in turned off, passkeys are the only way in.
         if (config.disabledLoginMethods.has("form")) {
-          const here = rpIdAddressed(request);
+          // The address of the page that sent it. A request with no Origin is not from a browser
+          // page, and nothing else it carries can be trusted for this: Host and X-Forwarded-Host
+          // are the client's to set, and the URL is the internal address behind a proxy. Then
+          // every address is kept: null protects the removed passkey's own.
+          const origin = request.headers.get("origin");
+          const here = origin ? rpIdFromOrigin(origin) : null;
           const outcome = PasskeyStore.deleteUnlessLast(Number(params.id), dbUser.id, here);
           if (outcome === "last") {
             set.status = 409;
