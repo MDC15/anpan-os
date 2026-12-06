@@ -1,5 +1,14 @@
 # Roadmap
 
+## v0.16.1 — 2026-12-06
+
+The Security page reads top to bottom on a wide screen.
+
+### Bug fixes
+- **The Security cards stack in one column.** On a wide screen, Password, Two-factor sign-in and Passkeys sat side by side at different heights. They now follow one another down the page at every width, in a column that does not stretch across a very wide screen
+
+---
+
 ## v0.16.0 — 2026-12-06
 
 Two-factor sign-in, several passkeys per user, and a dashboard that works on a phone.
