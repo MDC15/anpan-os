@@ -24,6 +24,8 @@ export function useSidePanel(storageKey: string) {
     try { return localStorage.getItem(storageKey) !== "false"; } catch { return true; }
   });
   const [drawerOpen, setDrawerOpen] = useState(false);
+  // A drawer left open when the screen widened is not opened again when it narrows.
+  useEffect(() => { if (wide) setDrawerOpen(false); }, [wide]);
 
   const setOpen = useCallback((open: boolean) => {
     if (!isWide()) return setDrawerOpen(open);
@@ -82,18 +84,30 @@ function SideDrawer({ id, label, side, open, onClose, children }: {
   // Kept in a ref, so the dialog's close handler set up once always reports to the latest one.
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
-  // From showModal until the sheet is all in view. Meanwhile a sheet out of view is one that
-  // has not slid in yet, not one swiped away.
-  const openingRef = useRef(false);
+  // When the slide in began (performance.now), or null before it has. The sheet's position
+  // from before then says nothing: it may be where the drawer starts, or out of sight.
+  const slideStartRef = useRef<number | null>(null);
+  // Whether the sheet has been seen since then, so that leaving the screen means closing.
+  const seenRef = useRef(false);
+  // A slide in still waiting to begin, called off by a dismissal that comes first.
+  const pendingRef = useRef(false);
 
   // Where the scroller sits when the drawer is out of sight, and when it is all in view.
   const shut   = useCallback((s: HTMLDivElement) => (side === "left" ? s.scrollWidth : 0), [side]);
   const opened = useCallback((s: HTMLDivElement) => (side === "left" ? 0 : s.scrollWidth), [side]);
 
   const slideOut = useCallback(() => {
-    openingRef.current = false;
-    const scroller = scrollerRef.current;
-    if (scroller) scroller.scrollTo({ left: shut(scroller), behavior: "auto" });
+    const dialog = dialogRef.current, scroller = scrollerRef.current;
+    if (!dialog || !scroller) return;
+    // Dismissed before it came into view: nothing to slide, and nothing the observer would
+    // see leave. Call off the slide in and close.
+    if (pendingRef.current || !seenRef.current) {
+      pendingRef.current = false;
+      slideStartRef.current = null;
+      if (dialog.open) dialog.close();
+      return;
+    }
+    scroller.scrollTo({ left: shut(scroller), behavior: "auto" });
   }, [shut]);
 
   // Closed once the sheet has left the screen, however it got there: a swipe, the backdrop,
@@ -105,10 +119,15 @@ function SideDrawer({ id, label, side, open, onClose, children }: {
     if (!dialog || !sheet) return;
     const gone = 1 / window.innerWidth;
     const observer = new IntersectionObserver(entries => {
-      const entry = entries.at(-1);
-      if (!entry) return;
-      if (entry.intersectionRatio === 1) openingRef.current = false;
-      else if (entry.intersectionRatio < gone && dialog.open && !openingRef.current) dialog.close();
+      const since = slideStartRef.current;
+      // In order: one batch can hold both "came into view" and "left it" when a swipe turns
+      // the drawer back while it is still sliding in.
+      for (const entry of entries) {
+        if (since === null || entry.time < since) continue;
+        if (entry.intersectionRatio >= gone) seenRef.current = true;
+        // Seen and now gone: swiped away, also halfway through sliding in, or slid out.
+        else if (seenRef.current && dialog.open) dialog.close();
+      }
     }, { root: dialog, threshold: [gone, 1] });
     observer.observe(sheet);
     return () => observer.disconnect();
@@ -122,7 +141,9 @@ function SideDrawer({ id, label, side, open, onClose, children }: {
       return;
     }
     if (dialog.open) return;
-    openingRef.current = true;
+    slideStartRef.current = null;
+    seenRef.current = false;
+    pendingRef.current = true;
     dialog.showModal();
     // React's autoFocus is not the attribute a dialog looks for. Without preventScroll the
     // focus would move the scroller to the sheet at once, and there would be no slide.
@@ -134,10 +155,28 @@ function SideDrawer({ id, label, side, open, onClose, children }: {
         scroller.scrollTo({ left: shut(scroller), behavior: "instant" });
         await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
       }
-      if (!cancelled) scroller.scrollTo({ left: opened(scroller), behavior: "auto" });
+      if (cancelled || !pendingRef.current) return;
+      pendingRef.current = false;
+      slideStartRef.current = performance.now();
+      scroller.scrollTo({ left: opened(scroller), behavior: "auto" });
     })();
     return () => { cancelled = true; };
   }, [open, opened, shut, slideOut]);
+
+  // Also closed when its scrolling comes to rest at the closed position, whatever the observer
+  // saw on the way: the drawer must never stay modal with its sheet out of sight.
+  useEffect(() => {
+    const scroller = scrollerRef.current, dialog = dialogRef.current;
+    if (!scroller || !dialog) return;
+    const onScrollEnd = () => {
+      if (!dialog.open || pendingRef.current || slideStartRef.current === null) return;
+      if (Math.abs(scroller.scrollLeft - shut(scroller)) <= 1 || Math.abs(scroller.scrollLeft - (shut(scroller) - scroller.clientWidth)) <= 1) {
+        dialog.close();
+      }
+    };
+    scroller.addEventListener("scrollend", onScrollEnd);
+    return () => scroller.removeEventListener("scrollend", onScrollEnd);
+  }, [shut]);
 
   // The backdrop's dimming follows the swipe; where CSS cannot do that, this does.
   useEffect(() => {

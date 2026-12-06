@@ -91,6 +91,11 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
   const isBookmarked = fileBrowserConfig.bookmarks.some(b => b.path === currentPath);
 
   const togglePanel = info.toggle;
+  // On a phone the Info drawer covers the page and makes it inert: it steps aside for a new
+  // folder, which is what picking a drive there is for, and for an error to read and dismiss.
+  const closeInfoDrawer = info.wide ? null : info.setOpen;
+  useEffect(() => { closeInfoDrawer?.(false); }, [currentPath, closeInfoDrawer]);
+  useEffect(() => { if (navError) closeInfoDrawer?.(false); }, [navError, closeInfoDrawer]);
 
   useEffect(() => {
     const store = useFileStore.getState();

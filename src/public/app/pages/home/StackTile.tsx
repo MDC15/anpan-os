@@ -31,8 +31,9 @@ function TileMenu({ stack, anchor, onAction, onClose }: TileMenuProps) {
   const allStopped = stack.state === "stopped";
   const act = (a: StackAction) => { onAction(a); onClose(); };
   const { isRoot, features } = useSystemStore();
-  // Found by the update check. Pull update then moves to the top and says so.
-  const hasUpdate = useUpdateCheckStore(s => s.hasUpdateFor(stack.name));
+  // Found by the update check. Pull update then moves to the top and says so. Read once, when
+  // the menu opens: a result arriving meanwhile would swap the item under the keyboard's focus.
+  const [hasUpdate] = useState(() => useUpdateCheckStore.getState().hasUpdateFor(stack.name));
   const canPull = stack.origin !== null;
 
   const item = "w-full flex items-center gap-2.5 px-3 py-1.5 pointer-coarse:py-2.5 rounded-lg hover:bg-gray-700 text-gray-200 transition-colors";
