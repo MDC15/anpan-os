@@ -79,6 +79,9 @@ export function twoFactorPlugin(jwtSecret: string) {
         if (who.retryAfterS) set.headers["retry-after"] = String(who.retryAfterS);
         return status(who.status, { error: who.error, passwordRequired: true });
       }
+      // Setups never finished are dropped once expired, so they do not pile up for ever.
+      const now = Date.now();
+      for (const [sid, entry] of pendingSetups) if (entry.expiresAt < now) pendingSetups.delete(sid);
       const secret = newTotpSecret();
       pendingSetups.set(session.sid, { userId: session.user.id, secret, expiresAt: Date.now() + SETUP_MS });
       const uri = otpauthUri("anpan-os", session.user.username, secret);

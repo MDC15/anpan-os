@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { CheckCircle2, Copy, Download, Loader2, ShieldCheck } from "lucide-react";
 import { Section } from "./Section";
 import { PasswordPrompt } from "./PasswordPrompt";
@@ -111,6 +111,9 @@ export function TwoFactorSection() {
 
   const reset = () => { setStep({ kind: "idle" }); setPassword(""); setAskPassword(false); setCode(""); setError(""); };
 
+  // Whether the last request failed for want of the password, as opposed to anything else.
+  const neededPassword = useRef(false);
+
   /** Runs a request; a 403 asking for the password shows the password field and returns null. */
   const run = async <T,>(request: () => Promise<{ data: T | null; error: { value: unknown } | null }>, fallback: string): Promise<T | null> => {
     setBusy(true);
@@ -119,6 +122,7 @@ export function TwoFactorSection() {
       const { data, error: failed } = await request();
       if (failed) {
         const { message, passwordRequired } = readError(failed, fallback);
+        neededPassword.current = passwordRequired;
         if (passwordRequired && !askPassword) setAskPassword(true);
         else setError(message);
         return null;
@@ -132,12 +136,16 @@ export function TwoFactorSection() {
   const startSetup = async () => {
     const setup = await run(() => api.api.auth["2fa"].setup.post({ password: askPassword ? password : undefined }), "Could not start");
     if (setup && "secret" in setup) { setPassword(""); setAskPassword(false); setStep({ kind: "setup", setup }); }
-    else setStep({ kind: "password", then: "setup" });
+    else if (neededPassword.current) setStep({ kind: "password", then: "setup" });
+    // Anything else, such as it having been turned on in another tab: say so, and show the
+    // setting as it is now.
+    else { setStep({ kind: "idle" }); void load(); }
   };
 
   const enable = async () => {
     const answer = await run(() => api.api.auth["2fa"].enable.post({ code }), "Could not turn it on");
     if (answer && "recoveryCodes" in answer) { setCode(""); setStep({ kind: "codes", codes: answer.recoveryCodes }); void load(); }
+    else void load();
   };
 
   const change = async (action: "disable" | "recovery-codes") => {
@@ -162,6 +170,7 @@ export function TwoFactorSection() {
         </div>
       ) : status === null && <Loader2 size={14} aria-label="Loading" className="animate-spin text-gray-500" />}
 
+      {status && step.kind === "idle" && error && <p role="alert" className="text-xs text-red-400 mb-3">{error}</p>}
       {status && step.kind === "idle" && (
         <div className="flex flex-wrap items-center gap-3">
           {status.enabled ? (
