@@ -48,7 +48,6 @@ export function UpdatesMenu() {
       <button
         onClick={() => setOpen(v => !v)}
         aria-label="Updates"
-        aria-haspopup="menu"
         aria-expanded={open}
         title={running ? `Checking images… ${progress ?? ""}` : "Docker image updates"}
         className="flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg transition-colors text-gray-400 hover:text-white hover:bg-gray-800"

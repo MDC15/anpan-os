@@ -79,31 +79,36 @@ function SideDrawer({ id, label, side, open, onClose, children }: {
   const sheetRef    = useRef<HTMLDivElement>(null);
   const closeRef    = useRef<HTMLButtonElement>(null);
   const titleId     = useId();
-  // Kept in a ref, so the observer set up once always reports to the latest one.
+  // Kept in a ref, so the dialog's close handler set up once always reports to the latest one.
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  // From showModal until the sheet is all in view. Meanwhile a sheet out of view is one that
+  // has not slid in yet, not one swiped away.
+  const openingRef = useRef(false);
 
   // Where the scroller sits when the drawer is out of sight, and when it is all in view.
   const shut   = useCallback((s: HTMLDivElement) => (side === "left" ? s.scrollWidth : 0), [side]);
   const opened = useCallback((s: HTMLDivElement) => (side === "left" ? 0 : s.scrollWidth), [side]);
 
   const slideOut = useCallback(() => {
+    openingRef.current = false;
     const scroller = scrollerRef.current;
     if (scroller) scroller.scrollTo({ left: shut(scroller), behavior: "auto" });
   }, [shut]);
 
   // Closed once the sheet has left the screen, however it got there: a swipe, the backdrop,
-  // the Close button or Escape. Closing the dialog earlier would cut its slide short.
+  // the Close button or Escape. Closing the dialog earlier would cut its slide short. The
+  // dialog's own close event then tells the page, which also covers a close the browser
+  // made by itself, such as on a second quick Escape.
   useEffect(() => {
     const dialog = dialogRef.current, sheet = sheetRef.current;
     if (!dialog || !sheet) return;
     const gone = 1 / window.innerWidth;
     const observer = new IntersectionObserver(entries => {
       const entry = entries.at(-1);
-      if (entry && entry.intersectionRatio < gone && dialog.open) {
-        dialog.close();
-        onCloseRef.current();
-      }
+      if (!entry) return;
+      if (entry.intersectionRatio === 1) openingRef.current = false;
+      else if (entry.intersectionRatio < gone && dialog.open && !openingRef.current) dialog.close();
     }, { root: dialog, threshold: [gone, 1] });
     observer.observe(sheet);
     return () => observer.disconnect();
@@ -117,6 +122,7 @@ function SideDrawer({ id, label, side, open, onClose, children }: {
       return;
     }
     if (dialog.open) return;
+    openingRef.current = true;
     dialog.showModal();
     // React's autoFocus is not the attribute a dialog looks for. Without preventScroll the
     // focus would move the scroller to the sheet at once, and there would be no slide.
@@ -154,6 +160,7 @@ function SideDrawer({ id, label, side, open, onClose, children }: {
       className="side-drawer"
       // A tap on the dimmed part, outside the sheet.
       onClick={e => { if (!sheetRef.current?.contains(e.target as Node)) slideOut(); }}
+      onClose={() => onCloseRef.current()}
       // Escape slides it out instead of closing it at once.
       onCancel={e => { if (e.cancelable) { e.preventDefault(); slideOut(); } }}
     >
