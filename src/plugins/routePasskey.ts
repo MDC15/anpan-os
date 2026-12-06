@@ -51,6 +51,18 @@ function rpIdFromOrigin(origin: string): string {
 }
 
 /**
+ * The hostname a request was sent to: its page's origin, or without one (not a browser page)
+ * the address a reverse proxy passes on in X-Forwarded-Host, then Host. Never the request
+ * URL alone, which a proxy that rewrites Host makes the internal address.
+ */
+function rpIdAddressed(request: Request): string {
+  const origin = request.headers.get("origin");
+  if (origin) return rpIdFromOrigin(origin);
+  const host = request.headers.get("x-forwarded-host")?.split(",")[0]?.trim() || request.headers.get("host") || new URL(request.url).host;
+  return rpIdFromOrigin(`http://${host}`);
+}
+
+/**
  * Check that the request origin is permitted.
  * If passkey_allowed_origins is empty, every origin is accepted.
  */
@@ -358,7 +370,7 @@ export function passkeyPlugin(jwtSecret: string) {
         if (!dbUser) { set.status = 404; return { error: "User not found" }; }
         // With password sign-in turned off, passkeys are the only way in.
         if (config.disabledLoginMethods.has("form")) {
-          const here = rpIdFromOrigin(request.headers.get("origin") ?? new URL(request.url).origin);
+          const here = rpIdAddressed(request);
           const outcome = PasskeyStore.deleteUnlessLast(Number(params.id), dbUser.id, here);
           if (outcome === "last") {
             set.status = 409;

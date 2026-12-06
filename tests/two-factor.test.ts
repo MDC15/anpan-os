@@ -303,6 +303,18 @@ describe("/api/auth/2fa", () => {
     expect(await TwoFactorStore.isEnabled(userId)).toBe(false);
   });
 
+  test("a change refused as signed out leaves the wrong-code count alone", async () => {
+    const { twoFactorSignIns } = await import("../src/lib/two-factor-signin");
+    const { withCode } = await import("../src/plugins/routeTwoFactor");
+    const key = `2fa|${userId}`;
+    for (let i = 0; i < 5; i++) twoFactorSignIns.throttle.recordFailure(key);   // the free ones
+    const answer = withCode(userId, { headers: {} }, () => "signed-out") as { code?: number } | null;
+    expect(answer?.code).toBe(401);
+    twoFactorSignIns.throttle.recordFailure(key);
+    expect(twoFactorSignIns.throttle.retryAfterMs(key)).toBeGreaterThan(0);   // the sixth: counted on
+    twoFactorSignIns.throttle.recordSuccess(key);
+  });
+
   test("wrong codes while signed in count against the same limit as signing in", async () => {
     const secret = newTotpSecret();
     TwoFactorStore.enable(userId, secret, stepAt(Date.now()) - 2, newRecoveryCodes());
@@ -427,6 +439,9 @@ describe("passkeys", () => {
       const del = (id: number) => call("DELETE", `/api/auth/passkey/credentials/${id}`, undefined, { cookie, origin, host: "localhost" });
       const [here] = await at("localhost");
       expect((await del(here!.id)).status).toBe(409);
+      // Not from a browser page, through a proxy that rewrote Host: the address it was sent to.
+      const proxied = new Request(`http://127.0.0.1:3000/api/auth/passkey/credentials/${here!.id}`, { method: "DELETE", headers: { cookie, host: "127.0.0.1:3000", "x-forwarded-host": "localhost" } });
+      expect((await app.handle(proxied)).status).toBe(409);
       const [elsewhere] = await at("old.example");
       expect((await del(elsewhere!.id)).status).toBe(200);   // one for another address can go
     } finally {

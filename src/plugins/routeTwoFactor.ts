@@ -21,9 +21,9 @@ const pendingSetups = new Map<string, { sid: string; userId: number; secret: str
 /**
  * A change made with a code while signed in, under the same per-account limit on wrong codes
  * as signing in: a session is no licence to guess. `change` checks the code and makes the change
- * in one transaction. Null when it was done; otherwise the answer to send.
+ * in one transaction. Null when it was done; otherwise the answer to send. Exported for tests.
  */
-function withCode(
+export function withCode(
   userId: number,
   set: { headers: Record<string, string | number> },
   change: () => Outcome,
@@ -41,8 +41,11 @@ function withCode(
       twoFactorSignIns.throttle.recordFailure(key);
       return status(400, { error: "That code is not right" });
     }
+    // Signed out before any code was checked: neither a right code nor a wrong one, so the
+    // account's wrong-code delay is left as it was.
+    if (outcome === "signed-out") return status(401, { error: "You were signed out meanwhile" });
     twoFactorSignIns.throttle.recordSuccess(key);
-    return outcome === "signed-out" ? status(401, { error: "You were signed out meanwhile" }) : null;
+    return null;
   } finally {
     twoFactorSignIns.throttle.release(key);
   }
