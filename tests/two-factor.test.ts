@@ -50,15 +50,11 @@ describe("TOTP", () => {
   });
 
   test("the same digits are not taken twice, even when the next step happens to show them too", () => {
-    // Find a secret whose two neighbouring steps give the same code: rare, so search for one.
+    // A secret whose two neighbouring steps give the same code: one in a million, found once.
+    const secret = "ONQW2ZJNMRUWO2LUOMWTKNBUGUYXQ6DY";
     const now = 1_800_000_000_000;
     const step = stepAt(now);
-    let secret = "";
-    for (let i = 0; i < 3_000_000 && !secret; i++) {
-      const s = base32Encode(new TextEncoder().encode(`same-digits-${i}`.padEnd(20, "x")));
-      if (hotp(base32Decode(s), step) === hotp(base32Decode(s), step + 1)) secret = s;
-    }
-    if (!secret) return;   // none found in time: nothing to show
+    expect(hotp(base32Decode(secret), step)).toBe(hotp(base32Decode(secret), step + 1));
     const digits = hotp(base32Decode(secret), step);
     expect(matchTotp(secret, digits, now, null)).toBe(step);
     expect(matchTotp(secret, digits, now, step)).toBeNull();

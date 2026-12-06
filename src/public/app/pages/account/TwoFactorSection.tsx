@@ -114,17 +114,28 @@ export function TwoFactorSection() {
   }, []);
   useEffect(() => { void load(); }, [load]);
 
-  const reset = () => { setStep({ kind: "idle" }); setPassword(""); setAskPassword(false); setCode(""); setError(""); };
+  // Counts forms opened and closed. A request answers the form that sent it: if the user has
+  // cancelled or opened another since, its answer only refreshes the setting shown.
+  const attempt = useRef(0);
+  // A form opened or closed starts with nothing running for it.
+  const reset = () => { attempt.current++; setBusy(false); setStep({ kind: "idle" }); setPassword(""); setAskPassword(false); setCode(""); setError(""); };
+  const openChange = (action: "disable" | "recovery-codes") => { attempt.current++; setBusy(false); setError(""); setStep({ kind: "change", action }); };
 
   // Whether the last request failed for want of the password, as opposed to anything else.
   const neededPassword = useRef(false);
 
-  /** Runs a request; a 403 asking for the password shows the password field and returns null. */
-  const run = async <T,>(request: () => Promise<{ data: T | null; error: { value: unknown } | null }>, fallback: string): Promise<T | null> => {
+  /**
+   * Runs a request; a 403 asking for the password shows the password field and returns null.
+   * Returns undefined when the form that sent it is gone: the caller then leaves the page alone.
+   */
+  const run = async <T,>(request: () => Promise<{ data: T | null; error: { value: unknown } | null }>, fallback: string): Promise<T | null | undefined> => {
+    const mine = attempt.current;
+    const stale = () => { if (mine === attempt.current) return false; void load(); return true; };
     setBusy(true);
     setError("");
     try {
       const { data, error: failed } = await request();
+      if (stale()) return undefined;
       if (failed) {
         const { message, passwordRequired } = readError(failed, fallback);
         neededPassword.current = passwordRequired;
@@ -134,6 +145,7 @@ export function TwoFactorSection() {
       }
       return data;
     } catch {
+      if (stale()) return undefined;
       // The request may have been carried out before it failed: show what the server has now.
       setError("The request failed part-way, so it may or may not have gone through. Here is the setting as it is now.");
       neededPassword.current = false;
@@ -141,12 +153,14 @@ export function TwoFactorSection() {
       void load();
       return null;
     } finally {
-      setBusy(false);
+      // A newer request may be running; it frees the buttons when it is done.
+      if (mine === attempt.current) setBusy(false);
     }
   };
 
   const startSetup = async () => {
     const setup = await run(() => api.api.auth["2fa"].setup.post({ password: askPassword ? password : undefined }), "Could not start");
+    if (setup === undefined) return;
     if (setup && "secret" in setup) { setPassword(""); setAskPassword(false); setStep({ kind: "setup", setup }); }
     else if (neededPassword.current) setStep({ kind: "password", then: "setup" });
     // Anything else, such as it having been turned on in another tab: say so, and show the
@@ -158,6 +172,7 @@ export function TwoFactorSection() {
     if (step.kind !== "setup") return;
     const { setupId } = step.setup;
     const answer = await run(() => api.api.auth["2fa"].enable.post({ setupId, code }), "Could not turn it on");
+    if (answer === undefined) return;
     if (answer && "recoveryCodes" in answer) { setCode(""); setStep({ kind: "codes", codes: answer.recoveryCodes }); void load(); }
     else void load();
   };
@@ -166,9 +181,11 @@ export function TwoFactorSection() {
     const body = { code, password: askPassword ? password : undefined };
     if (action === "disable") {
       const answer = await run(() => api.api.auth["2fa"].disable.post(body), "Could not turn it off");
+      if (answer === undefined) return;
       if (answer) { useToastStore.getState().push("Two-factor sign-in is off", "success"); reset(); void load(); }
     } else {
       const answer = await run(() => api.api.auth["2fa"]["recovery-codes"].post(body), "Could not make new codes");
+      if (answer === undefined) return;
       if (answer && "recoveryCodes" in answer) { setCode(""); setPassword(""); setAskPassword(false); setStep({ kind: "codes", codes: answer.recoveryCodes }); void load(); }
     }
   };
@@ -196,8 +213,8 @@ export function TwoFactorSection() {
           )}
           {status.enabled ? (
             <>
-              <button type="button" onClick={() => setStep({ kind: "change", action: "recovery-codes" })} className={QUIET_BUTTON}>New recovery codes</button>
-              <button type="button" onClick={() => setStep({ kind: "change", action: "disable" })} className={QUIET_BUTTON}>Turn off</button>
+              <button type="button" onClick={() => openChange("recovery-codes")} className={QUIET_BUTTON}>New recovery codes</button>
+              <button type="button" onClick={() => openChange("disable")} className={QUIET_BUTTON}>Turn off</button>
             </>
           ) : (
             <button type="button" onClick={() => void startSetup()} disabled={busy} className={PRIMARY_BUTTON}>
