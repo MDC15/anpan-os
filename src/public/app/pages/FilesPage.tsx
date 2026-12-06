@@ -10,6 +10,7 @@ import { ChevronLeft, ChevronRight, FolderUp, House, LayoutGrid, List,
          Bookmark, X, Settings, Settings2, Check, Eye, EyeOff, AudioLines, Search } from "lucide-react";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Dialog }        from "../components/Dialog";
+import { SidePanel, useSidePanel } from "../components/SidePanel";
 import type { FileEntry } from "./files/types";
 import { ARCHIVE_EXTS }  from "./files/constants";
 import { formatSize }    from "./files/helpers";
@@ -80,9 +81,8 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
   const [pendingRemoveShare, setPendingRemoveShare] = useState<(typeof shares)[number] | null>(null);
   const [addShareInitial, setAddShareInitial] = useState<{ name: string; path: string } | null>(null);
 
-  const [panelOpen, setPanelOpen] = useState<boolean>(() => {
-    try { return localStorage.getItem("files-panel-open") !== "false"; } catch { return true; }
-  });
+  const info = useSidePanel("files-panel-open");
+  const panelOpen = info.open;
 
   const [configOpen,           setConfigOpen]           = useState(false);
   const [showBookmarkPopover,  setShowBookmarkPopover]  = useState(false);
@@ -90,13 +90,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
 
   const isBookmarked = fileBrowserConfig.bookmarks.some(b => b.path === currentPath);
 
-  const togglePanel = () => {
-    setPanelOpen((v) => {
-      const next = !v;
-      try { localStorage.setItem("files-panel-open", String(next)); } catch { /* ignore */ }
-      return next;
-    });
-  };
+  const togglePanel = info.toggle;
 
   useEffect(() => {
     const store = useFileStore.getState();
@@ -199,7 +193,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
       />
 
       {/* Toolbar */}
-      <div className="px-5 py-3 flex items-center gap-2 border-b border-gray-900">
+      <div className="px-3 sm:px-5 py-3 flex flex-wrap items-center gap-2 border-b border-gray-900">
         <button onClick={goBack} disabled={!canBack || loadingDir} title="Back"
           className="p-1.5 rounded-lg text-gray-400 hover:text-white hover:bg-gray-800 transition-colors disabled:opacity-30 disabled:cursor-not-allowed shrink-0">
           <ChevronLeft size={16} />
@@ -226,8 +220,9 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
           onChange={(e) => setAddressValue(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Enter") navigateTo(addressValue); }}
           spellCheck={false}
-          className="flex-1 bg-gray-900 border border-gray-700 rounded-lg px-3 py-1.5 text-sm text-gray-200 font-mono outline-none focus:border-blue-500 transition-colors"
+          className="flex-1 min-w-0 basis-48 bg-gray-900 border border-gray-700 rounded-lg px-3 py-1.5 text-sm text-gray-200 font-mono outline-none focus:border-blue-500 transition-colors"
           placeholder="/path/to/directory"
+          aria-label="Path"
         />
         <button onClick={() => navigateTo(addressValue)} disabled={loadingDir}
           className="px-3 py-1.5 rounded-lg text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white transition-colors disabled:opacity-50 shrink-0">
@@ -289,7 +284,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
           )}
         </div>
 
-        <span className="text-gray-800">|</span>
+        <span aria-hidden="true" className="text-gray-800 hidden sm:inline">|</span>
 
         <input ref={fileInputRef} type="file" multiple className="hidden"
           onChange={(e) => { handleUpload(e.target.files); e.target.value = ""; }} />
@@ -361,7 +356,8 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
         </button>
 
         <button onClick={togglePanel} title={panelOpen ? "Hide info panel" : "Show info panel"}
-          className={`p-1.5 rounded-lg transition-colors shrink-0 ${panelOpen ? "text-white bg-gray-700" : "text-gray-400 hover:text-white hover:bg-gray-800"}`}>
+          aria-label="Info panel" aria-expanded={panelOpen} aria-controls="files-info"
+          className={`p-1.5 rounded-lg transition-colors shrink-0 ${panelOpen && info.wide ? "text-white bg-gray-700" : "text-gray-400 hover:text-white hover:bg-gray-800"}`}>
           <PanelRight size={16} />
         </button>
 
@@ -389,8 +385,9 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
               </button>
               <button
                 onClick={() => void toggleBookmark(bm.path)}
-                className="absolute right-1.5 opacity-0 group-hover:opacity-100 transition-opacity text-gray-500 hover:text-red-400"
+                className="absolute right-1.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 no-hover:opacity-100 transition-opacity text-gray-500 hover:text-red-400"
                 title="Remove bookmark"
+                aria-label={`Remove bookmark ${bm.name}`}
               >
                 <X size={10} />
               </button>
@@ -409,7 +406,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
       {/* File listing + right panel */}
       <div className="flex flex-1 overflow-hidden">
         <div
-          className="flex-1 px-5 py-4 overflow-auto"
+          className="flex-1 min-w-0 px-3 sm:px-5 py-4 overflow-auto"
           onContextMenu={(e) => { e.preventDefault(); setCtxMenu({ x: e.clientX, y: e.clientY, entry: null }); }}
         >
           {loadingDir ? (
@@ -421,15 +418,13 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
           )}
         </div>
 
-        {panelOpen && (
-          <aside className="w-72 shrink-0 border-l border-gray-800 overflow-y-auto">
-            <FileInfoPanel
-              currentPath={currentPath}
-              entries={shownEntries}
-              selectedPaths={selectedPaths}
-            />
-          </aside>
-        )}
+        <SidePanel id="files-info" label="Info" side="right" panel={info} className="w-72 border-l border-gray-800">
+          <FileInfoPanel
+            currentPath={currentPath}
+            entries={shownEntries}
+            selectedPaths={selectedPaths}
+          />
+        </SidePanel>
       </div>
 
       <SambaSection />

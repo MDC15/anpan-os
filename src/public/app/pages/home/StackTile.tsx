@@ -31,8 +31,11 @@ function TileMenu({ stack, anchor, onAction, onClose }: TileMenuProps) {
   const allStopped = stack.state === "stopped";
   const act = (a: StackAction) => { onAction(a); onClose(); };
   const { isRoot, features } = useSystemStore();
+  // Found by the update check. Pull update then moves to the top and says so.
+  const hasUpdate = useUpdateCheckStore(s => s.hasUpdateFor(stack.name));
+  const canPull = stack.origin !== null;
 
-  const item = "w-full flex items-center gap-2.5 px-3 py-1.5 rounded-lg hover:bg-gray-700 text-gray-200 transition-colors";
+  const item = "w-full flex items-center gap-2.5 px-3 py-1.5 pointer-coarse:py-2.5 rounded-lg hover:bg-gray-700 text-gray-200 transition-colors";
 
   return (
     <AnchoredMenu anchor={anchor} onClose={onClose} label={`Actions for ${stack.meta?.title ?? stack.name}`} className="w-60">
@@ -54,6 +57,15 @@ function TileMenu({ stack, anchor, onAction, onClose }: TileMenuProps) {
           <Pencil size={14} className="text-amber-400 shrink-0" /> Edit
         </button>
       )}
+      {canPull && hasUpdate && (
+        <button className={item} onClick={() => act("pull-update")}>
+          <span aria-hidden="true" className="w-4 h-4 rounded-full bg-amber-500 flex items-center justify-center shrink-0">
+            <ArrowUp size={10} className="text-black" strokeWidth={3} />
+          </span>
+          Pull update
+          <span className="ml-auto text-[10px] text-amber-400">Update available</span>
+        </button>
+      )}
 
       <div role="separator" className="border-t border-gray-700 my-1 mx-1" />
 
@@ -73,7 +85,7 @@ function TileMenu({ stack, anchor, onAction, onClose }: TileMenuProps) {
       <button className={item} onClick={() => act("detail")}>
         <Settings2 size={14} className="text-gray-400 shrink-0" /> Stack Detail
       </button>
-      {stack.origin !== null && (
+      {canPull && !hasUpdate && (
         <button className={item} onClick={() => act("pull-update")}>
           <RefreshCcw size={14} className="text-sky-400 shrink-0" /> Pull update
         </button>
@@ -230,9 +242,11 @@ export function StackTile({
       {/* Menu button — top-right corner, revealed on hover */}
       <button
         ref={menuButton}
-        className="absolute top-2 right-2 text-gray-600 hover:text-gray-200 opacity-0 group-hover:opacity-100 transition-opacity w-6 h-6 flex items-center justify-center rounded-lg hover:bg-gray-700"
+        className="absolute top-2 right-2 text-gray-500 hover:text-gray-200 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 no-hover:opacity-100 aria-expanded:opacity-100 transition-opacity w-6 h-6 pointer-coarse:w-10 pointer-coarse:h-10 pointer-coarse:top-1 pointer-coarse:right-1 flex items-center justify-center rounded-lg hover:bg-gray-700"
         onClick={(e) => { e.stopPropagation(); setMenuOpen((v) => !v); }}
-        aria-label="More options"
+        aria-label={`Actions for ${title}`}
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
       >
         <MoreVertical size={14} />
       </button>

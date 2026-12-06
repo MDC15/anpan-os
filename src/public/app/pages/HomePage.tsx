@@ -24,6 +24,8 @@ import { BookmarkDialog }    from "./home/BookmarkDialog";
 import { ContainerLogsDialog }  from "./home/ContainerLogsDialog";
 import { MountPickerDialog }    from "./home/MountPickerDialog";
 import { ConfirmDialog }        from "../components/ConfirmDialog";
+import { SidePanel, useSidePanel } from "../components/SidePanel";
+import { PanelLeft }         from "lucide-react";
 import { api }               from "../lib/api";
 import { useFileStore }      from "../stores/fileStore";
 
@@ -76,6 +78,7 @@ export function HomePage({ onNavigate }: {
     return () => { useUpdateCheckStore.getState().disconnect(); };
   }, []);
 
+  const widgets = useSidePanel("home-widgets-open");
   const [filter, setFilter] = useState("");
   const [pendingAction, setPendingAction] = useState<
     { action: "stop" | "restart"; stack: Stack } | null
@@ -161,20 +164,35 @@ export function HomePage({ onNavigate }: {
 
       <div className="flex-1 flex overflow-hidden">
 
-        {/* Left panel */}
-        <aside className="w-72 border-r border-gray-800 p-4 flex flex-col gap-3 overflow-y-auto shrink-0">
-          <ClockWidget />
-          <CalendarWidget />
-          <SystemWidget stats={stats} />
-          <DiskWidget disks={stats?.disks ?? null} />
-          <NetworkWidget />
-        </aside>
+        {/* Widgets: beside the grid on a wide screen, a drawer on a phone or tablet. */}
+        <SidePanel id="home-widgets" label="Widgets" side="left" panel={widgets} className="w-72 border-r border-gray-800">
+          <div className="p-4 flex flex-col gap-3">
+            <ClockWidget />
+            <CalendarWidget />
+            <SystemWidget stats={stats} />
+            <DiskWidget disks={stats?.disks ?? null} />
+            <NetworkWidget />
+          </div>
+        </SidePanel>
 
         {/* Main grid */}
-        <main className="flex-1 p-6 overflow-y-auto">
+        <main className="flex-1 min-w-0 p-4 sm:p-6 overflow-y-auto">
 
           {/* Sort + filter controls */}
-          <div className="flex items-center gap-3 mb-5">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2 mb-5">
+            <button
+              type="button"
+              onClick={widgets.toggle}
+              aria-expanded={widgets.open}
+              aria-controls="home-widgets"
+              title={widgets.open ? "Hide widgets" : "Show widgets"}
+              className={`flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-lg transition-colors min-h-6 pointer-coarse:min-h-11 ${
+                widgets.open && widgets.wide ? "bg-gray-800 text-white" : "text-gray-400 hover:text-white hover:bg-gray-800"
+              }`}
+            >
+              <PanelLeft size={14} aria-hidden="true" />
+              Widgets
+            </button>
             <span className="text-[10px] text-gray-600 font-semibold uppercase tracking-widest">Sort</span>
             <div className="flex gap-1">
               {(["custom", "name"] as const).map(mode => (
@@ -191,8 +209,9 @@ export function HomePage({ onNavigate }: {
                 </button>
               ))}
             </div>
+            {/* Dragging is the mouse's: touch screens do not drag these tiles. */}
             {sortMode === "custom" && (
-              <span className="text-[10px] text-gray-700">drag tiles to reorder</span>
+              <span className="text-[10px] text-gray-700 no-hover:hidden">drag tiles to reorder</span>
             )}
             <div className="ml-auto relative">
               <input
@@ -200,7 +219,7 @@ export function HomePage({ onNavigate }: {
                 value={filter}
                 onChange={e => setFilter(e.target.value)}
                 placeholder="Filter…"
-                className="w-40 bg-gray-800 border border-gray-700 rounded-lg px-3 py-1 pr-7 text-xs text-white placeholder-gray-500 focus:outline-none focus:border-amber-500"
+                className="w-36 sm:w-40 bg-gray-800 border border-gray-700 rounded-lg px-3 py-1 pr-7 text-xs text-white placeholder-gray-500 focus:outline-none focus:border-amber-500"
               />
               {filter && (
                 <button

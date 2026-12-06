@@ -44,9 +44,12 @@ export function UpdatesMenu() {
   };
 
   return (
-    <div className="ml-3 relative shrink-0" ref={wrapRef}>
+    <div className="ml-1 sm:ml-3 relative shrink-0" ref={wrapRef}>
       <button
         onClick={() => setOpen(v => !v)}
+        aria-label="Updates"
+        aria-haspopup="menu"
+        aria-expanded={open}
         title={running ? `Checking images… ${progress ?? ""}` : "Docker image updates"}
         className="flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg transition-colors text-gray-400 hover:text-white hover:bg-gray-800"
       >
@@ -54,7 +57,7 @@ export function UpdatesMenu() {
           ? <span className="w-3.5 h-3.5 border-2 border-sky-400 border-t-transparent rounded-full animate-spin shrink-0" />
           : <RefreshCw size={14} />
         }
-        Updates
+        <span className="hidden sm:inline">Updates</span>
         {/* While a sweep runs the progress replaces the chevron — it is the more useful
             thing to show, and the menu is still reachable by clicking anywhere on it. */}
         {running && progress
@@ -74,7 +77,7 @@ export function UpdatesMenu() {
       )}
 
       {open && (
-        <div className="absolute left-0 top-full mt-1.5 w-52 bg-gray-900 border border-gray-700 rounded-xl shadow-2xl py-1 z-50">
+        <div className="absolute left-0 top-full mt-1.5 w-52 max-w-[calc(100vw-2rem)] bg-gray-900 border border-gray-700 rounded-xl shadow-2xl py-1 z-50">
           <MenuItem
             icon={<RefreshCw size={13} />}
             label={running ? "Check running…" : "Check all"}
@@ -104,7 +107,7 @@ export function UpdatesMenu() {
       {/* A manual check that collided with a running one — ask rather than silently
           doing nothing, since the user explicitly asked for a fresh check. */}
       {blocked && (
-        <div className="absolute left-0 top-full mt-1.5 w-72 bg-gray-900 border border-gray-700 rounded-xl shadow-2xl p-3 z-50">
+        <div className="absolute left-0 top-full mt-1.5 w-72 max-w-[calc(100vw-6rem)] bg-gray-900 border border-gray-700 rounded-xl shadow-2xl p-3 z-50">
           <p className="text-xs text-gray-300 leading-relaxed">
             {blocked.reason === "running"
               ? <>A check is already running — {blocked.run.completed}/{blocked.run.total} done.</>

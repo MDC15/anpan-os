@@ -31,7 +31,7 @@ function TileMenu({ bookmark, anchor, onAction, onClose }: {
   onClose: () => void;
 }) {
   const act = (a: BookmarkAction) => { onAction(a); onClose(); };
-  const item = "w-full flex items-center gap-2.5 px-3 py-1.5 rounded-lg hover:bg-gray-700 text-gray-200 transition-colors";
+  const item = "w-full flex items-center gap-2.5 px-3 py-1.5 pointer-coarse:py-2.5 rounded-lg hover:bg-gray-700 text-gray-200 transition-colors";
 
   return (
     <AnchoredMenu anchor={anchor} onClose={onClose} label={`Actions for ${bookmark.title}`} className="w-44">
@@ -108,9 +108,11 @@ export function BookmarkTile({ bookmark, onAction }: BookmarkTileProps) {
 
       <button
         ref={menuButton}
-        className="absolute top-2 right-2 text-gray-600 hover:text-gray-200 opacity-0 group-hover:opacity-100 transition-opacity w-6 h-6 flex items-center justify-center rounded-lg hover:bg-gray-700"
+        className="absolute top-2 right-2 text-gray-500 hover:text-gray-200 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 no-hover:opacity-100 aria-expanded:opacity-100 transition-opacity w-6 h-6 pointer-coarse:w-10 pointer-coarse:h-10 pointer-coarse:top-1 pointer-coarse:right-1 flex items-center justify-center rounded-lg hover:bg-gray-700"
         onClick={e => { e.stopPropagation(); setMenuOpen(v => !v); }}
-        aria-label="More options"
+        aria-label={`Actions for ${bookmark.title}`}
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
       >
         <MoreVertical size={14} />
       </button>

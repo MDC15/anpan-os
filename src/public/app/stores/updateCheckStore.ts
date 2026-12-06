@@ -256,8 +256,9 @@ export const useUpdateCheckStore = create<UpdateCheckState>((set, get) => ({
       return outcome;
     }
 
-    // "recent" only blocks automatic runs, so seeing it here means a manual attempt raced
-    // one; either way the UI asks rather than silently doing nothing.
+    // An automatic run refused is the normal case: one ran recently. Nobody asked for it, so
+    // nothing is asked. A manual attempt that raced one gets the question instead.
+    if (opts.auto) return outcome;
     set({ blocked: { reason: outcome.reason, run: outcome.run } });
     return outcome;
   },

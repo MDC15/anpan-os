@@ -147,7 +147,7 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
 
   return (
     <>
-    <header className="h-12 border-b border-gray-800 px-5 flex items-center gap-0 shrink-0 bg-gray-950">
+    <header className="h-12 border-b border-gray-800 px-3 sm:px-5 flex items-center gap-0 shrink-0 bg-gray-950">
 
       {/* Branding */}
       <button
@@ -160,7 +160,7 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
       </button>
 
       {/* Separator */}
-      <div className="mx-3 h-5 w-px bg-gray-800 shrink-0" />
+      <div className="mx-2 sm:mx-3 h-5 w-px bg-gray-800 shrink-0" />
 
       {/* Menu button */}
       <button
@@ -169,14 +169,14 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
         aria-haspopup="true"
         aria-expanded={open}
         aria-label="Menu"
-        className={`flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg transition-colors ${
+        className={`flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg transition-colors min-h-6 pointer-coarse:min-h-11 ${
           open
             ? "bg-gray-800 text-white"
             : "text-gray-400 hover:text-white hover:bg-gray-800"
         }`}
       >
         {open ? <X size={14} /> : <Menu size={14} />}
-        Menu
+        <span className="hidden sm:inline">Menu</span>
       </button>
 
       {/* Updates menu — Check all / View report */}
@@ -188,7 +188,7 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
       {/* Version badge — far right, before the user button */}
       <button
         onClick={() => setVersionOpen(true)}
-        className="ml-auto text-xs text-gray-500 font-mono hover:text-gray-300 px-2 py-1 rounded-lg hover:bg-gray-800 transition-colors shrink-0"
+        className="ml-auto text-xs text-gray-500 font-mono hover:text-gray-300 px-1.5 sm:px-2 py-1 rounded-lg hover:bg-gray-800 transition-colors shrink-0"
         aria-label={`Show version and update info — anpan-os ${version}${shortOs ? ` on ${platformLabel}` : ""}`}
         title={[platformLabel, `v${version}`].filter(Boolean).join(" · ")}
       >
