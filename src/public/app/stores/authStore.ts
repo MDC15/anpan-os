@@ -30,10 +30,23 @@ interface AuthState {
   /** Skip the passkey setup prompt and go to app. */
   skipPasskeySetup: () => void;
 
-  /** Register a new passkey for the currently logged-in user. */
-  registerPasskey:  (deviceName?: string) => Promise<void>;
+  /**
+   * Register a new passkey for the signed-in user. Throws {@link PasswordRequiredError} when
+   * the server wants the password first: the session is not new enough on its own.
+   */
+  registerPasskey:  (deviceName?: string, password?: string) => Promise<void>;
   /** Attempt sign-in with a passkey; returns username on success. */
   loginWithPasskey: () => Promise<string>;
+}
+
+/** The server wants the current password before going on; `message` says why. */
+export class PasswordRequiredError extends Error {}
+
+/** The server's error for a failed request, as an Error to throw. */
+function failure(error: { value: unknown }, fallback: string): Error {
+  const value = error.value as { error?: string; passwordRequired?: boolean } | null;
+  const message = value?.error ?? fallback;
+  return value?.passwordRequired ? new PasswordRequiredError(message) : new Error(message);
 }
 
 /** Returns true if the current user has at least one registered passkey credential. */
@@ -139,10 +152,10 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   setAvatarUrl:     (avatarUrl) => { ++profileGeneration; set({ avatarUrl }); },
   skipPasskeySetup: ()         => set({ view: "app" }),
 
-  registerPasskey: async (deviceName) => {
+  registerPasskey: async (deviceName, password) => {
     // 1. Get challenge from server
-    const optRes = await api.api.auth.passkey["register-options"].post({});
-    if (optRes.error) throw new Error((optRes.error.value as { error?: string })?.error ?? "Failed to get options");
+    const optRes = await api.api.auth.passkey["register-options"].post(password ? { password } : {});
+    if (optRes.error) throw failure(optRes.error, "Failed to get options");
     const { nonce, options } = optRes.data as { nonce: string; options: object };
 
     // 2. Prompt browser authenticator

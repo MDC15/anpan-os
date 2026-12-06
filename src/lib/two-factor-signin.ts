@@ -1,0 +1,57 @@
+import { LoginThrottle } from "./login-throttle";
+
+/**
+ * The step between a right password and the code, for an account with two-factor sign-in.
+ *
+ * The password check hands back a ticket instead of a session. The ticket is random, short
+ * lived, names the user and takes a few codes at most; the code is then checked against it.
+ * Wrong codes also count per account, across tickets, and slow down hard: a 6-digit code
+ * has a million values, and each new ticket costs only the password, which whoever is
+ * guessing here already has.
+ */
+
+const TICKET_MS = 5 * 60_000;
+const TICKET_TRIES = 5;
+
+interface Ticket { userId: number; expiresAt: number; tries: number }
+
+export class TwoFactorSignIns {
+  private readonly tickets = new Map<string, Ticket>();
+  /** 5 wrong codes free, then 1 s doubling to 15 min between tries, per account. */
+  readonly throttle: LoginThrottle;
+
+  constructor(private readonly now: () => number = Date.now) {
+    this.throttle = new LoginThrottle({ maxDelayMs: 15 * 60_000, forgetAfterMs: 24 * 60 * 60_000, now });
+  }
+
+  /** A ticket for `userId`, whose password was right. */
+  start(userId: number): string {
+    this.prune();
+    const ticket = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
+    this.tickets.set(ticket, { userId, expiresAt: this.now() + TICKET_MS, tries: 0 });
+    return ticket;
+  }
+
+  /** The user a ticket is for, counting this as one of its tries; null when it is not good. */
+  use(ticket: string): number | null {
+    const entry = this.tickets.get(ticket);
+    if (!entry || entry.expiresAt < this.now()) {
+      this.tickets.delete(ticket);
+      return null;
+    }
+    if (++entry.tries >= TICKET_TRIES) this.tickets.delete(ticket);
+    return entry.userId;
+  }
+
+  /** The ticket did its job. */
+  finish(ticket: string): void {
+    this.tickets.delete(ticket);
+  }
+
+  private prune(): void {
+    const now = this.now();
+    for (const [key, entry] of this.tickets) if (entry.expiresAt < now) this.tickets.delete(key);
+  }
+}
+
+export const twoFactorSignIns = new TwoFactorSignIns();

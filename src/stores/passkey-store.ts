@@ -43,6 +43,14 @@ export class PasskeyStore {
     if (result.length === 0) throw new Error(`Passkey ${id} not found — cannot update counter`);
   }
 
+  /** Give a passkey a name to know it by. False when it is not the user's. */
+  static async rename(id: number, userId: number, deviceName: string): Promise<boolean> {
+    const result = await db.update(passkeys).set({ deviceName })
+      .where(and(eq(passkeys.id, id), eq(passkeys.userId, userId)))
+      .returning({ id: passkeys.id });
+    return result.length > 0;
+  }
+
   static async delete(id: number, userId: number): Promise<boolean> {
     const result = await db.delete(passkeys)
       .where(and(eq(passkeys.id, id), eq(passkeys.userId, userId)))

@@ -15,7 +15,8 @@ import { avatarUrlOf } from "../lib/avatar";
 import { authGuard } from "./authGuard";
 import { originGuard } from "./originGuard";
 import { UserStore } from "../stores/user-store";
-import { issueSession } from "../lib/session-auth";
+import { issueSession, verifySession } from "../lib/session-auth";
+import { reauthenticate } from "../lib/reauth";
 import { PasskeyStore } from "../stores/passkey-store";
 
 const RP_NAME = "anpan-os";
@@ -70,12 +71,15 @@ const cookieSchema = t.Cookie({ anpan_session: t.Optional(t.String()) });
  * Passkey (WebAuthn) plugin.
  *
  * Routes — all under /api/auth/passkey:
- *   POST /register-options    → generate registration challenge (session required)
+ *   POST /register-options    → generate registration challenge (session required, and the
+ *                               password unless the session began moments ago: lib/reauth)
  *   POST /register-verify     → verify + store new credential  (session required)
  *   POST /login-options       → generate authentication challenge (public)
  *   POST /login-verify        → verify assertion → issue JWT cookie (public)
  *   GET  /credentials         → list user's passkeys (session required)
- *   DELETE /credentials/:id   → remove a passkey (session required)
+ *   PATCH  /credentials/:id   → rename a passkey (session required)
+ *   DELETE /credentials/:id   → remove a passkey (session required); not the last one where
+ *                               password sign-in is turned off, which would lock the user out
  */
 export function passkeyPlugin(jwtSecret: string) {
   const guard = authGuard(jwtSecret);
@@ -189,7 +193,7 @@ export function passkeyPlugin(jwtSecret: string) {
     .use(guard)
 
     // ── Register options ─────────────────────────────────────────────────────
-    .post("/register-options", async ({ user, request, set }) => {
+    .post("/register-options", async ({ user, request, set, body, jwt: jwtCtx, cookie: { anpan_session } }) => {
       if (config.disabledLoginMethods.has("passkey")) {
         set.status = 403;
         return { error: "Passkey auth is disabled" };
@@ -199,6 +203,18 @@ export function passkeyPlugin(jwtSecret: string) {
       if (!originAllowed(origin)) {
         set.status = 403;
         return { error: `Origin "${origin}" is not in passkey_allowed_origins` };
+      }
+
+      // A new passkey is a way in that skips the authenticator app, so the session alone is
+      // not enough to add one. Only a browser session gets here: API keys are refused by
+      // the scope table for everything under /api/auth.
+      const session = await verifySession(jwtCtx, anpan_session.value);
+      if (!session) { set.status = 401; return { error: "Not authenticated" }; }
+      const who = await reauthenticate(session.user, session.sid, body?.password);
+      if (!who.ok) {
+        set.status = who.status;
+        if (who.retryAfterS) set.headers["retry-after"] = String(who.retryAfterS);
+        return { error: who.error, passwordRequired: true };
       }
 
       pruneExpired();
@@ -229,6 +245,9 @@ export function passkeyPlugin(jwtSecret: string) {
       });
 
       return { nonce, options };
+    }, {
+      cookie: cookieSchema,
+      body: t.Optional(t.Object({ password: t.Optional(t.String({ maxLength: 1024 })) })),
     })
 
     // ── Register verify ──────────────────────────────────────────────────────
@@ -285,7 +304,7 @@ export function passkeyPlugin(jwtSecret: string) {
           publicKey:    Buffer.from(credential.publicKey).toString("base64url"),
           counter:      credential.counter,
           rpId:         entry.rpId,
-          deviceName:   body.deviceName ?? undefined,
+          deviceName:   body.deviceName?.trim() || undefined,
         });
 
         return { ok: true };
@@ -294,7 +313,7 @@ export function passkeyPlugin(jwtSecret: string) {
         body: t.Object({
           nonce:      t.String(),
           response:   t.Any(),
-          deviceName: t.Optional(t.String()),
+          deviceName: t.Optional(t.String({ maxLength: 64 })),
         }),
       },
     )
@@ -313,12 +332,35 @@ export function passkeyPlugin(jwtSecret: string) {
       }));
     })
 
+    // ── Rename credential ────────────────────────────────────────────────────
+    .patch(
+      "/credentials/:id",
+      async ({ user, params, body, set }) => {
+        const dbUser = await UserStore.findByUsername(user.username);
+        if (!dbUser) { set.status = 404; return { error: "User not found" }; }
+        const name = body.deviceName.trim();
+        if (!name) { set.status = 422; return { error: "Name is required" }; }
+        if (/[\u0000-\u001f\u007f]/.test(name)) { set.status = 422; return { error: "Name must not contain control characters" }; }
+        if (!(await PasskeyStore.rename(Number(params.id), dbUser.id, name))) {
+          set.status = 404;
+          return { error: "Credential not found" };
+        }
+        return { ok: true };
+      },
+      { params: t.Object({ id: t.String() }), body: t.Object({ deviceName: t.String({ maxLength: 64 }) }) },
+    )
+
     // ── Delete credential ────────────────────────────────────────────────────
     .delete(
       "/credentials/:id",
       async ({ user, params, set }) => {
         const dbUser = await UserStore.findByUsername(user.username);
         if (!dbUser) { set.status = 404; return { error: "User not found" }; }
+        // With password sign-in turned off, passkeys are the only way in.
+        if (config.disabledLoginMethods.has("form") && (await PasskeyStore.findByUserId(dbUser.id)).length <= 1) {
+          set.status = 409;
+          return { error: "This is your only way to sign in: password sign-in is turned off. Add another passkey first." };
+        }
         const deleted = await PasskeyStore.delete(Number(params.id), dbUser.id);
         if (!deleted) { set.status = 404; return { error: "Credential not found" }; }
         return { ok: true };

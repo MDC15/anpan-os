@@ -1,6 +1,6 @@
 import { count, eq } from "drizzle-orm";
 import { db } from "../db/index";
-import { apiKeys, sessions, users } from "../db/schema";
+import { apiKeys, recoveryCodes, sessions, users } from "../db/schema";
 import type { User } from "../db/schema";
 
 export class UserStore {
@@ -83,6 +83,8 @@ export class UserStore {
 
   /** Wipe all users — used by the --reset-user CLI command. */
   static async deleteAll(): Promise<void> {
+    // SQLite here does not enforce foreign keys, so what hangs off a user goes by hand.
+    await db.delete(recoveryCodes);
     await db.delete(users);
   }
 }

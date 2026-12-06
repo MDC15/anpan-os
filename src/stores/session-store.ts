@@ -34,6 +34,12 @@ export class SessionStore {
     return !!row && row.createdAt >= SessionStore.cutoff();
   }
 
+  /** When `sid` began, or null for a session that is not there. */
+  static async startedAt(sid: string): Promise<Date | null> {
+    const rows = await db.select({ createdAt: sessions.createdAt }).from(sessions).where(eq(sessions.id, sid)).limit(1);
+    return rows[0]?.createdAt ?? null;
+  }
+
   /** End one session — this device's logout. Unknown ids are ignored. */
   static async revoke(sid: string): Promise<void> {
     await db.delete(sessions).where(eq(sessions.id, sid));

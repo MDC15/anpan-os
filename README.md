@@ -51,9 +51,10 @@ Manage Docker Compose stacks, browse files, monitor system resources, and instal
 - **System monitor** — CPU, memory, disk, and network stats in the sidebar
 - **Port scanner** — scan host ports to identify listening services
 - **Samba management** — add, edit, and remove Samba shares; SQLite-backed source of truth
-- **WebAuthn passkeys** — register and authenticate with platform authenticators
+- **Passkeys** — sign in with a fingerprint, face or security key. Add one per device and a spare; each can be renamed or removed, and the list shows where each works and when it was last used
+- **Two-factor sign-in** — after the password, a 6-digit code from an authenticator app, with 10 one-time recovery codes for a lost phone. Signing in with a passkey does not ask for it. Adding a passkey or changing two-factor sign-in asks for your password again, unless you signed in moments ago. Locked out of both? `sudo anpan-os --reset-user` starts the account over
 - **Auth** — JWT session login; bcrypt password storage; in-app password change
-- **Account page** — avatar, password, passkey, Docker Hub sign-in and API keys in one place, opened from your name in the top bar
+- **Account page** — avatar, password, two-factor sign-in, passkeys, Docker Hub sign-in and API keys in one place, opened from your name in the top bar
 - **API keys** — scoped Bearer tokens so scripts and AI agents can manage stacks through anpan-os, with an OpenAPI description of every route. See [API access](#api-access)
 - **MCP for AI agents** — Claude Code and other MCP clients manage apps through anpan-os at `/api/mcp`, with tools limited by the API key's scope. See [MCP access](#mcp-access)
 - **Terminal** — a shell in the browser, behind the system's own login. See [Terminal](#terminal)

@@ -141,6 +141,13 @@
       "when": 1796295197121,
       "tag": "0019_giant_harpoon",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1796564126221,
+      "tag": "0020_opposite_fabian_cortez",
+      "breakpoints": true
     }
   ]
 }

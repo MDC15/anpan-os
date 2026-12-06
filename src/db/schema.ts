@@ -13,6 +13,13 @@ export const users = sqliteTable("users", {
   avatarType: text("avatar_type"),
   /** When the avatar last changed; its unix seconds version the avatar URL for caching. */
   avatarUpdatedAt: integer("avatar_updated_at", { mode: "timestamp" }),
+  /**
+   * The authenticator app's shared secret, in base32, once two-factor sign-in is on; null
+   * when it is off. See lib/totp.
+   */
+  totpSecret: text("totp_secret"),
+  /** The 30-second step of the last code accepted: no code of it or before is taken again. */
+  totpLastStep: integer("totp_last_step"),
   createdAt: integer("created_at", { mode: "timestamp" })
     .notNull()
     .default(sql`(unixepoch())`),
@@ -133,6 +140,19 @@ export const terminalCommands = sqliteTable("terminal_commands", {
 
 export type TerminalCommand    = typeof terminalCommands.$inferSelect;
 export type NewTerminalCommand = typeof terminalCommands.$inferInsert;
+
+/**
+ * One-time recovery codes, for signing in when the authenticator app is not at hand. Only a
+ * SHA-256 of each is kept; see lib/totp.
+ */
+export const recoveryCodes = sqliteTable("recovery_codes", {
+  id:        integer("id").primaryKey({ autoIncrement: true }),
+  userId:    integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  codeHash:  text("code_hash").notNull(),
+  /** Set when it is used; a code works once. */
+  usedAt:    integer("used_at", { mode: "timestamp" }),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+});
 
 export type User    = typeof users.$inferSelect;
 export type NewUser = typeof users.$inferInsert;
