@@ -31,7 +31,9 @@ export type Reauth = { ok: true } | { ok: false; status: 403 | 429; error: strin
 export async function reauthenticate(user: User, sid: string, password: string | undefined, now: number = Date.now()): Promise<Reauth> {
   if (!password) {
     const started = await SessionStore.startedAt(sid);
-    if (started && now - started.getTime() <= FRESH_SESSION_MS) return { ok: true };
+    // Not from the future either: a clock set back would make any session look new.
+    const age = started ? now - started.getTime() : -1;
+    if (age >= 0 && age <= FRESH_SESSION_MS) return { ok: true };
     return { ok: false, status: 403, error: "Enter your password to continue" };
   }
   const key = `reauth|${sid}`;

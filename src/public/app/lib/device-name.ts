@@ -13,10 +13,11 @@ export function guessDeviceName(ua: string = navigator.userAgent): string {
     : /Linux/.test(ua) ? "Linux"
     : "";
   const browser =
-    /Edg\//.test(ua) ? "Edge"
+    /Edg(iOS|A)?\//.test(ua) ? "Edge"
     : /OPR\//.test(ua) ? "Opera"
-    : /Firefox\//.test(ua) ? "Firefox"
-    : /Chrome\//.test(ua) ? "Chrome"
+    : /(Firefox|FxiOS)\//.test(ua) ? "Firefox"
+    // iOS browsers still say Safari; their own token comes first.
+    : /(Chrome|CriOS)\//.test(ua) ? "Chrome"
     : /Safari\//.test(ua) ? "Safari"
     : "";
   return [browser, os].filter(Boolean).join(" on ") || "This device";

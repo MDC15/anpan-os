@@ -318,6 +318,10 @@ export function authPlugin(jwtSecret: string) {
             return { error: "That code is not right" };
           }
           twoFactorSignIns.throttle.recordSuccess(key);
+          if (!twoFactorSignIns.claim(body.ticket)) {
+            set.status = 401;
+            return { error: "This sign-in has already been completed" };
+          }
           twoFactorSignIns.finish(body.ticket);
           await issueSession(jwtCtx, anpan_session, user, request);
           return { ok: true, username: user.username, avatarUrl: avatarUrlOf(user) };

@@ -34,7 +34,8 @@ export function PasskeySetupPage() {
     return null;
   }
 
-  async function handleRegister() {
+  async function handleRegister(e?: React.FormEvent) {
+    e?.preventDefault();
     setError("");
     setLoading(true);
     try {
@@ -65,6 +66,8 @@ export function PasskeySetupPage() {
             Use your fingerprint, face, or device PIN to sign in instantly — no password needed next time.
           </p>
 
+          {/* A form, so Enter in the password field sets up the passkey. Skip stays outside it. */}
+          <form onSubmit={e => void handleRegister(e)}>
           {askPassword && (
             <div className="mb-4">
               <label htmlFor={passwordId} className="block text-sm text-gray-400 mb-1">Your password</label>
@@ -84,8 +87,7 @@ export function PasskeySetupPage() {
           )}
 
           <button
-            type="button"
-            onClick={handleRegister}
+            type="submit"
             disabled={loading || (askPassword && !password)}
             className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-black text-sm font-semibold transition-colors disabled:opacity-50 mb-3"
           >
@@ -96,6 +98,7 @@ export function PasskeySetupPage() {
             )}
             {loading ? "Waiting for authenticator…" : "Set up passkey"}
           </button>
+          </form>
 
           <button
             type="button"

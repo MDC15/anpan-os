@@ -11,9 +11,12 @@ import { twoFactorSignIns } from "../lib/two-factor-signin";
 
 const cookieSchema = t.Cookie({ anpan_session: t.Optional(t.String()) });
 
-/** A secret shown for setting up, waiting for its first code. Per session, ten minutes. */
+/**
+ * Secrets shown for setting up, waiting for their first code: ten minutes, by an id the page
+ * gets with the QR code. By id, not by session: two tabs each finish the one they show.
+ */
 const SETUP_MS = 10 * 60_000;
-const pendingSetups = new Map<string, { userId: number; secret: string; expiresAt: number }>();
+const pendingSetups = new Map<string, { sid: string; userId: number; secret: string; expiresAt: number }>();
 
 /**
  * Check a code for a change made while signed in, under the same per-account limit on wrong
@@ -84,29 +87,30 @@ export function twoFactorPlugin(jwtSecret: string) {
       }
       // Setups never finished are dropped once expired, so they do not pile up for ever.
       const now = Date.now();
-      for (const [sid, entry] of pendingSetups) if (entry.expiresAt < now) pendingSetups.delete(sid);
+      for (const [id, entry] of pendingSetups) if (entry.expiresAt < now) pendingSetups.delete(id);
       const secret = newTotpSecret();
-      pendingSetups.set(session.sid, { userId: session.user.id, secret, expiresAt: Date.now() + SETUP_MS });
+      const setupId = crypto.randomUUID();
+      pendingSetups.set(setupId, { sid: session.sid, userId: session.user.id, secret, expiresAt: now + SETUP_MS });
       const uri = otpauthUri("anpan-os", session.user.username, secret);
-      return { secret, uri, qr: renderSVG(uri, { ecc: "M", border: 2 }) };
+      return { setupId, secret, uri, qr: renderSVG(uri, { ecc: "M", border: 2 }) };
     }, { body: t.Object({ password: passwordField }) })
 
     .post("/enable", ({ session, body }) => {
-      const pending = pendingSetups.get(session.sid);
-      if (!pending || pending.expiresAt < Date.now() || pending.userId !== session.user.id) {
-        pendingSetups.delete(session.sid);
+      const pending = pendingSetups.get(body.setupId);
+      if (!pending || pending.expiresAt < Date.now() || pending.sid !== session.sid || pending.userId !== session.user.id) {
         return status(409, { error: "Setting up has expired — start again" });
       }
       const step = matchTotp(pending.secret, body.code, Date.now(), null);
       if (step === null) return status(400, { error: "That code is not right. Check the time on your phone, and try the next code." });
-      pendingSetups.delete(session.sid);
       const recoveryCodes = newRecoveryCodes();
-      if (!TwoFactorStore.enable(session.user.id, pending.secret, step, recoveryCodes, askerOf(session))) {
-        return status(409, { error: "Two-factor sign-in was turned on meanwhile, or you were signed out" });
-      }
+      // Kept until there is an answer: a write that failed outright can be tried again.
+      const enabled = TwoFactorStore.enable(session.user.id, pending.secret, step, recoveryCodes, askerOf(session));
+      // Done, or overtaken: none of this session's setups is any use now.
+      for (const [id, entry] of pendingSetups) if (entry.sid === session.sid) pendingSetups.delete(id);
+      if (!enabled) return status(409, { error: "Two-factor sign-in was turned on meanwhile, or you were signed out" });
       console.log(`[auth] two-factor sign-in turned on for ${session.user.username}`);
       return { recoveryCodes };
-    }, { body: t.Object({ code: codeField }) })
+    }, { body: t.Object({ setupId: t.String({ maxLength: 64 }), code: codeField }) })
 
     .post("/disable", async ({ session, body, set }) => {
       const who = await reauthenticate(session.user, session.sid, body.password);

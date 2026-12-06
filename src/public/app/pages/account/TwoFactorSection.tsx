@@ -8,7 +8,7 @@ import { useAuthStore } from "../../stores/authStore";
 import { useToastStore } from "../../stores/toastStore";
 
 type Status = { enabled: boolean; recoveryCodesLeft: number };
-type Setup = { secret: string; uri: string; qr: string };
+type Setup = { setupId: string; secret: string; uri: string; qr: string };
 /** What the card is doing: showing the state, or one of its steps. */
 type Step =
   | { kind: "idle" }
@@ -97,14 +97,19 @@ export function TwoFactorSection() {
   const [error, setError] = useState("");
 
   // A failed read keeps whatever was shown, and says so with a way to try again.
+  // Each read has a number; only the newest one's answer is shown, so an older read that
+  // answers late cannot put back "On" after Turn off.
+  const generation = useRef(0);
   const load = useCallback(async () => {
+    const mine = ++generation.current;
     setLoadError("");
     try {
       const { data, error: failed } = await api.api.auth["2fa"].get();
+      if (mine !== generation.current) return;
       if (data && "enabled" in data) setStatus(data);
       else setLoadError(failed ? readError(failed, "Could not read the setting").message : "Could not read the setting");
     } catch {
-      setLoadError("Could not reach the server");
+      if (mine === generation.current) setLoadError("Could not reach the server");
     }
   }, []);
   useEffect(() => { void load(); }, [load]);
@@ -130,8 +135,9 @@ export function TwoFactorSection() {
       return data;
     } catch {
       // The request may have been carried out before it failed: show what the server has now.
-      setError("The request failed part-way. Check the setting below before trying again.");
+      setError("The request failed part-way, so it may or may not have gone through. Here is the setting as it is now.");
       neededPassword.current = false;
+      setStep({ kind: "idle" });
       void load();
       return null;
     } finally {
@@ -149,7 +155,9 @@ export function TwoFactorSection() {
   };
 
   const enable = async () => {
-    const answer = await run(() => api.api.auth["2fa"].enable.post({ code }), "Could not turn it on");
+    if (step.kind !== "setup") return;
+    const { setupId } = step.setup;
+    const answer = await run(() => api.api.auth["2fa"].enable.post({ setupId, code }), "Could not turn it on");
     if (answer && "recoveryCodes" in answer) { setCode(""); setStep({ kind: "codes", codes: answer.recoveryCodes }); void load(); }
     else void load();
   };

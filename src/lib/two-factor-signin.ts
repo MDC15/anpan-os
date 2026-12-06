@@ -14,7 +14,7 @@ const TICKET_MS = 5 * 60_000;
 const TICKET_TRIES = 5;
 
 /** `tokenVersion`: the user's when the password was checked. A password change since voids it. */
-interface Ticket { userId: number; tokenVersion: number; expiresAt: number; tries: number }
+interface Ticket { userId: number; tokenVersion: number; expiresAt: number; tries: number; claimed: boolean }
 
 export class TwoFactorSignIns {
   private readonly tickets = new Map<string, Ticket>();
@@ -29,22 +29,30 @@ export class TwoFactorSignIns {
   start(userId: number, tokenVersion: number): string {
     this.prune();
     const ticket = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
-    this.tickets.set(ticket, { userId, tokenVersion, expiresAt: this.now() + TICKET_MS, tries: 0 });
+    this.tickets.set(ticket, { userId, tokenVersion, expiresAt: this.now() + TICKET_MS, tries: 0, claimed: false });
     return ticket;
   }
 
   /** Whom a ticket is for, counting this as one of its tries; null when it is not good. */
   use(ticket: string): { userId: number; tokenVersion: number } | null {
     const entry = this.tickets.get(ticket);
-    if (!entry || entry.expiresAt < this.now()) {
-      this.tickets.delete(ticket);
-      return null;
-    }
-    if (++entry.tries >= TICKET_TRIES) this.tickets.delete(ticket);
+    if (!entry || entry.expiresAt < this.now() || entry.claimed || entry.tries >= TICKET_TRIES) return null;
+    entry.tries++;
     return { userId: entry.userId, tokenVersion: entry.tokenVersion };
   }
 
-  /** The ticket did its job. */
+  /**
+   * The code was right: the ticket's one session. True for the first claim only, so two right
+   * codes sent at once on one ticket make one session, not two.
+   */
+  claim(ticket: string): boolean {
+    const entry = this.tickets.get(ticket);
+    if (!entry || entry.claimed) return false;
+    entry.claimed = true;
+    return true;
+  }
+
+  /** The ticket can do nothing more. */
   finish(ticket: string): void {
     this.tickets.delete(ticket);
   }

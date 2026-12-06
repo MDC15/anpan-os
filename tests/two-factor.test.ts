@@ -49,6 +49,21 @@ describe("TOTP", () => {
     expect(matchTotp(RFC_SECRET, "12345", now, null)).toBeNull();
   });
 
+  test("the same digits are not taken twice, even when the next step happens to show them too", () => {
+    // Find a secret whose two neighbouring steps give the same code: rare, so search for one.
+    const now = 1_800_000_000_000;
+    const step = stepAt(now);
+    let secret = "";
+    for (let i = 0; i < 3_000_000 && !secret; i++) {
+      const s = base32Encode(new TextEncoder().encode(`same-digits-${i}`.padEnd(20, "x")));
+      if (hotp(base32Decode(s), step) === hotp(base32Decode(s), step + 1)) secret = s;
+    }
+    if (!secret) return;   // none found in time: nothing to show
+    const digits = hotp(base32Decode(secret), step);
+    expect(matchTotp(secret, digits, now, null)).toBe(step);
+    expect(matchTotp(secret, digits, now, step)).toBeNull();
+  });
+
   test("the QR code's address names the issuer and the account", () => {
     const uri = new URL(otpauthUri("anpan-os", "ana b", "ABC"));
     expect(uri.protocol).toBe("otpauth:");
@@ -144,6 +159,12 @@ describe("signing in with two-factor sign-in on", () => {
     expect((await call("POST", "/api/auth/login/2fa", { ticket: "made-up", code: right })).status).toBe(401);
   });
 
+  test("one ticket makes one session, even with two right codes at once", async () => {
+    const { ticket } = await signIn();
+    const results = await Promise.all([recovery[0], recovery[1]].map(c => call("POST", "/api/auth/login/2fa", { ticket, code: c })));
+    expect(results.filter(r => r.status === 200)).toHaveLength(1);
+  });
+
   test("a recovery code works once, in any case and spacing", async () => {
     const { ticket } = await signIn();
     expect((await call("POST", "/api/auth/login/2fa", { ticket, code: recovery[3]!.toUpperCase().replace("-", " ") })).status).toBe(200);
@@ -198,11 +219,26 @@ describe("/api/auth/2fa", () => {
     const setup = await json(await call("POST", "/api/auth/2fa/setup", {}, { cookie }));
     expect(setup.qr).toStartWith("<svg");
     expect(String(setup.uri)).toStartWith("otpauth://totp/");
-    expect((await call("POST", "/api/auth/2fa/enable", { code: "000000" }, { cookie })).status).toBe(400);
-    const enabled = await json(await call("POST", "/api/auth/2fa/enable", { code: code(String(setup.secret)) }, { cookie }));
+    expect((await call("POST", "/api/auth/2fa/enable", { setupId: setup.setupId, code: "000000" }, { cookie })).status).toBe(400);
+    const enabled = await json(await call("POST", "/api/auth/2fa/enable", { setupId: setup.setupId, code: code(String(setup.secret)) }, { cookie }));
     expect(enabled.recoveryCodes).toHaveLength(10);
     expect(await json(await call("GET", "/api/auth/2fa", undefined, { cookie }))).toEqual({ enabled: true, recoveryCodesLeft: 10 });
     expect((await call("POST", "/api/auth/2fa/setup", {}, { cookie })).status).toBe(409);
+  });
+
+  test("two tabs setting up each finish the one they show", async () => {
+    const first = await json(await call("POST", "/api/auth/2fa/setup", {}, { cookie }));
+    const second = await json(await call("POST", "/api/auth/2fa/setup", {}, { cookie }));
+    expect(first.setupId).not.toBe(second.setupId);
+    const res = await call("POST", "/api/auth/2fa/enable", { setupId: first.setupId, code: code(String(first.secret)) }, { cookie });
+    expect(res.status).toBe(200);
+    // The other is done with: two-factor sign-in is on.
+    expect((await call("POST", "/api/auth/2fa/enable", { setupId: second.setupId, code: code(String(second.secret)) }, { cookie })).status).toBe(409);
+  });
+
+  test("a session dated in the future is not taken as new", async () => {
+    await db.update(sessions).set({ createdAt: new Date(Date.now() + 60 * 60_000) }).where(eq(sessions.userId, userId));
+    expect((await call("POST", "/api/auth/2fa/setup", {}, { cookie })).status).toBe(403);
   });
 
   test("an older session is asked for the password, and a wrong one is refused", async () => {
@@ -240,8 +276,8 @@ describe("/api/auth/2fa", () => {
     const other = (await signIn()).cookie!;
     const first = await json(await call("POST", "/api/auth/2fa/setup", {}, { cookie }));
     const second = await json(await call("POST", "/api/auth/2fa/setup", {}, { cookie: other }));
-    expect((await call("POST", "/api/auth/2fa/enable", { code: code(String(first.secret)) }, { cookie })).status).toBe(200);
-    expect((await call("POST", "/api/auth/2fa/enable", { code: code(String(second.secret)) }, { cookie: other })).status).toBe(409);
+    expect((await call("POST", "/api/auth/2fa/enable", { setupId: first.setupId, code: code(String(first.secret)) }, { cookie })).status).toBe(200);
+    expect((await call("POST", "/api/auth/2fa/enable", { setupId: second.setupId, code: code(String(second.secret)) }, { cookie: other })).status).toBe(409);
     expect(TwoFactorStore.verify(userId, code(String(first.secret), Date.now() + 30_000))).toBe(true);   // the first one's app still works
   });
 
@@ -318,6 +354,16 @@ describe("passkeys", () => {
     const [only] = await list();
     expect((await call("DELETE", `/api/auth/passkey/credentials/${only!.id}`, undefined, { cookie, origin, host: "localhost" })).status).toBe(200);
   });
+});
+
+test("passkey names know the iPhone's own browsers", async () => {
+  const { guessDeviceName } = await import("../src/public/app/lib/device-name");
+  const iphone = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko)";
+  expect(guessDeviceName(`${iphone} CriOS/131.0 Mobile/15E148 Safari/604.1`)).toBe("Chrome on iPhone");
+  expect(guessDeviceName(`${iphone} FxiOS/132.0 Mobile/15E148 Safari/605.1.15`)).toBe("Firefox on iPhone");
+  expect(guessDeviceName(`${iphone} EdgiOS/131.0 Mobile/15E148 Safari/605.1.15`)).toBe("Edge on iPhone");
+  expect(guessDeviceName(`${iphone} Version/18.0 Mobile/15E148 Safari/604.1`)).toBe("Safari on iPhone");
+  expect(guessDeviceName("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36")).toBe("Chrome on Linux");
 });
 
 test("--reset-user also forgets the recovery codes", async () => {

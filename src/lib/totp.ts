@@ -74,6 +74,9 @@ export function matchTotp(secretBase32: string, code: string, nowMs: number, las
   if (!/^\d{6}$/.test(digits)) return null;
   const secret = base32Decode(secretBase32);
   const now = stepAt(nowMs);
+  // The code just used, while it is still current: the next step can, rarely, have the same
+  // digits, and would let it through a second time.
+  if (lastStep !== null && lastStep >= now - WINDOW && timingSafeEqual(Buffer.from(hotp(secret, lastStep)), Buffer.from(digits))) return null;
   let found: number | null = null;
   // Every step is computed, so how long this takes does not say which one matched.
   for (let step = now - WINDOW; step <= now + WINDOW; step++) {

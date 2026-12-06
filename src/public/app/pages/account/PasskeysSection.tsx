@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { KeyRound, Loader2, Pencil, Trash2 } from "lucide-react";
 import { browserSupportsWebAuthn } from "@simplewebauthn/browser";
 import { Section } from "./Section";
@@ -116,10 +116,15 @@ export function PasskeysSection() {
   const [error, setError] = useState("");
 
   // A failed read is not an empty list: what was shown stays, and it says so.
+  // Only the newest read's answer is shown: one that answers late cannot bring back a
+  // passkey removed since.
+  const generation = useRef(0);
   const load = useCallback(async () => {
+    const mine = ++generation.current;
     setLoadError("");
     try {
       const { data, error: failed } = await api.api.auth.passkey.credentials.get();
+      if (mine !== generation.current) return;
       if (!Array.isArray(data)) {
         setLoadError((failed?.value as { error?: string } | null)?.error ?? "Could not read your passkeys");
         return;
@@ -128,7 +133,7 @@ export function PasskeysSection() {
       setList(credentials);
       useAuthStore.setState({ hasPasskey: credentials.length > 0 });
     } catch {
-      setLoadError("Could not reach the server");
+      if (mine === generation.current) setLoadError("Could not reach the server");
     }
   }, []);
   useEffect(() => { void load(); }, [load]);
