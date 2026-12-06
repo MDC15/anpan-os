@@ -245,6 +245,26 @@ describe("/api/auth/2fa", () => {
     expect(TwoFactorStore.verify(userId, code(String(first.secret), Date.now() + 30_000))).toBe(true);   // the first one's app still works
   });
 
+  test("a change asked for before a password change does not go through after it", async () => {
+    const secret = newTotpSecret();
+    TwoFactorStore.enable(userId, secret, stepAt(Date.now()) - 2, newRecoveryCodes());
+    const { sessions: table } = await import("../src/db/schema");
+    const row = db.select({ id: table.id }).from(table).where(eq(table.userId, userId)).get()!;
+    const before = (await UserStore.findById(userId))!.tokenVersion ?? 0;
+    UserStore.changePasswordAndRevoke(userId, await Bun.password.hash(password));
+    expect(TwoFactorStore.disable(userId, { sid: row.id, tokenVersion: before })).toBe(false);
+    expect(TwoFactorStore.replaceRecoveryCodes(userId, newRecoveryCodes(), { sid: row.id, tokenVersion: before })).toBe(false);
+    expect(await TwoFactorStore.isEnabled(userId)).toBe(true);
+  });
+
+  test("only six digits are read as a code from the app", async () => {
+    const digitsOnly = "23456-78923";
+    TwoFactorStore.disable(userId);
+    TwoFactorStore.enable(userId, newTotpSecret(), stepAt(Date.now()) - 2, [digitsOnly]);
+    expect(TwoFactorStore.verify(userId, digitsOnly)).toBe(true);
+    expect(TwoFactorStore.verify(userId, digitsOnly)).toBe(false);
+  });
+
   test("only a signed-in browser: no session, an API key, or another site", async () => {
     expect((await call("GET", "/api/auth/2fa")).status).toBe(401);
     expect((await call("GET", "/api/auth/2fa", undefined, { cookie, authorization: "Bearer anpan_0123456789ab_x" })).status).toBe(403);

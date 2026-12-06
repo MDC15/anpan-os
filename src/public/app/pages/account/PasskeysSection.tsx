@@ -31,24 +31,35 @@ function PasskeyRow({ passkey, onChanged }: { passkey: Credential; onChanged: ()
   // A passkey works only on the address it was made at; this marks the one in use now.
   const here = passkey.rpId === location.hostname;
 
-  const rename = async () => {
+  /**
+   * One change, however it ends. A request that fails part-way may still have been carried out,
+   * so the list is read again after a failure too.
+   */
+  const attempt = async (request: () => Promise<{ error: { value: unknown } | null }>, failed: string, done: () => void) => {
     setBusy(true);
-    const { error } = await api.api.auth.passkey.credentials({ id: String(passkey.id) }).patch({ deviceName: name });
-    setBusy(false);
-    if (error) return useToastStore.getState().push((error.value as { error?: string } | null)?.error ?? "Could not rename it", "error");
-    setRenaming(false);
-    onChanged();
+    try {
+      const { error } = await request();
+      if (error) throw new Error((error.value as { error?: string } | null)?.error ?? failed);
+      done();
+    } catch (e) {
+      useToastStore.getState().push(e instanceof Error && e.message ? e.message : failed, "error");
+    } finally {
+      setBusy(false);
+      onChanged();
+    }
   };
 
-  const remove = async () => {
-    setBusy(true);
-    const { error } = await api.api.auth.passkey.credentials({ id: String(passkey.id) }).delete();
-    setBusy(false);
-    setConfirming(false);
-    if (error) return useToastStore.getState().push((error.value as { error?: string } | null)?.error ?? "Could not remove it", "error");
-    useToastStore.getState().push(`Removed ${label}`, "success");
-    onChanged();
-  };
+  const rename = () => attempt(
+    () => api.api.auth.passkey.credentials({ id: String(passkey.id) }).patch({ deviceName: name }),
+    "Could not rename it",
+    () => setRenaming(false),
+  );
+
+  const remove = () => attempt(
+    () => api.api.auth.passkey.credentials({ id: String(passkey.id) }).delete(),
+    "Could not remove it",
+    () => { setConfirming(false); useToastStore.getState().push(`Removed ${label}`, "success"); },
+  );
 
   return (
     <li className="py-3 flex flex-wrap items-center gap-x-3 gap-y-2">

@@ -128,6 +128,12 @@ export function TwoFactorSection() {
         return null;
       }
       return data;
+    } catch {
+      // The request may have been carried out before it failed: show what the server has now.
+      setError("The request failed part-way. Check the setting below before trying again.");
+      neededPassword.current = false;
+      void load();
+      return null;
     } finally {
       setBusy(false);
     }

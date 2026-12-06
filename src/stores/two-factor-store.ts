@@ -1,7 +1,24 @@
 import { and, count, eq, isNull, lt, or } from "drizzle-orm";
 import { db } from "../db/index";
-import { recoveryCodes, users } from "../db/schema";
+import { recoveryCodes, sessions, users } from "../db/schema";
 import { hashRecoveryCode, matchTotp } from "../lib/totp";
+
+/**
+ * Who asks for a change: the browser session, and the user's password version when it was
+ * checked. A change is made only while both still hold, checked in the same transaction as the
+ * write: a password change meanwhile ends the session and bumps the version, and must win.
+ */
+export interface Asker { sid: string; tokenVersion: number }
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+function stillValid(tx: Tx, userId: number, asker: Asker | undefined): boolean {
+  if (!asker) return true;
+  const user = tx.select({ v: users.tokenVersion }).from(users).where(eq(users.id, userId)).get();
+  const session = tx.select({ id: sessions.id }).from(sessions)
+    .where(and(eq(sessions.id, asker.sid), eq(sessions.userId, userId))).get();
+  return !!user && (user.v ?? 0) === asker.tokenVersion && !!session;
+}
 
 /** Two-factor sign-in for a user: the authenticator app's secret, and the recovery codes. */
 export class TwoFactorStore {
@@ -21,8 +38,9 @@ export class TwoFactorStore {
    * of recovery codes, which replace any earlier ones. One transaction: a failure leaves it off.
    * False when it was turned on meanwhile, from another tab: that one's secret stays.
    */
-  static enable(userId: number, secret: string, step: number, codes: string[]): boolean {
+  static enable(userId: number, secret: string, step: number, codes: string[], asker?: Asker): boolean {
     return db.transaction(tx => {
+      if (!stillValid(tx, userId, asker)) return false;
       const set = tx.update(users).set({ totpSecret: secret, totpLastStep: step })
         .where(and(eq(users.id, userId), isNull(users.totpSecret))).returning({ id: users.id }).all();
       if (set.length === 0) return false;
@@ -32,18 +50,23 @@ export class TwoFactorStore {
     });
   }
 
-  static disable(userId: number): void {
-    db.transaction(tx => {
+  /** Turn it off. False when `asker` no longer holds; see {@link Asker}. */
+  static disable(userId: number, asker?: Asker): boolean {
+    return db.transaction(tx => {
+      if (!stillValid(tx, userId, asker)) return false;
       tx.update(users).set({ totpSecret: null, totpLastStep: null }).where(eq(users.id, userId)).run();
       tx.delete(recoveryCodes).where(eq(recoveryCodes.userId, userId)).run();
+      return true;
     });
   }
 
-  /** Replace the recovery codes, all unused ones included. */
-  static replaceRecoveryCodes(userId: number, codes: string[]): void {
-    db.transaction(tx => {
+  /** Replace the recovery codes, all unused ones included. False when `asker` no longer holds. */
+  static replaceRecoveryCodes(userId: number, codes: string[], asker?: Asker): boolean {
+    return db.transaction(tx => {
+      if (!stillValid(tx, userId, asker)) return false;
       tx.delete(recoveryCodes).where(eq(recoveryCodes.userId, userId)).run();
       for (const code of codes) tx.insert(recoveryCodes).values({ userId, codeHash: hashRecoveryCode(code) }).run();
+      return true;
     });
   }
 
@@ -58,7 +81,9 @@ export class TwoFactorStore {
     const user = db.select({ secret: users.totpSecret, last: users.totpLastStep }).from(users).where(eq(users.id, userId)).get();
     if (!user?.secret) return false;
     const digits = code.replace(/\s/g, "");
-    if (/^\d+$/.test(digits)) {
+    // Exactly six digits is a code from the app; anything else is tried as a recovery code,
+    // which could, rarely, be made of digits alone.
+    if (/^\d{6}$/.test(digits)) {
       const step = matchTotp(user.secret, digits, nowMs, user.last);
       if (step === null) return false;
       // Taken only if no later or equal step was taken since it was read: one write that checks.

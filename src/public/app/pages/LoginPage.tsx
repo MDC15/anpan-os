@@ -54,7 +54,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (username: string) => Prom
         setError((err.value as { error?: string })?.error ?? "Sign-in failed");
         // The ticket is gone: start again from the password.
         if ((err.status as number) === 401 && /expired/.test(String((err.value as { error?: string })?.error))) { setTicket(null); setCode(""); }
-      } else if (data) await onSuccess(username);
+      } else if (data) await onSuccess("username" in data && typeof data.username === "string" ? data.username : username);
     } catch {
       setError("Network error — is the server running?");
     } finally {

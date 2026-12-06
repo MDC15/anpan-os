@@ -3,7 +3,7 @@ import { jwt } from "@elysiajs/jwt";
 import { renderSVG } from "uqr";
 import { bearerCredential } from "../lib/api-key-auth";
 import { reauthenticate } from "../lib/reauth";
-import { verifySession } from "../lib/session-auth";
+import { verifySession, type ActiveSession } from "../lib/session-auth";
 import { newRecoveryCodes, newTotpSecret, matchTotp, otpauthUri } from "../lib/totp";
 import { TwoFactorStore } from "../stores/two-factor-store";
 import { originGuard } from "./originGuard";
@@ -38,6 +38,9 @@ function checkCode(userId: number, code: string, set: { headers: Record<string, 
     twoFactorSignIns.throttle.release(key);
   }
 }
+
+/** The session, and the password version it was verified at; see TwoFactorStore's Asker. */
+const askerOf = (session: ActiveSession) => ({ sid: session.sid, tokenVersion: session.user.tokenVersion ?? 0 });
 
 const passwordField = t.Optional(t.String({ maxLength: 1024 }));
 const codeField = t.String({ minLength: 1, maxLength: 64 });
@@ -98,8 +101,8 @@ export function twoFactorPlugin(jwtSecret: string) {
       if (step === null) return status(400, { error: "That code is not right. Check the time on your phone, and try the next code." });
       pendingSetups.delete(session.sid);
       const recoveryCodes = newRecoveryCodes();
-      if (!TwoFactorStore.enable(session.user.id, pending.secret, step, recoveryCodes)) {
-        return status(409, { error: "Two-factor sign-in was turned on meanwhile, in another tab or browser" });
+      if (!TwoFactorStore.enable(session.user.id, pending.secret, step, recoveryCodes, askerOf(session))) {
+        return status(409, { error: "Two-factor sign-in was turned on meanwhile, or you were signed out" });
       }
       console.log(`[auth] two-factor sign-in turned on for ${session.user.username}`);
       return { recoveryCodes };
@@ -113,7 +116,7 @@ export function twoFactorPlugin(jwtSecret: string) {
       }
       const wrong = checkCode(session.user.id, body.code, set);
       if (wrong) return wrong;
-      TwoFactorStore.disable(session.user.id);
+      if (!TwoFactorStore.disable(session.user.id, askerOf(session))) return status(401, { error: "You were signed out meanwhile" });
       console.log(`[auth] two-factor sign-in turned off for ${session.user.username}`);
       return { ok: true };
     }, { body: t.Object({ password: passwordField, code: codeField }) })
@@ -127,7 +130,9 @@ export function twoFactorPlugin(jwtSecret: string) {
       const wrong = checkCode(session.user.id, body.code, set);
       if (wrong) return wrong;
       const recoveryCodes = newRecoveryCodes();
-      TwoFactorStore.replaceRecoveryCodes(session.user.id, recoveryCodes);
+      if (!TwoFactorStore.replaceRecoveryCodes(session.user.id, recoveryCodes, askerOf(session))) {
+        return status(401, { error: "You were signed out meanwhile" });
+      }
       return { recoveryCodes };
     }, { body: t.Object({ password: passwordField, code: codeField }) });
 }
