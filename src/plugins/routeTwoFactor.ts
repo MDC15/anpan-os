@@ -7,12 +7,37 @@ import { verifySession } from "../lib/session-auth";
 import { newRecoveryCodes, newTotpSecret, matchTotp, otpauthUri } from "../lib/totp";
 import { TwoFactorStore } from "../stores/two-factor-store";
 import { originGuard } from "./originGuard";
+import { twoFactorSignIns } from "../lib/two-factor-signin";
 
 const cookieSchema = t.Cookie({ anpan_session: t.Optional(t.String()) });
 
 /** A secret shown for setting up, waiting for its first code. Per session, ten minutes. */
 const SETUP_MS = 10 * 60_000;
 const pendingSetups = new Map<string, { userId: number; secret: string; expiresAt: number }>();
+
+/**
+ * Check a code for a change made while signed in, under the same per-account limit on wrong
+ * codes as signing in: a session is no licence to guess. Null when it was right.
+ */
+function checkCode(userId: number, code: string, set: { headers: Record<string, string | number> }) {
+  const key = `2fa|${userId}`;
+  const wait = twoFactorSignIns.throttle.acquire(key);
+  if (wait > 0) {
+    const seconds = Math.ceil(wait / 1000);
+    set.headers["retry-after"] = String(seconds);
+    return status(429, { error: `Too many wrong codes — try again in ${seconds} s` });
+  }
+  try {
+    if (!TwoFactorStore.verify(userId, code)) {
+      twoFactorSignIns.throttle.recordFailure(key);
+      return status(400, { error: "That code is not right" });
+    }
+    twoFactorSignIns.throttle.recordSuccess(key);
+    return null;
+  } finally {
+    twoFactorSignIns.throttle.release(key);
+  }
+}
 
 const passwordField = t.Optional(t.String({ maxLength: 1024 }));
 const codeField = t.String({ minLength: 1, maxLength: 64 });
@@ -70,7 +95,9 @@ export function twoFactorPlugin(jwtSecret: string) {
       if (step === null) return status(400, { error: "That code is not right. Check the time on your phone, and try the next code." });
       pendingSetups.delete(session.sid);
       const recoveryCodes = newRecoveryCodes();
-      TwoFactorStore.enable(session.user.id, pending.secret, step, recoveryCodes);
+      if (!TwoFactorStore.enable(session.user.id, pending.secret, step, recoveryCodes)) {
+        return status(409, { error: "Two-factor sign-in was turned on meanwhile, in another tab or browser" });
+      }
       console.log(`[auth] two-factor sign-in turned on for ${session.user.username}`);
       return { recoveryCodes };
     }, { body: t.Object({ code: codeField }) })
@@ -81,7 +108,8 @@ export function twoFactorPlugin(jwtSecret: string) {
         if (who.retryAfterS) set.headers["retry-after"] = String(who.retryAfterS);
         return status(who.status, { error: who.error, passwordRequired: true });
       }
-      if (!TwoFactorStore.verify(session.user.id, body.code)) return status(400, { error: "That code is not right" });
+      const wrong = checkCode(session.user.id, body.code, set);
+      if (wrong) return wrong;
       TwoFactorStore.disable(session.user.id);
       console.log(`[auth] two-factor sign-in turned off for ${session.user.username}`);
       return { ok: true };
@@ -93,7 +121,8 @@ export function twoFactorPlugin(jwtSecret: string) {
         if (who.retryAfterS) set.headers["retry-after"] = String(who.retryAfterS);
         return status(who.status, { error: who.error, passwordRequired: true });
       }
-      if (!TwoFactorStore.verify(session.user.id, body.code)) return status(400, { error: "That code is not right" });
+      const wrong = checkCode(session.user.id, body.code, set);
+      if (wrong) return wrong;
       const recoveryCodes = newRecoveryCodes();
       TwoFactorStore.replaceRecoveryCodes(session.user.id, recoveryCodes);
       return { recoveryCodes };

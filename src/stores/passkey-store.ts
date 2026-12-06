@@ -51,6 +51,20 @@ export class PasskeyStore {
     return result.length > 0;
   }
 
+  /**
+   * Delete a passkey unless it is the user's last. One synchronous transaction, so two removals
+   * at once cannot each see the other's passkey still there and take both.
+   */
+  static deleteUnlessLast(id: number, userId: number): "deleted" | "last" | "missing" {
+    return db.transaction(tx => {
+      const mine = tx.select({ id: passkeys.id }).from(passkeys).where(eq(passkeys.userId, userId)).all();
+      if (!mine.some(p => p.id === id)) return "missing";
+      if (mine.length <= 1) return "last";
+      tx.delete(passkeys).where(and(eq(passkeys.id, id), eq(passkeys.userId, userId))).run();
+      return "deleted";
+    });
+  }
+
   static async delete(id: number, userId: number): Promise<boolean> {
     const result = await db.delete(passkeys)
       .where(and(eq(passkeys.id, id), eq(passkeys.userId, userId)))

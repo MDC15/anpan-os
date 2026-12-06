@@ -275,7 +275,7 @@ export function authPlugin(jwtSecret: string) {
           // The password was right. With two-factor sign-in on, it buys a ticket for the
           // code, not a session.
           if (await TwoFactorStore.isEnabled(user.id)) {
-            return { twoFactor: true as const, ticket: twoFactorSignIns.start(user.id) };
+            return { twoFactor: true as const, ticket: twoFactorSignIns.start(user.id, user.tokenVersion ?? 0) };
           }
           await issueSession(jwtCtx, anpan_session, user, request);
           return { ok: true, username: user.username, avatarUrl: avatarUrlOf(user) };
@@ -295,16 +295,23 @@ export function authPlugin(jwtSecret: string) {
     .post(
       "/login/2fa",
       async ({ body, jwt: jwtCtx, cookie: { anpan_session }, set, request }) => {
-        const userId = twoFactorSignIns.use(body.ticket);
-        if (userId === null) {
+        const held = twoFactorSignIns.use(body.ticket);
+        if (held === null) {
           set.status = 401;
           return { error: "This sign-in has expired — enter your password again" };
         }
+        const { userId } = held;
         const key = `2fa|${userId}`;
         const wait = twoFactorSignIns.throttle.acquire(key);
         if (wait > 0) return tooManyAttempts(set, wait);
         try {
           const user = await UserStore.findById(userId);
+          // The password it was given for has been changed since: start again with the new one.
+          if (user && (user.tokenVersion ?? 0) !== held.tokenVersion) {
+            twoFactorSignIns.finish(body.ticket);
+            set.status = 401;
+            return { error: "This sign-in has expired — enter your password again" };
+          }
           if (!user || !TwoFactorStore.verify(userId, body.code)) {
             twoFactorSignIns.throttle.recordFailure(key);
             set.status = 401;

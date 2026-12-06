@@ -88,6 +88,7 @@ function RecoveryCodes({ codes, onDone }: { codes: string[]; onDone: () => void 
  */
 export function TwoFactorSection() {
   const [status, setStatus] = useState<Status | null>(null);
+  const [loadError, setLoadError] = useState("");
   const [step, setStep] = useState<Step>({ kind: "idle" });
   const [password, setPassword] = useState("");
   const [askPassword, setAskPassword] = useState(false);
@@ -95,9 +96,16 @@ export function TwoFactorSection() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
+  // A failed read keeps whatever was shown, and says so with a way to try again.
   const load = useCallback(async () => {
-    const { data } = await api.api.auth["2fa"].get();
-    if (data && "enabled" in data) setStatus(data);
+    setLoadError("");
+    try {
+      const { data, error: failed } = await api.api.auth["2fa"].get();
+      if (data && "enabled" in data) setStatus(data);
+      else setLoadError(failed ? readError(failed, "Could not read the setting").message : "Could not read the setting");
+    } catch {
+      setLoadError("Could not reach the server");
+    }
   }, []);
   useEffect(() => { void load(); }, [load]);
 
@@ -147,7 +155,12 @@ export function TwoFactorSection() {
 
   return (
     <Section title="Two-factor sign-in" description={description}>
-      {status === null && <Loader2 size={14} aria-label="Loading" className="animate-spin text-gray-500" />}
+      {loadError ? (
+        <div role="alert" className="flex flex-wrap items-center gap-3 mb-3">
+          <p className="flex-1 min-w-40 text-xs text-red-400">{loadError}</p>
+          <button type="button" onClick={() => void load()} className={QUIET_BUTTON}>Try again</button>
+        </div>
+      ) : status === null && <Loader2 size={14} aria-label="Loading" className="animate-spin text-gray-500" />}
 
       {status && step.kind === "idle" && (
         <div className="flex flex-wrap items-center gap-3">

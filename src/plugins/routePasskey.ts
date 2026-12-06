@@ -357,9 +357,14 @@ export function passkeyPlugin(jwtSecret: string) {
         const dbUser = await UserStore.findByUsername(user.username);
         if (!dbUser) { set.status = 404; return { error: "User not found" }; }
         // With password sign-in turned off, passkeys are the only way in.
-        if (config.disabledLoginMethods.has("form") && (await PasskeyStore.findByUserId(dbUser.id)).length <= 1) {
-          set.status = 409;
-          return { error: "This is your only way to sign in: password sign-in is turned off. Add another passkey first." };
+        if (config.disabledLoginMethods.has("form")) {
+          const outcome = PasskeyStore.deleteUnlessLast(Number(params.id), dbUser.id);
+          if (outcome === "last") {
+            set.status = 409;
+            return { error: "This is your only way to sign in: password sign-in is turned off. Add another passkey first." };
+          }
+          if (outcome === "missing") { set.status = 404; return { error: "Credential not found" }; }
+          return { ok: true };
         }
         const deleted = await PasskeyStore.delete(Number(params.id), dbUser.id);
         if (!deleted) { set.status = 404; return { error: "Credential not found" }; }

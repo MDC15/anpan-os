@@ -96,6 +96,7 @@ export function PasskeysSection() {
   const nameId = useId();
   const supported = browserSupportsWebAuthn();
   const [list, setList] = useState<Credential[] | null>(null);
+  const [loadError, setLoadError] = useState("");
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState(guessDeviceName);
   const [password, setPassword] = useState("");
@@ -103,11 +104,21 @@ export function PasskeysSection() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
+  // A failed read is not an empty list: what was shown stays, and it says so.
   const load = useCallback(async () => {
-    const { data } = await api.api.auth.passkey.credentials.get();
-    const credentials = Array.isArray(data) ? (data as Credential[]) : [];
-    setList(credentials);
-    useAuthStore.setState({ hasPasskey: credentials.length > 0 });
+    setLoadError("");
+    try {
+      const { data, error: failed } = await api.api.auth.passkey.credentials.get();
+      if (!Array.isArray(data)) {
+        setLoadError((failed?.value as { error?: string } | null)?.error ?? "Could not read your passkeys");
+        return;
+      }
+      const credentials = data as Credential[];
+      setList(credentials);
+      useAuthStore.setState({ hasPasskey: credentials.length > 0 });
+    } catch {
+      setLoadError("Could not reach the server");
+    }
   }, []);
   useEffect(() => { void load(); }, [load]);
 
@@ -167,7 +178,14 @@ export function PasskeysSection() {
         </form>
       )}
 
+      {loadError && (
+        <div role="alert" className="flex flex-wrap items-center gap-3 mb-3">
+          <p className="flex-1 min-w-40 text-xs text-red-400">{loadError}</p>
+          <button type="button" onClick={() => void load()} className={QUIET_BUTTON}>Try again</button>
+        </div>
+      )}
       {list === null ? (
+        !loadError && 
         <Loader2 size={14} aria-label="Loading" className="animate-spin text-gray-500" />
       ) : list.length === 0 ? (
         <p className="text-xs text-gray-400">No passkeys yet.</p>

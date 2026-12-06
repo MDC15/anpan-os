@@ -1,4 +1,4 @@
-import { and, count, eq, isNull } from "drizzle-orm";
+import { and, count, eq, isNull, lt, or } from "drizzle-orm";
 import { db } from "../db/index";
 import { recoveryCodes, users } from "../db/schema";
 import { hashRecoveryCode, matchTotp } from "../lib/totp";
@@ -19,12 +19,16 @@ export class TwoFactorStore {
   /**
    * Turn it on with `secret`, the step of the code that proved it was set up, and a new set
    * of recovery codes, which replace any earlier ones. One transaction: a failure leaves it off.
+   * False when it was turned on meanwhile, from another tab: that one's secret stays.
    */
-  static enable(userId: number, secret: string, step: number, codes: string[]): void {
-    db.transaction(tx => {
-      tx.update(users).set({ totpSecret: secret, totpLastStep: step }).where(eq(users.id, userId)).run();
+  static enable(userId: number, secret: string, step: number, codes: string[]): boolean {
+    return db.transaction(tx => {
+      const set = tx.update(users).set({ totpSecret: secret, totpLastStep: step })
+        .where(and(eq(users.id, userId), isNull(users.totpSecret))).returning({ id: users.id }).all();
+      if (set.length === 0) return false;
       tx.delete(recoveryCodes).where(eq(recoveryCodes.userId, userId)).run();
       for (const code of codes) tx.insert(recoveryCodes).values({ userId, codeHash: hashRecoveryCode(code) }).run();
+      return true;
     });
   }
 
@@ -57,8 +61,11 @@ export class TwoFactorStore {
     if (/^\d+$/.test(digits)) {
       const step = matchTotp(user.secret, digits, nowMs, user.last);
       if (step === null) return false;
-      db.update(users).set({ totpLastStep: step }).where(eq(users.id, userId)).run();
-      return true;
+      // Taken only if no later or equal step was taken since it was read: one write that checks.
+      const taken = db.update(users).set({ totpLastStep: step })
+        .where(and(eq(users.id, userId), or(isNull(users.totpLastStep), lt(users.totpLastStep, step))))
+        .returning({ id: users.id }).all();
+      return taken.length > 0;
     }
     const used = db.update(recoveryCodes).set({ usedAt: new Date(nowMs) })
       .where(and(eq(recoveryCodes.userId, userId), eq(recoveryCodes.codeHash, hashRecoveryCode(code)), isNull(recoveryCodes.usedAt)))

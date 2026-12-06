@@ -13,7 +13,8 @@ import { LoginThrottle } from "./login-throttle";
 const TICKET_MS = 5 * 60_000;
 const TICKET_TRIES = 5;
 
-interface Ticket { userId: number; expiresAt: number; tries: number }
+/** `tokenVersion`: the user's when the password was checked. A password change since voids it. */
+interface Ticket { userId: number; tokenVersion: number; expiresAt: number; tries: number }
 
 export class TwoFactorSignIns {
   private readonly tickets = new Map<string, Ticket>();
@@ -24,23 +25,23 @@ export class TwoFactorSignIns {
     this.throttle = new LoginThrottle({ maxDelayMs: 15 * 60_000, forgetAfterMs: 24 * 60 * 60_000, now });
   }
 
-  /** A ticket for `userId`, whose password was right. */
-  start(userId: number): string {
+  /** A ticket for `userId`, whose password was right, at password version `tokenVersion`. */
+  start(userId: number, tokenVersion: number): string {
     this.prune();
     const ticket = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
-    this.tickets.set(ticket, { userId, expiresAt: this.now() + TICKET_MS, tries: 0 });
+    this.tickets.set(ticket, { userId, tokenVersion, expiresAt: this.now() + TICKET_MS, tries: 0 });
     return ticket;
   }
 
-  /** The user a ticket is for, counting this as one of its tries; null when it is not good. */
-  use(ticket: string): number | null {
+  /** Whom a ticket is for, counting this as one of its tries; null when it is not good. */
+  use(ticket: string): { userId: number; tokenVersion: number } | null {
     const entry = this.tickets.get(ticket);
     if (!entry || entry.expiresAt < this.now()) {
       this.tickets.delete(ticket);
       return null;
     }
     if (++entry.tries >= TICKET_TRIES) this.tickets.delete(ticket);
-    return entry.userId;
+    return { userId: entry.userId, tokenVersion: entry.tokenVersion };
   }
 
   /** The ticket did its job. */

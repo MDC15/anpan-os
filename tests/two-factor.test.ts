@@ -71,10 +71,10 @@ describe("TwoFactorSignIns", () => {
   test("a ticket takes five codes at most, and runs out", () => {
     let now = 0;
     const signIns = new TwoFactorSignIns(() => now);
-    const ticket = signIns.start(7);
-    for (let i = 0; i < 5; i++) expect(signIns.use(ticket)).toBe(7);
+    const ticket = signIns.start(7, 3);
+    for (let i = 0; i < 5; i++) expect(signIns.use(ticket)).toEqual({ userId: 7, tokenVersion: 3 });
     expect(signIns.use(ticket)).toBeNull();
-    const late = signIns.start(7);
+    const late = signIns.start(7, 3);
     now += 5 * 60_000 + 1;
     expect(signIns.use(late)).toBeNull();
     expect(signIns.use("made-up")).toBeNull();
@@ -120,6 +120,7 @@ describe("signing in with two-factor sign-in on", () => {
   beforeEach(() => {
     secret = newTotpSecret();
     recovery = newRecoveryCodes();
+    TwoFactorStore.disable(userId);
     TwoFactorStore.enable(userId, secret, stepAt(Date.now()) - 2, recovery);
   });
 
@@ -149,6 +150,25 @@ describe("signing in with two-factor sign-in on", () => {
     const again = await signIn();
     expect((await call("POST", "/api/auth/login/2fa", { ticket: again.ticket, code: recovery[3] })).status).toBe(401);
     expect(await TwoFactorStore.status(userId)).toEqual({ enabled: true, recoveryCodesLeft: 9 });
+  });
+
+  test("a sign-in begun before a password change cannot be finished after it", async () => {
+    const { ticket } = await signIn();
+    UserStore.changePasswordAndRevoke(userId, await Bun.password.hash(password));
+    const res = await call("POST", "/api/auth/login/2fa", { ticket, code: code(secret) });
+    expect(res.status).toBe(401);
+    expect(String((await json(res)).error)).toContain("expired");
+    const again = await signIn();
+    expect((await call("POST", "/api/auth/login/2fa", { ticket: again.ticket, code: code(secret) })).status).toBe(200);
+  });
+
+  test("one code is accepted once, even by two requests at the same moment", async () => {
+    const [a, b] = [await signIn(), await signIn()];
+    const right = code(secret);
+    const statuses = (await Promise.all([a, b].map(s => call("POST", "/api/auth/login/2fa", { ticket: s.ticket, code: right })))).map(r => r.status).sort();
+    // The other is refused: as a used code (401), or held off while the first is checked (429).
+    expect(statuses[0]).toBe(200);
+    expect([401, 429]).toContain(statuses[1]!);
   });
 
   test("wrong codes slow down for the account, whatever the ticket", async () => {
@@ -207,6 +227,24 @@ describe("/api/auth/2fa", () => {
     expect(await TwoFactorStore.isEnabled(userId)).toBe(false);
   });
 
+  test("wrong codes while signed in count against the same limit as signing in", async () => {
+    TwoFactorStore.enable(userId, newTotpSecret(), stepAt(Date.now()) - 2, newRecoveryCodes());
+    let last = 0;
+    for (let i = 0; i < 7; i++) last = (await call("POST", "/api/auth/2fa/disable", { code: "000000" }, { cookie })).status;
+    expect(last).toBe(429);
+    const { twoFactorSignIns } = await import("../src/lib/two-factor-signin");
+    twoFactorSignIns.throttle.recordSuccess(`2fa|${userId}`);
+  });
+
+  test("a second setup cannot replace one turned on meanwhile in another tab", async () => {
+    const other = (await signIn()).cookie!;
+    const first = await json(await call("POST", "/api/auth/2fa/setup", {}, { cookie }));
+    const second = await json(await call("POST", "/api/auth/2fa/setup", {}, { cookie: other }));
+    expect((await call("POST", "/api/auth/2fa/enable", { code: code(String(first.secret)) }, { cookie })).status).toBe(200);
+    expect((await call("POST", "/api/auth/2fa/enable", { code: code(String(second.secret)) }, { cookie: other })).status).toBe(409);
+    expect(TwoFactorStore.verify(userId, code(String(first.secret), Date.now() + 30_000))).toBe(true);   // the first one's app still works
+  });
+
   test("only a signed-in browser: no session, an API key, or another site", async () => {
     expect((await call("GET", "/api/auth/2fa")).status).toBe(401);
     expect((await call("GET", "/api/auth/2fa", undefined, { cookie, authorization: "Bearer anpan_0123456789ab_x" })).status).toBe(403);
@@ -249,9 +287,10 @@ describe("passkeys", () => {
     Object.defineProperty(config, "disabledLoginMethods", { value: new Set(["form"]), configurable: true });
     try {
       const [first, second] = await list();
-      expect((await call("DELETE", `/api/auth/passkey/credentials/${first!.id}`, undefined, { cookie, origin, host: "localhost" })).status).toBe(200);
-      const last = await call("DELETE", `/api/auth/passkey/credentials/${second!.id}`, undefined, { cookie, origin, host: "localhost" });
-      expect(last.status).toBe(409);
+      // Both at once: one goes, the other is refused, and one passkey is left.
+      const statuses = (await Promise.all([first, second].map(pk =>
+        call("DELETE", `/api/auth/passkey/credentials/${pk!.id}`, undefined, { cookie, origin, host: "localhost" })))).map(r => r.status).sort();
+      expect(statuses).toEqual([200, 409]);
       expect(await list()).toHaveLength(1);
     } finally {
       Reflect.deleteProperty(config, "disabledLoginMethods");
