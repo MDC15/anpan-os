@@ -1,5 +1,22 @@
 # Roadmap
 
+## v0.16.0 — 2026-12-06
+
+Two-factor sign-in, several passkeys per user, and a dashboard that works on a phone.
+
+### New features
+- **Two-factor sign-in with an authenticator app.** Turn it on under Account → Security by scanning a QR code with Google Authenticator, 1Password, Aegis or any other TOTP app. From then on, signing in with a password also asks for the 6-digit code. Signing in with a passkey does not, since the passkey already proves the device
+- **Ten one-time recovery codes** come with it, for when the phone is not at hand. Each works once, and a new set can be made at any time. The card shows how many are left
+- **Several passkeys per user.** Add one for each device you use, and a spare security key. Each can be renamed and removed, and the list shows the address each one works at and when it was last used
+- **Security changes ask for the password again** unless you signed in within the last 10 minutes: turning two-factor sign-in on or off, new recovery codes, and adding a passkey
+- **Wrong codes slow down per account**, whichever sign-in they come from, up to 15 minutes between tries
+- **With password sign-in turned off, you cannot remove your way out.** The last passkey, and the last one that works at the address you are using, cannot be removed
+- **Side panels fold away.** On the dashboard and in Files they collapse on a wide screen, and on phones and tablets they open as drawers you can swipe shut
+- **The three-dot menus show on touch screens**, where there is no mouse to hover over a tile
+- **Pull update stands out** in a tile's menu once an update has been found for that app
+
+---
+
 ## v0.15.1 — 2026-12-04
 
 Update now really restarts anpan-os.
