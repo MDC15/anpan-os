@@ -1,6 +1,7 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useId } from "react";
 import { AuthCard } from "../components/AuthCard";
-import { useAuthStore } from "../stores/authStore";
+import { PasswordRequiredError, useAuthStore } from "../stores/authStore";
+import { guessDeviceName } from "../lib/device-name";
 import { useShallow } from "zustand/react/shallow";
 import { browserSupportsWebAuthn } from "@simplewebauthn/browser";
 
@@ -16,6 +17,11 @@ export function PasskeySetupPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError]     = useState("");
   const [done, setDone]       = useState(false);
+  // Asked for only if the server wants it: some time after signing in, a new passkey needs the
+  // password again.
+  const [askPassword, setAskPassword] = useState(false);
+  const [password, setPassword] = useState("");
+  const passwordId = useId();
 
   // Skip silently if browser/context doesn't support WebAuthn, or passkey is disabled.
   useEffect(() => {
@@ -28,16 +34,19 @@ export function PasskeySetupPage() {
     return null;
   }
 
-  async function handleRegister() {
+  async function handleRegister(e?: React.FormEvent) {
+    e?.preventDefault();
     setError("");
     setLoading(true);
     try {
-      await registerPasskey("This device");
+      await registerPasskey(guessDeviceName(), askPassword ? password : undefined);
       setDone(true);
       // Short delay so the user sees the success state, then go to app.
       setTimeout(() => skipPasskeySetup(), 1200);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Passkey registration failed");
+      if (err instanceof PasswordRequiredError && !askPassword) setAskPassword(true);
+      else if (err instanceof Error && err.name === "NotAllowedError") setError("");
+      else setError(err instanceof Error ? err.message : "Passkey registration failed");
     } finally {
       setLoading(false);
     }
@@ -57,10 +66,29 @@ export function PasskeySetupPage() {
             Use your fingerprint, face, or device PIN to sign in instantly — no password needed next time.
           </p>
 
+          {/* A form, so Enter in the password field sets up the passkey. Skip stays outside it. */}
+          <form onSubmit={e => void handleRegister(e)}>
+          {askPassword && (
+            <div className="mb-4">
+              <label htmlFor={passwordId} className="block text-sm text-gray-400 mb-1">Your password</label>
+              <p id={`${passwordId}-hint`} className="text-xs text-gray-500 mb-1.5">Asked again before adding a way to sign in.</p>
+              <input
+                id={passwordId}
+                type="password"
+                value={password}
+                onChange={e => setPassword(e.currentTarget.value)}
+                autoComplete="current-password"
+                aria-describedby={`${passwordId}-hint`}
+                required
+                autoFocus
+                className="w-full bg-gray-800 border border-gray-700 text-white rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-amber-500 focus:border-transparent"
+              />
+            </div>
+          )}
+
           <button
-            type="button"
-            onClick={handleRegister}
-            disabled={loading}
+            type="submit"
+            disabled={loading || (askPassword && !password)}
             className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-black text-sm font-semibold transition-colors disabled:opacity-50 mb-3"
           >
             {loading ? (
@@ -70,6 +98,7 @@ export function PasskeySetupPage() {
             )}
             {loading ? "Waiting for authenticator…" : "Set up passkey"}
           </button>
+          </form>
 
           <button
             type="button"

@@ -1,6 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Loader2, KeyRound, KeySquare, LogOut, CheckCircle2, UserRound, ShieldCheck, Container, type LucideIcon } from "lucide-react";
-import { browserSupportsWebAuthn } from "@simplewebauthn/browser";
+import { Loader2, KeySquare, LogOut, UserRound, ShieldCheck, Container, type LucideIcon } from "lucide-react";
 import { TopBar } from "./home/TopBar";
 import { Pane } from "./account/Pane";
 import { Section } from "./account/Section";
@@ -8,13 +7,14 @@ import { AvatarEditor } from "./account/AvatarEditor";
 import { ApiKeysSection } from "./account/ApiKeysSection";
 import { ChangePasswordForm } from "./account/ChangePasswordForm";
 import { DockerHubForm } from "./account/DockerHubForm";
+import { PasskeysSection } from "./account/PasskeysSection";
+import { TwoFactorSection } from "./account/TwoFactorSection";
 import { Avatar } from "../components/Avatar";
 import { CARD, LABEL, QUIET_BUTTON, TARGET } from "./account/styles";
 import { signOut } from "../lib/sign-out";
 import { useRouter } from "../router";
 import { useAuthStore } from "../stores/authStore";
 import { useStacksStore } from "../stores/stacksStore";
-import { useToastStore } from "../stores/toastStore";
 
 /** The Account screen's pages, in sidebar order. Each lives at `/account/<id>`. */
 const PAGES = [
@@ -63,57 +63,6 @@ function PasswordCard({ onChanged }: { onChanged: () => void }) {
           Change password
         </button>
       )}
-    </Section>
-  );
-}
-
-/**
- * Passkey status, and Add passkey when the user has none yet, the browser supports
- * WebAuthn and the server has passkey sign-in enabled.
- */
-function PasskeyCard() {
-  const hasPasskey      = useAuthStore(s => s.hasPasskey);
-  const passkeyEnabled  = useAuthStore(s => s.loginMethods.passkey);
-  const registerPasskey = useAuthStore(s => s.registerPasskey);
-  const [busy, setBusy] = useState(false);
-  const supported = browserSupportsWebAuthn();
-
-  const add = async () => {
-    setBusy(true);
-    try {
-      await registerPasskey("This device");
-      useToastStore.getState().push("Passkey added", "success");
-    } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      useToastStore.getState().push(`Failed to add passkey: ${message}`, "error");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const status =
-    !passkeyEnabled       ? "Passkey sign-in is turned off on this server."
-    : hasPasskey === true ? <span className="inline-flex items-center gap-1.5 text-green-400"><CheckCircle2 size={13} aria-hidden="true" /> A passkey is registered.</span>
-    : hasPasskey === null ? "Unknown."
-    : !supported          ? "No passkey yet. This browser does not support passkeys."
-    : "No passkey yet.";
-
-  return (
-    <Section title="Passkey" description="Sign in with your fingerprint, face or security key instead of a password.">
-      <div className="flex items-center gap-3 flex-wrap">
-        <p className="flex-1 min-w-40 text-xs text-gray-400">{status}</p>
-        {hasPasskey === false && supported && passkeyEnabled && (
-          <button
-            type="button"
-            onClick={() => void add()}
-            disabled={busy}
-            className={`inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs text-amber-300 bg-amber-500/10 border border-amber-500/25 hover:bg-amber-500/20 transition-colors disabled:opacity-50 ${TARGET}`}
-          >
-            {busy ? <Loader2 size={12} className="animate-spin" /> : <KeyRound size={12} />}
-            Add passkey
-          </button>
-        )}
-      </div>
     </Section>
   );
 }
@@ -240,7 +189,8 @@ export function AccountPage({ onNavigate }: { onNavigate: (path: string) => void
             <Pane title="Security" description="How you sign in to anpan-os." hidden={current !== "security"}>
               <div className="grid gap-4 items-start grid-cols-[repeat(auto-fit,minmax(min(100%,24rem),1fr))]">
                 <PasswordCard onChanged={() => setKeysGeneration(g => g + 1)} />
-                <PasskeyCard />
+                <TwoFactorSection />
+                <PasskeysSection />
               </div>
             </Pane>
           )}

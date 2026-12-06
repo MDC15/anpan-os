@@ -17,6 +17,7 @@ import { backupsPlugin }    from "./plugins/routeBackups";
 import { mcpPlugin }        from "./plugins/routeMcp";
 import { apiKeysPlugin }    from "./plugins/routeApiKeys";
 import { terminalPlugin }   from "./plugins/routeTerminal";
+import { twoFactorPlugin }  from "./plugins/routeTwoFactor";
 import { INSTANCE_ID }      from "./lib/instance";
 import { openapiPlugin }    from "./plugins/openapi";
 
@@ -95,6 +96,7 @@ export function createApp(jwtSecret: string) {
     })
     .use(authPlugin(jwtSecret))
     .use(passkeyPlugin(jwtSecret))
+    .use(twoFactorPlugin(jwtSecret))
     .use(apiPlugin(jwtSecret))
     .use(dockerPlugin(jwtSecret))
     .use(composePlugin(jwtSecret))

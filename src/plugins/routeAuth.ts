@@ -12,6 +12,8 @@ import { forgetApiKeyUse } from "../lib/api-key-auth";
 import { LoginThrottle } from "../lib/login-throttle";
 import { SignInLimiter } from "../lib/sign-in-limiter";
 import { terminals } from "../lib/terminals";
+import { twoFactorSignIns } from "../lib/two-factor-signin";
+import { TwoFactorStore } from "../stores/two-factor-store";
 import { originGuard } from "./originGuard";
 import { bearerCredential } from "../lib/api-key-auth";
 import {
@@ -159,7 +161,9 @@ function checkCredentials(
  * Routes:
  *   GET  /api/auth/status  — { initialized, authenticated }
  *   POST /api/auth/setup   — create admin (only when no users exist)
- *   POST /api/auth/login   — verify credentials, set JWT session cookie
+ *   POST /api/auth/login   — verify credentials, set JWT session cookie, or with two-factor
+ *                            sign-in on, answer { twoFactor, ticket } for /login/2fa
+ *   POST /api/auth/login/2fa — the code for that ticket, then the session cookie
  *   POST /api/auth/logout  — end this browser's session and clear its cookie
  */
 /**
@@ -268,6 +272,11 @@ export function authPlugin(jwtSecret: string) {
           }
 
           signInLimiter.succeed(attempt.ticket);
+          // The password was right. With two-factor sign-in on, it buys a ticket for the
+          // code, not a session.
+          if (await TwoFactorStore.isEnabled(user.id)) {
+            return { twoFactor: true as const, ticket: twoFactorSignIns.start(user.id, user.tokenVersion ?? 0) };
+          }
           await issueSession(jwtCtx, anpan_session, user, request);
           return { ok: true, username: user.username, avatarUrl: avatarUrlOf(user) };
         } finally {
@@ -278,6 +287,67 @@ export function authPlugin(jwtSecret: string) {
         body: t.Object({
           username: usernameField,
           password: passwordField,
+        }),
+      },
+    )
+
+    // The code from the authenticator app, or a recovery code, after a right password.
+    .post(
+      "/login/2fa",
+      async ({ body, jwt: jwtCtx, cookie: { anpan_session }, set, request }) => {
+        const held = twoFactorSignIns.use(body.ticket);
+        if (held === null) {
+          set.status = 401;
+          return { error: "This sign-in has expired — enter your password again" };
+        }
+        const { userId } = held;
+        const key = `2fa|${userId}`;
+        const wait = twoFactorSignIns.throttle.acquire(key);
+        if (wait > 0) return tooManyAttempts(set, wait);
+        try {
+          const user = await UserStore.findById(userId);
+          // The password it was given for has been changed since: start again with the new one.
+          if (user && (user.tokenVersion ?? 0) !== held.tokenVersion) {
+            twoFactorSignIns.finish(body.ticket);
+            set.status = 401;
+            return { error: "This sign-in has expired — enter your password again" };
+          }
+          if (!user) { set.status = 401; return { error: "That code is not right" }; }
+          // A ticket whose code was right already, and whose session could not be made, is
+          // finished without using up another code.
+          if (!held.verified) {
+            if (!twoFactorSignIns.spendTry(body.ticket)) {
+              set.status = 401;
+              return { error: "This sign-in has expired — enter your password again" };
+            }
+            if (!TwoFactorStore.verify(userId, body.code)) {
+              twoFactorSignIns.throttle.recordFailure(key);
+              set.status = 401;
+              return { error: "That code is not right" };
+            }
+            twoFactorSignIns.throttle.recordSuccess(key);
+            twoFactorSignIns.verified(body.ticket);
+          }
+          if (!twoFactorSignIns.claim(body.ticket)) {
+            set.status = 401;
+            return { error: "This sign-in has already been completed" };
+          }
+          try {
+            await issueSession(jwtCtx, anpan_session, user, request);
+          } catch (e) {
+            twoFactorSignIns.unclaim(body.ticket);
+            throw e;
+          }
+          twoFactorSignIns.finish(body.ticket);
+          return { ok: true, username: user.username, avatarUrl: avatarUrlOf(user) };
+        } finally {
+          twoFactorSignIns.throttle.release(key);
+        }
+      },
+      {
+        body: t.Object({
+          ticket: t.String({ maxLength: 128 }),
+          code:   t.String({ minLength: 1, maxLength: 64 }),
         }),
       },
     )
