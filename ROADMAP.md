@@ -1,5 +1,17 @@
 # Roadmap
 
+## v0.16.2 — 2026-12-11
+
+The API keys page shows the keys, with creating one and the how-to in their own dialogs.
+
+### Bug fixes
+- **API keys keeps to its list.** Create key opens the form in a dialog, and How to use? opens the curl, OpenAPI and MCP examples in another. A new key's token still shows on the page, once, until you say you have saved it
+- **Form dialogs stay open on a click outside them.** Creating a key, choosing a folder, ports, deleting a stack, migrating from CasaOS and the Files settings close only with Cancel, ✕ or Escape, so a stray click no longer throws away what you typed
+- **Tab stays inside the two API key dialogs**, and each example in How to use? can be reached with Tab and scrolled with the arrow keys
+- **The API keys page fits a phone.** Once a key existed, the page was wider than the screen, and the buttons at the top ran off its edge
+
+---
+
 ## v0.16.1 — 2026-12-06
 
 The Security page reads top to bottom on a wide screen.
