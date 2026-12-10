@@ -12,7 +12,10 @@ interface DialogProps {
   size?: "md" | "lg" | "xl" | "2xl";
   /** Optional minimum height for the dialog panel, e.g. "600px" */
   minHeight?: string;
-  /** When true, clicking the backdrop does not close the dialog. */
+  /**
+   * When true, clicking the backdrop does not close the dialog. Set it on every dialog with a
+   * form or anything typed or chosen in it: a click that misses the panel loses all of that.
+   */
   disableBackdropClose?: boolean;
   /**
    * Keep the keyboard focus inside: Tab and Shift+Tab wrap at its ends, and focus that lands

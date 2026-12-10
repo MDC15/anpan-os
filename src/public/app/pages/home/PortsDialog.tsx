@@ -128,6 +128,7 @@ export function PortsDialog({ open, onClose }: { open: boolean; onClose: () => v
       open={open}
       title="Port Scanner"
       onClose={onClose}
+      disableBackdropClose
       size="2xl"
       footer={
         <button onClick={onClose} className="px-4 py-2 text-sm text-gray-400 hover:text-white transition-colors">
