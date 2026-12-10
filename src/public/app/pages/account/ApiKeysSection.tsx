@@ -162,7 +162,13 @@ function KeyRow({ k, confirming, busy, anyBusy, onAsk, onCancel, onRevoke }: {
  * button, faded in and out with opacity (never display:none, which would keep it from
  * being announced).
  */
-function NewKeyPanel({ name, token, onDone }: { name: string; token: string; onDone: () => void }) {
+function NewKeyPanel({ name, token, takeFocus, onDone }: {
+  name: string;
+  token: string;
+  /** The create dialog was still open, waiting for it: the key takes the focus it held. */
+  takeFocus: boolean;
+  onDone: () => void;
+}) {
   const inputRef = useRef<HTMLInputElement>(null);
   const fieldId = useId();
   const noteId = useId();
@@ -223,9 +229,9 @@ function NewKeyPanel({ name, token, onDone }: { name: string; token: string; onD
             spellCheck={false}
             autoComplete="off"
             aria-describedby={noteId}
-            // It appears as the create dialog closes, which held the focus: the new key is
-            // where the user goes next.
-            autoFocus
+            // Only when it replaces the open create dialog, which held the focus. Cancelled
+            // meanwhile, the user is elsewhere, and is left there.
+            autoFocus={takeFocus}
             onFocus={e => e.currentTarget.select()}
             className={`${INPUT} font-mono text-xs flex-1 min-w-0 basis-64`}
           />
@@ -263,9 +269,13 @@ export function ApiKeysSection({ hidden }: { hidden: boolean }) {
   const [expiry,   setExpiry]   = useState("90");
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState("");
-  const [created,  setCreated]  = useState<{ name: string; token: string } | null>(null);
+  const [created,  setCreated]  = useState<{ name: string; token: string; takeFocus: boolean } | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [usageOpen,  setUsageOpen]  = useState(false);
+  // Whether the create dialog is on screen now, for a create that answers after a Cancel or
+  // after leaving this page: read when the answer comes, not when the request went out.
+  const createShownRef = useRef(false);
+  createShownRef.current = createOpen && !hidden;
 
   // Creating before the first load finished would invalidate that load and leave the list
   // showing only the new key.
@@ -323,9 +333,12 @@ export function ApiKeysSection({ hidden }: { hidden: boolean }) {
       const expiresInDays = EXPIRY_OPTIONS.find(o => o.value === expiry)?.days ?? null;
       const { data, error } = await api.api["api-keys"].post({ name: trimmedName, scope, expiresInDays, password });
       if (error) {
-        setCreateError((error.value as { error?: string })?.error ?? (error.status === 409
+        const message = (error.value as { error?: string })?.error ?? (error.status === 409
           ? `You already have ${MAX_KEYS} keys. Revoke one first.`
-          : "Could not create the key"));
+          : "Could not create the key");
+        // In the dialog when it is there to show it; otherwise where it will be seen.
+        if (createShownRef.current) setCreateError(message);
+        else useToastStore.getState().push(message, "error");
         return;
       }
       const result = data as { key: string; apiKey: ApiKey } | null;
@@ -334,12 +347,14 @@ export function ApiKeysSection({ hidden }: { hidden: boolean }) {
       ++requestIdRef.current;
       setLoading(false);
       setKeys(prev => [result.apiKey, ...prev.filter(k => k.id !== result.apiKey.id)]);
-      setCreated({ name: result.apiKey.name, token: result.key });
+      setCreated({ name: result.apiKey.name, token: result.key, takeFocus: createShownRef.current });
       setName("");
       setPassword("");
       setCreateOpen(false);
     } catch (e) {
-      setCreateError(e instanceof Error ? e.message : "Could not create the key");
+      const message = e instanceof Error ? e.message : "Could not create the key";
+      if (createShownRef.current) setCreateError(message);
+      else useToastStore.getState().push(message, "error");
     } finally {
       setCreating(false);
     }
@@ -415,7 +430,7 @@ export function ApiKeysSection({ hidden }: { hidden: boolean }) {
         </div>
 
         {created && (
-          <NewKeyPanel name={created.name} token={created.token} onDone={() => setCreated(null)} />
+          <NewKeyPanel name={created.name} token={created.token} takeFocus={created.takeFocus} onDone={() => setCreated(null)} />
         )}
 
         {/* ── Existing keys ─────────────────────────────────────────── */}
@@ -470,11 +485,15 @@ export function ApiKeysSection({ hidden }: { hidden: boolean }) {
 
       {/* ── Create ──────────────────────────────────────────────────── */}
       {/* A stray click outside does not close it: the form holds a typed password. */}
+      {/* Shown only while this page is: the page stays mounted when another Account page is
+          opened, and a hidden dialog must not answer Escape there. Coming back finds it
+          open again with what was typed. */}
       <Dialog
-        open={createOpen}
+        open={createOpen && !hidden}
         title="Create an API key"
         onClose={closeCreate}
         disableBackdropClose
+        trapFocus
         footer={
           <>
             <button type="button" onClick={closeCreate} className={QUIET_BUTTON}>Cancel</button>
@@ -565,10 +584,11 @@ export function ApiKeysSection({ hidden }: { hidden: boolean }) {
 
       {/* ── How to use ──────────────────────────────────────────────── */}
       <Dialog
-        open={usageOpen}
+        open={usageOpen && !hidden}
         title="Using an API key"
         onClose={() => setUsageOpen(false)}
         size="lg"
+        trapFocus
       >
         <div className="space-y-2 min-w-0">
           <h3 className="text-xs font-semibold text-gray-300">From a script</h3>
