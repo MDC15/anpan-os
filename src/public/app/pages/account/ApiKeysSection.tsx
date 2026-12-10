@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useId } from "react";
-import { Loader2, Trash2, AlertTriangle, Plus, RefreshCw } from "lucide-react";
+import { Loader2, Trash2, AlertTriangle, Plus, RefreshCw, HelpCircle } from "lucide-react";
+import { Dialog } from "../../components/Dialog";
 import { Pane } from "./Pane";
 import { InlineConfirm } from "./InlineConfirm";
 import { CARD, INPUT, LABEL, PRIMARY_BUTTON, QUIET_BUTTON, TARGET } from "./styles";
@@ -10,10 +11,12 @@ import { useToastStore } from "../../stores/toastStore";
  * Manage API keys: personal tokens that let scripts and other tools call the anpan-os API
  * with `Authorization: Bearer <key>` instead of the browser session.
  *
- * The full token is returned by the server exactly once, on creation. It lives only in this
- * component's state: it stays on screen until the user dismisses it, and is discarded when
- * the user leaves the Account page, so coming back never shows it again. Everything here
- * is inline in the card, never in a dialog a stray click or Escape could close.
+ * The page holds the list. Creating a key and the notes on using one open in dialogs, so
+ * the page stays a list. The full token is returned by the server exactly once, on
+ * creation, and is the exception: it is shown on the page, never in a dialog a stray click
+ * or Escape could close. It lives only in this component's state: it stays on screen until
+ * the user dismisses it, and is discarded when the user leaves the Account page, so coming
+ * back never shows it again.
  */
 
 type Scope = "read" | "operate" | "full";
@@ -220,6 +223,9 @@ function NewKeyPanel({ name, token, onDone }: { name: string; token: string; onD
             spellCheck={false}
             autoComplete="off"
             aria-describedby={noteId}
+            // It appears as the create dialog closes, which held the focus: the new key is
+            // where the user goes next.
+            autoFocus
             onFocus={e => e.currentTarget.select()}
             className={`${INPUT} font-mono text-xs flex-1 min-w-0 basis-64`}
           />
@@ -258,6 +264,8 @@ export function ApiKeysSection({ hidden }: { hidden: boolean }) {
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState("");
   const [created,  setCreated]  = useState<{ name: string; token: string } | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [usageOpen,  setUsageOpen]  = useState(false);
 
   // Creating before the first load finished would invalidate that load and leave the list
   // showing only the new key.
@@ -329,6 +337,7 @@ export function ApiKeysSection({ hidden }: { hidden: boolean }) {
       setCreated({ name: result.apiKey.name, token: result.key });
       setName("");
       setPassword("");
+      setCreateOpen(false);
     } catch (e) {
       setCreateError(e instanceof Error ? e.message : "Could not create the key");
     } finally {
@@ -360,24 +369,40 @@ export function ApiKeysSection({ hidden }: { hidden: boolean }) {
   const origin = window.location.origin;
   const th = "px-3 py-2 text-[10px] font-semibold text-gray-500 uppercase tracking-widest whitespace-nowrap";
 
-  const refresh = (
-    <button
-      type="button"
-      onClick={() => void load()}
-      disabled={loading}
-      aria-label="Refresh API keys"
-      className={QUIET_BUTTON}
-    >
-      <RefreshCw size={12} className={loading ? "animate-spin" : ""} />
-      Refresh
-    </button>
+  /** Closing keeps the name, scope and expiry for next time, never the password. */
+  const closeCreate = () => { setCreateOpen(false); setPassword(""); setCreateError(""); };
+
+  const actions = (
+    <>
+      <button type="button" onClick={() => setUsageOpen(true)} className={QUIET_BUTTON}>
+        <HelpCircle size={12} aria-hidden="true" />
+        How to use?
+      </button>
+      <button
+        type="button"
+        onClick={() => void load()}
+        disabled={loading}
+        aria-label="Refresh API keys"
+        className={QUIET_BUTTON}
+      >
+        <RefreshCw size={12} aria-hidden="true" className={loading ? "animate-spin" : ""} />
+        Refresh
+      </button>
+      {/* Not before the list has loaded: a create then would leave the list with only the new key. */}
+      <button type="button" onClick={() => { setCreateError(""); setCreateOpen(true); }} disabled={!loadedOnce} className={PRIMARY_BUTTON}>
+        <Plus size={12} aria-hidden="true" />
+        Create key
+      </button>
+    </>
   );
+
+  const pre = "text-[11px] font-mono text-gray-300 bg-gray-950 border border-gray-800 rounded-lg px-3 py-2 overflow-x-auto whitespace-pre";
 
   return (
     <Pane
       title="API keys"
       description="Keys let scripts and other tools call the anpan-os API as you, limited to the key's scope. Revoke a key as soon as it is no longer needed or may have leaked."
-      actions={refresh}
+      actions={actions}
       hidden={hidden}
     >
       <div className={`${CARD} space-y-5`}>
@@ -400,13 +425,16 @@ export function ApiKeysSection({ hidden }: { hidden: boolean }) {
               {loadError}
             </div>
           )}
-          <div className="bg-gray-950 border border-gray-800 rounded-xl overflow-x-auto">
+          {/* relative: the hidden "Actions" header label is absolutely positioned, and without
+              a positioned ancestor here it escapes this scroll box at the table's far end,
+              widening a phone's whole page (and every dialog on it) to the table's width. */}
+          <div className="relative bg-gray-950 border border-gray-800 rounded-xl overflow-x-auto">
             {loading && keys.length === 0 ? (
               <p className="flex items-center gap-2 px-4 py-6 text-xs text-gray-600">
                 <Loader2 size={13} className="animate-spin" /> Loading…
               </p>
             ) : keys.length === 0 ? (
-              <p className="px-4 py-6 text-xs text-gray-500">{loadError ? "Use Refresh to try again." : "No API keys yet."}</p>
+              <p className="px-4 py-6 text-xs text-gray-500">{loadError ? "Use Refresh to try again." : "No API keys yet. Create one to get started."}</p>
             ) : (
               <table className="w-full min-w-[44rem] text-left border-collapse">
                 <caption className="sr-only">Your API keys ({keys.length})</caption>
@@ -438,140 +466,144 @@ export function ApiKeysSection({ hidden }: { hidden: boolean }) {
             )}
           </div>
         </div>
+      </div>
 
-        <div className="grid gap-5 grid-cols-[repeat(auto-fit,minmax(min(100%,24rem),1fr))]">
-          {/* ── Create ──────────────────────────────────────────────── */}
-          <form
-            aria-labelledby={`${id}-create`}
-            className="space-y-4"
-            onSubmit={e => { e.preventDefault(); void create(); }}
-          >
-            <h3 id={`${id}-create`} className="text-xs font-semibold text-gray-300">Create a key</h3>
+      {/* ── Create ──────────────────────────────────────────────────── */}
+      {/* A stray click outside does not close it: the form holds a typed password. */}
+      <Dialog
+        open={createOpen}
+        title="Create an API key"
+        onClose={closeCreate}
+        disableBackdropClose
+        footer={
+          <>
+            <button type="button" onClick={closeCreate} className={QUIET_BUTTON}>Cancel</button>
+            <button type="submit" form={`${id}-create`} disabled={!canCreate} className={PRIMARY_BUTTON}>
+              {creating ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : <Plus size={13} aria-hidden="true" />}
+              Create key
+            </button>
+          </>
+        }
+      >
+        <form id={`${id}-create`} className="space-y-4" onSubmit={e => { e.preventDefault(); void create(); }}>
+          <div>
+            <label htmlFor={`${id}-name`} className={LABEL}>Name</label>
+            <input
+              id={`${id}-name`}
+              type="text"
+              value={name}
+              onChange={e => setName(e.target.value)}
+              maxLength={NAME_MAX}
+              placeholder="e.g. home-assistant, backup script"
+              autoComplete="off"
+              autoFocus
+              className={INPUT}
+            />
+          </div>
 
-            <div>
-              <label htmlFor={`${id}-name`} className={LABEL}>Name</label>
-              <input
-                id={`${id}-name`}
-                type="text"
-                value={name}
-                onChange={e => setName(e.target.value)}
-                maxLength={NAME_MAX}
-                placeholder="e.g. home-assistant, backup script"
-                autoComplete="off"
-                className={INPUT}
-              />
-            </div>
-
-            <fieldset>
-              <legend className={LABEL}>Scope</legend>
-              <div className="space-y-1.5">
-                {SCOPES.map(s => (
-                  <label
-                    key={s.value}
-                    className={`flex items-start gap-2.5 px-3 py-2 rounded-lg border cursor-pointer transition-colors ${
-                      scope === s.value ? "border-blue-500/60 bg-blue-500/5" : "border-gray-800 hover:border-gray-700"
-                    }`}
-                  >
-                    <input
-                      type="radio"
-                      name={`${id}-scope`}
-                      value={s.value}
-                      checked={scope === s.value}
-                      onChange={() => setScope(s.value)}
-                      className={`mt-0.5 accent-blue-500 ${TARGET} pointer-coarse:mt-0`}
-                    />
-                    <span className="min-w-0">
-                      <span className="block text-sm text-gray-200">{s.label}</span>
-                      <span className="block text-[11px] text-gray-500 leading-snug">{s.description}</span>
-                    </span>
-                  </label>
-                ))}
-              </div>
-            </fieldset>
-
-            <div>
-              <label htmlFor={`${id}-password`} className={LABEL}>Your current password</label>
-              <input
-                id={`${id}-password`}
-                type="password"
-                value={password}
-                onChange={e => setPassword(e.target.value)}
-                autoComplete="current-password"
-                aria-describedby={`${id}-password-note`}
-                className={INPUT}
-              />
-              <p id={`${id}-password-note`} className="mt-1 text-[11px] text-gray-500">
-                Asked every time, because a key keeps working after you sign out. Changing your password revokes every key.
-              </p>
-            </div>
-
-            <div className="flex items-end gap-3 flex-wrap">
-              <div className="w-40">
-                <label htmlFor={`${id}-expiry`} className={LABEL}>Expires after</label>
-                <select
-                  id={`${id}-expiry`}
-                  value={expiry}
-                  onChange={e => setExpiry(e.target.value)}
-                  className={INPUT}
+          <fieldset>
+            <legend className={LABEL}>Scope</legend>
+            <div className="space-y-1.5">
+              {SCOPES.map(s => (
+                <label
+                  key={s.value}
+                  className={`flex items-start gap-2.5 px-3 py-2 rounded-lg border cursor-pointer transition-colors ${
+                    scope === s.value ? "border-blue-500/60 bg-blue-500/5" : "border-gray-800 hover:border-gray-700"
+                  }`}
                 >
-                  {EXPIRY_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
-                </select>
-              </div>
-              <div className="flex-1" />
-              <button type="submit" disabled={!canCreate} className={`${PRIMARY_BUTTON} py-2 text-sm`}>
-                {creating ? <Loader2 size={13} className="animate-spin" /> : <Plus size={13} />}
-                Create key
-              </button>
+                  <input
+                    type="radio"
+                    name={`${id}-scope`}
+                    value={s.value}
+                    checked={scope === s.value}
+                    onChange={() => setScope(s.value)}
+                    className={`mt-0.5 accent-blue-500 ${TARGET} pointer-coarse:mt-0`}
+                  />
+                  <span className="min-w-0">
+                    <span className="block text-sm text-gray-200">{s.label}</span>
+                    <span className="block text-[11px] text-gray-500 leading-snug">{s.description}</span>
+                  </span>
+                </label>
+              ))}
             </div>
+          </fieldset>
 
-            {created && (
-              <p className="text-[11px] text-gray-500">Dismiss the new key above before creating another.</p>
-            )}
-            {atCap && (
-              <p className="text-[11px] text-gray-500">You have {MAX_KEYS} keys, the maximum. Revoke one to create another.</p>
-            )}
-            {createError && (
-              <p role="alert" className="text-red-400 text-sm bg-red-500/10 border border-red-500/20 rounded-lg px-3 py-2">{createError}</p>
-            )}
-          </form>
+          <div className="w-40">
+            <label htmlFor={`${id}-expiry`} className={LABEL}>Expires after</label>
+            <select id={`${id}-expiry`} value={expiry} onChange={e => setExpiry(e.target.value)} className={INPUT}>
+              {EXPIRY_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+            </select>
+          </div>
 
-          {/* ── Usage ───────────────────────────────────────────────── */}
-          <div className="space-y-2 min-w-0">
-            <h3 className="text-xs font-semibold text-gray-300">Using a key</h3>
-            <p className="text-[11px] text-gray-500">Send it as a bearer token:</p>
-            <pre className="text-[11px] font-mono text-gray-300 bg-gray-950 border border-gray-800 rounded-lg px-3 py-2 overflow-x-auto whitespace-pre">
-              {`curl -H "Authorization: Bearer $ANPAN_API_KEY" \\\n  ${origin}/api/docker/stacks`}
-            </pre>
-            <p className="text-[11px] text-gray-500">
-              The full API is described at{" "}
-              <a href="/api/openapi.json" target="_blank" rel="noopener noreferrer" className="font-mono text-blue-400 hover:text-blue-300 underline">
-                /api/openapi.json
-              </a>.
-            </p>
-
-            {/* ── MCP ─────────────────────────────────────────────────── */}
-            <h3 className="text-xs font-semibold text-gray-300 pt-3">Connecting an AI agent (MCP)</h3>
-            <p className="text-[11px] text-gray-500">
-              Agents get tools to list, install, update, start, stop and remove apps, at{" "}
-              <code className="font-mono text-gray-400">/api/mcp</code>. Which tools a key gets follows its scope. In Claude Code:
-            </p>
-            <pre className="text-[11px] font-mono text-gray-300 bg-gray-950 border border-gray-800 rounded-lg px-3 py-2 overflow-x-auto whitespace-pre">
-              {`claude mcp add --transport http anpan ${origin}/api/mcp \\\n  --header "Authorization: Bearer $ANPAN_API_KEY"`}
-            </pre>
-            <p className="text-[11px] text-gray-500">
-              Or in a project's <code className="font-mono text-gray-400">.mcp.json</code>, with the key kept in an environment variable:
-            </p>
-            <pre className="text-[11px] font-mono text-gray-300 bg-gray-950 border border-gray-800 rounded-lg px-3 py-2 overflow-x-auto whitespace-pre">
-              {`{\n  "mcpServers": {\n    "anpan": {\n      "type": "http",\n      "url": "${origin}/api/mcp",\n      "headers": { "Authorization": "Bearer \${ANPAN_API_KEY}" }\n    }\n  }\n}`}
-            </pre>
-            <p className="text-[11px] text-gray-500 leading-relaxed">
-              Claude Desktop's custom connectors connect from Anthropic's cloud, which cannot reach a LAN address.
-              On the same network, a local bridge such as the third-party{" "}
-              <code className="font-mono text-gray-400">mcp-remote</code> connects it here with the same header.
+          <div>
+            <label htmlFor={`${id}-password`} className={LABEL}>Your current password</label>
+            <input
+              id={`${id}-password`}
+              type="password"
+              value={password}
+              onChange={e => setPassword(e.target.value)}
+              autoComplete="current-password"
+              aria-describedby={`${id}-password-note`}
+              className={INPUT}
+            />
+            <p id={`${id}-password-note`} className="mt-1 text-[11px] text-gray-500">
+              Asked every time, because a key keeps working after you sign out. Changing your password revokes every key.
             </p>
           </div>
+
+          {created && (
+            <p className="text-[11px] text-gray-500">Dismiss the new key on the page with “Done — I've saved it” before creating another.</p>
+          )}
+          {atCap && (
+            <p className="text-[11px] text-gray-500">You have {MAX_KEYS} keys, the maximum. Revoke one to create another.</p>
+          )}
+          {createError && (
+            <p role="alert" className="text-red-400 text-sm bg-red-500/10 border border-red-500/20 rounded-lg px-3 py-2">{createError}</p>
+          )}
+        </form>
+      </Dialog>
+
+      {/* ── How to use ──────────────────────────────────────────────── */}
+      <Dialog
+        open={usageOpen}
+        title="Using an API key"
+        onClose={() => setUsageOpen(false)}
+        size="lg"
+      >
+        <div className="space-y-2 min-w-0">
+          <h3 className="text-xs font-semibold text-gray-300">From a script</h3>
+          <p className="text-[11px] text-gray-500">Send it as a bearer token:</p>
+          <pre className={pre}>
+            {`curl -H "Authorization: Bearer $ANPAN_API_KEY" \\\n  ${origin}/api/docker/stacks`}
+          </pre>
+          <p className="text-[11px] text-gray-500">
+            The full API is described at{" "}
+            <a href="/api/openapi.json" target="_blank" rel="noopener noreferrer" className="font-mono text-blue-400 hover:text-blue-300 underline">
+              /api/openapi.json
+            </a>.
+          </p>
+
+          <h3 className="text-xs font-semibold text-gray-300 pt-3">Connecting an AI agent (MCP)</h3>
+          <p className="text-[11px] text-gray-500">
+            Agents get tools to list, install, update, start, stop and remove apps, at{" "}
+            <code className="font-mono text-gray-400">/api/mcp</code>. Which tools a key gets follows its scope. In Claude Code:
+          </p>
+          <pre className={pre}>
+            {`claude mcp add --transport http anpan ${origin}/api/mcp \\\n  --header "Authorization: Bearer $ANPAN_API_KEY"`}
+          </pre>
+          <p className="text-[11px] text-gray-500">
+            Or in a project's <code className="font-mono text-gray-400">.mcp.json</code>, with the key kept in an environment variable:
+          </p>
+          <pre className={pre}>
+            {`{\n  "mcpServers": {\n    "anpan": {\n      "type": "http",\n      "url": "${origin}/api/mcp",\n      "headers": { "Authorization": "Bearer \${ANPAN_API_KEY}" }\n    }\n  }\n}`}
+          </pre>
+          <p className="text-[11px] text-gray-500 leading-relaxed">
+            Claude Desktop's custom connectors connect from Anthropic's cloud, which cannot reach a LAN address.
+            On the same network, a local bridge such as the third-party{" "}
+            <code className="font-mono text-gray-400">mcp-remote</code> connects it here with the same header.
+          </p>
         </div>
-      </div>
+      </Dialog>
     </Pane>
   );
 }

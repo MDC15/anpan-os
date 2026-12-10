@@ -79,12 +79,15 @@ export function Dialog({ open, title, children, footer, notification, onClose, s
         if (!disableBackdropClose && fromBackdrop && e.target === e.currentTarget) onClose();
       }}
     >
+      {/* min-w-0: a flex item is otherwise at least as wide as its widest line, and a long
+          unbroken one (a command in a <pre>) would push the panel, and its ✕, past the
+          edge of a phone screen. The <pre> scrolls sideways instead. */}
       <div
         ref={panelRef}
         role="dialog"
         aria-labelledby={titleId}
         tabIndex={-1}
-        className={`w-full ${SIZE_CLASS[size]} bg-gray-900 border border-gray-700 rounded-xl shadow-2xl flex flex-col max-h-[90vh] outline-none`}
+        className={`w-full min-w-0 ${SIZE_CLASS[size]} bg-gray-900 border border-gray-700 rounded-xl shadow-2xl flex flex-col max-h-[90vh] outline-none`}
         style={minHeight ? { minHeight } : undefined}
       >
         <div className="flex items-center justify-between px-5 py-4 border-b border-gray-800">
