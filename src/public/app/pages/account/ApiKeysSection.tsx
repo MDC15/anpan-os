@@ -411,7 +411,9 @@ export function ApiKeysSection({ hidden }: { hidden: boolean }) {
     </>
   );
 
-  const pre = "text-[11px] font-mono text-gray-300 bg-gray-950 border border-gray-800 rounded-lg px-3 py-2 overflow-x-auto whitespace-pre";
+  // Each example scrolls sideways, so each is a Tab stop (tabIndex 0) that the arrow keys
+  // scroll: the dialog's focus trap counts only what is marked focusable.
+  const pre = "text-[11px] font-mono text-gray-300 bg-gray-950 border border-gray-800 rounded-lg px-3 py-2 overflow-x-auto whitespace-pre outline-none focus-visible:border-blue-500";
 
   return (
     <Pane
@@ -593,7 +595,7 @@ export function ApiKeysSection({ hidden }: { hidden: boolean }) {
         <div className="space-y-2 min-w-0">
           <h3 className="text-xs font-semibold text-gray-300">From a script</h3>
           <p className="text-[11px] text-gray-500">Send it as a bearer token:</p>
-          <pre className={pre}>
+          <pre tabIndex={0} className={pre}>
             {`curl -H "Authorization: Bearer $ANPAN_API_KEY" \\\n  ${origin}/api/docker/stacks`}
           </pre>
           <p className="text-[11px] text-gray-500">
@@ -608,13 +610,13 @@ export function ApiKeysSection({ hidden }: { hidden: boolean }) {
             Agents get tools to list, install, update, start, stop and remove apps, at{" "}
             <code className="font-mono text-gray-400">/api/mcp</code>. Which tools a key gets follows its scope. In Claude Code:
           </p>
-          <pre className={pre}>
+          <pre tabIndex={0} className={pre}>
             {`claude mcp add --transport http anpan ${origin}/api/mcp \\\n  --header "Authorization: Bearer $ANPAN_API_KEY"`}
           </pre>
           <p className="text-[11px] text-gray-500">
             Or in a project's <code className="font-mono text-gray-400">.mcp.json</code>, with the key kept in an environment variable:
           </p>
-          <pre className={pre}>
+          <pre tabIndex={0} className={pre}>
             {`{\n  "mcpServers": {\n    "anpan": {\n      "type": "http",\n      "url": "${origin}/api/mcp",\n      "headers": { "Authorization": "Bearer \${ANPAN_API_KEY}" }\n    }\n  }\n}`}
           </pre>
           <p className="text-[11px] text-gray-500 leading-relaxed">
