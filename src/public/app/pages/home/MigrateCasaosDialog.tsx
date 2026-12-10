@@ -99,7 +99,7 @@ function MigrateCasaosDialogInner({ stack, onClose, onDone }: {
   // ─── Body ─────────────────────────────────────────────────────────────────────
 
   return (
-    <Dialog open title={`Migrate — ${title}`} onClose={onClose} size="lg" footer={footer}>
+    <Dialog open title={`Migrate — ${title}`} onClose={onClose} disableBackdropClose size="lg" footer={footer}>
       <div className="space-y-4">
         {jobId ? (
           <JobView

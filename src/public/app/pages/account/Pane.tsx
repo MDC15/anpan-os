@@ -23,7 +23,8 @@ export function Pane({ title, description, actions, hidden, children }: {
           <h1 id={headingId} className="text-lg font-semibold text-white">{title}</h1>
           {description && <p className="text-xs text-gray-500 mt-1 leading-relaxed max-w-prose">{description}</p>}
         </div>
-        {actions && <div className="flex items-center gap-2 shrink-0">{actions}</div>}
+        {/* Wraps rather than run past a narrow screen's edge. */}
+        {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
       </div>
       {children}
     </section>

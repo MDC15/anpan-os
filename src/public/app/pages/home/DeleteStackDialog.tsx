@@ -78,6 +78,7 @@ function DeleteStackDialogInner({ stack, onClose, onDeleted }: {
       open
       title={`Delete "${title}"`}
       onClose={onClose}
+      disableBackdropClose
       size="md"
       footer={
         <>

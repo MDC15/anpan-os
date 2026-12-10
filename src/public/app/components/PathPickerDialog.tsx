@@ -88,6 +88,7 @@ export function PathPickerDialog({
       open={open}
       title={title}
       onClose={onClose}
+      disableBackdropClose
       size="md"
       minHeight="480px"
       footer={

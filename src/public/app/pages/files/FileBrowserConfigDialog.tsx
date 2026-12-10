@@ -68,7 +68,7 @@ export function FileBrowserConfigDialog({ open, onClose }: Props) {
   );
 
   return (
-    <Dialog open={open} title="File Browser Settings" onClose={onClose} footer={footer} size="md">
+    <Dialog open={open} title="File Browser Settings" onClose={onClose} disableBackdropClose footer={footer} size="md">
       <div className="space-y-6">
 
         {/* ── Section 1: Start Path ──────────────────────────────────── */}

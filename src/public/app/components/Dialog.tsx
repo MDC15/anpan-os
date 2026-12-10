@@ -12,9 +12,21 @@ interface DialogProps {
   size?: "md" | "lg" | "xl" | "2xl";
   /** Optional minimum height for the dialog panel, e.g. "600px" */
   minHeight?: string;
-  /** When true, clicking the backdrop does not close the dialog. */
+  /**
+   * When true, clicking the backdrop does not close the dialog. Set it on every dialog with a
+   * form or anything typed or chosen in it: a click that misses the panel loses all of that.
+   */
   disableBackdropClose?: boolean;
+  /**
+   * Keep the keyboard focus inside: Tab and Shift+Tab wrap at its ends, and focus that lands
+   * behind it is brought back. For a dialog that never opens a second one beside itself,
+   * where two of these would fight over the focus.
+   */
+  trapFocus?: boolean;
 }
+
+/** What Tab can reach inside an element. */
+const TABBABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 const SIZE_CLASS: Record<NonNullable<DialogProps["size"]>, string> = {
   md:  "max-w-lg",
@@ -23,7 +35,7 @@ const SIZE_CLASS: Record<NonNullable<DialogProps["size"]>, string> = {
   "2xl": "max-w-7xl",
 };
 
-export function Dialog({ open, title, children, footer, notification, onClose, size = "md", minHeight, disableBackdropClose = false }: DialogProps) {
+export function Dialog({ open, title, children, footer, notification, onClose, size = "md", minHeight, disableBackdropClose = false, trapFocus = false }: DialogProps) {
   const titleId = useId();
   // Whether the current press started on the backdrop itself. A click is dispatched to the
   // nearest common ancestor of press and release, so selecting text in a field and letting
@@ -60,6 +72,28 @@ export function Dialog({ open, title, children, footer, notification, onClose, s
     };
   }, [open]);
   useEffect(() => {
+    if (!open || !trapFocus) return;
+    // Focus that reaches the page behind (a script focusing a field there, say) comes back.
+    const onFocusIn = (e: FocusEvent) => {
+      const panel = panelRef.current;
+      if (panel && e.target instanceof Node && !panel.contains(e.target)) panel.focus({ preventScroll: true });
+    };
+    document.addEventListener("focusin", onFocusIn);
+    return () => document.removeEventListener("focusin", onFocusIn);
+  }, [open, trapFocus]);
+
+  /** Tab past the last control goes to the first, and Shift+Tab before the first to the last. */
+  const wrapTab = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!trapFocus || e.key !== "Tab" || !panelRef.current) return;
+    const tabbable = [...panelRef.current.querySelectorAll<HTMLElement>(TABBABLE)].filter(el => el.getClientRects().length > 0);
+    const first = tabbable[0], last = tabbable[tabbable.length - 1];
+    if (!first || !last) { e.preventDefault(); return; }
+    const active = document.activeElement;
+    if (e.shiftKey && (active === first || active === panelRef.current)) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && active === last) { e.preventDefault(); first.focus(); }
+  };
+
+  useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
     window.addEventListener("keydown", onKey);
@@ -79,12 +113,17 @@ export function Dialog({ open, title, children, footer, notification, onClose, s
         if (!disableBackdropClose && fromBackdrop && e.target === e.currentTarget) onClose();
       }}
     >
+      {/* min-w-0: a flex item is otherwise at least as wide as its widest line, and a long
+          unbroken one (a command in a <pre>) would push the panel, and its ✕, past the
+          edge of a phone screen. The <pre> scrolls sideways instead. */}
       <div
         ref={panelRef}
         role="dialog"
         aria-labelledby={titleId}
+        aria-modal={trapFocus || undefined}
+        onKeyDown={wrapTab}
         tabIndex={-1}
-        className={`w-full ${SIZE_CLASS[size]} bg-gray-900 border border-gray-700 rounded-xl shadow-2xl flex flex-col max-h-[90vh] outline-none`}
+        className={`w-full min-w-0 ${SIZE_CLASS[size]} bg-gray-900 border border-gray-700 rounded-xl shadow-2xl flex flex-col max-h-[90vh] outline-none`}
         style={minHeight ? { minHeight } : undefined}
       >
         <div className="flex items-center justify-between px-5 py-4 border-b border-gray-800">
