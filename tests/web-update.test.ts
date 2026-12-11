@@ -52,7 +52,7 @@ function updater(overrides: Partial<WebUpdateDeps> = {}) {
     install: async bytes => { installs.push(bytes); },
     withLock: fn => withUpdateLock(fn, target),
     restartCommand: () => ["systemctl", "restart", "anpan-os"],
-    restart: argv => { restarts.push(argv); },
+    restart: async argv => { restarts.push(argv); return null; },
     currentVersion: "1.0.0",
     ...overrides,
   });
@@ -80,6 +80,54 @@ describe("WebUpdate", () => {
     expect(installs).toHaveLength(1);
     expect(update.status().phase).toBe("restarting");
     expect(restarts).toEqual([["systemctl", "restart", "anpan-os"]]);
+  });
+
+  test("the restart runs after the lock is let go, and a refusal is the update's failure", async () => {
+    let lockHeldAtRestart = null as boolean | null;
+    const { update, dl, target } = updater({
+      restart: async () => {
+        lockHeldAtRestart = (await Array.fromAsync(new Bun.Glob(".anpan-os-update.lock").scan({ cwd: join(target, ".."), onlyFiles: false }))).length > 0;
+        return "systemctl restart anpan-os refused: Access denied";
+      },
+    });
+    await update.start();
+    await settle();
+    dl.finish();
+    await settle();
+    expect(lockHeldAtRestart).toBe(false);
+    // Left at "restarting", a page opened later would follow it and show the refusal again.
+    expect(update.status()).toMatchObject({
+      phase: "failed",
+      error: "The new version is installed, but anpan-os did not restart: systemctl restart anpan-os refused: Access denied",
+    });
+  });
+
+  test("a click during the restart follows it rather than starting another update", async () => {
+    let refuse!: (reason: string) => void;
+    const { update, dl, installs } = updater({ restart: () => new Promise(r => { refuse = r; }) });
+    await update.start();
+    await settle();
+    dl.finish();
+    await settle();
+    expect(update.status().phase).toBe("restarting");
+    expect(await update.start()).toEqual({ ok: true, status: expect.objectContaining({ phase: "restarting" }) });
+    refuse("Access denied");
+    await settle();
+    expect(update.status().phase).toBe("failed");
+    expect(installs).toHaveLength(1);
+  });
+
+  test("a second request while the first learns the lock is held gets the same refusal", async () => {
+    const { update, target } = updater();
+    let release!: () => void;
+    const cli = withUpdateLock(() => new Promise<void>(r => { release = r; }), target);
+    await settle();
+    const [a, b] = await Promise.all([update.start(), update.start()]);
+    expect(a.ok).toBe(false);
+    expect(b).toEqual(a);
+    expect(update.status().phase).toBe("idle");
+    release();
+    await cli;
   });
 
   test("a second click while one runs follows it rather than starting another", async () => {
@@ -165,7 +213,7 @@ describe("followUpdate", () => {
   });
 
   /** Follows against a server that answers `answers[i]` on the i-th ask, then its last answer for good. */
-  async function follow(answers: (UpdateStatus | null)[], withinMs?: number, health: (second: number) => string | null = () => "old") {
+  async function follow(answers: (UpdateStatus | null)[], withinMs?: number, health: (second: number) => string | null = () => "old", withinRestartMs?: number) {
     let second = 0;
     const seen: UpdateStatus[] = [];
     const outcome = await followUpdate(status({}), s => seen.push(s), new AbortController().signal, {
@@ -173,18 +221,39 @@ describe("followUpdate", () => {
       probe: async () => health(second),
       sleep: async () => { second++; },
       now: () => second * 1000,
-    }, withinMs);
+    }, withinMs, withinRestartMs);
     return { outcome, seen, second };
   }
 
-  test("reports each status, then hands over to the restart wait", async () => {
-    const { outcome, seen } = await follow([status({ received: 50 }), status({ phase: "installing", received: 100 }), status({ phase: "restarting" })]);
+  test("reports each status, through the restart, until the new version answers", async () => {
+    const { outcome, seen } = await follow([
+      status({ received: 50 }), status({ phase: "installing", received: 100 }), status({ phase: "restarting" }), null,
+      status({ phase: "idle", instance: "new", current: "9.9.9" }),
+    ]);
     expect(outcome).toEqual({ kind: "restart", before: "old" });
     expect(seen.map(s => [s.phase, s.received])).toEqual([["downloading", 0], ["downloading", 50], ["installing", 100], ["restarting", 0]]);
   });
 
+  test("the restart limit holds when the status stops answering too", async () => {
+    const { outcome, second } = await follow([status({ phase: "restarting" }), null], undefined, () => "old", 5000);
+    expect(outcome?.kind).toBe("failed");
+    expect(second).toBe(6);
+  });
+
+  test("a restart refused on the server is its failure, with the reason", async () => {
+    const error = "The new version is installed, but anpan-os did not restart: systemctl refused";
+    const { outcome } = await follow([status({ phase: "restarting" }), status({ phase: "failed", error })]);
+    expect(outcome).toEqual({ kind: "failed", error });
+  });
+
+  test("the old process still there long after \"restarting\" is reported", async () => {
+    const { outcome, second } = await follow([status({ phase: "restarting" })], undefined, () => "old", 5000);
+    expect(outcome).toEqual({ kind: "failed", error: "The new version is installed, but anpan-os did not restart: it is still running the old process. Restart the anpan-os service on the machine." });
+    expect(second).toBe(6);
+  });
+
   test("a missed answer is not the end: it asks again", async () => {
-    const { outcome } = await follow([null, null, status({ received: 70 }), status({ phase: "restarting" })]);
+    const { outcome } = await follow([null, null, status({ received: 70 }), status({ phase: "restarting" }), status({ instance: "new", phase: "idle", current: "9.9.9" })]);
     expect(outcome).toEqual({ kind: "restart", before: "old" });
   });
 
@@ -231,8 +300,9 @@ describe("followUpdate", () => {
   });
 
   test("no status and no other process: it keeps asking", async () => {
-    const { outcome } = await follow([null, null, null, status({ phase: "restarting" })], undefined, s => (s === 2 ? null : "old"));
-    expect(outcome).toEqual({ kind: "restart", before: "old" });
+    const { outcome, seen } = await follow([null, null, null, status({ received: 70 }), status({ phase: "failed", error: "x" })], undefined, s => (s === 2 ? null : "old"));
+    expect(outcome).toEqual({ kind: "failed", error: "x" });
+    expect(seen.map(s => s.received)).toEqual([0, 70, 0]);
   });
 
   test("gives up on a server that stops answering", async () => {

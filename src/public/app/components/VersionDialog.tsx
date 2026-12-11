@@ -36,12 +36,16 @@ export function VersionDialog({ open, onClose, version }: {
   const abort = useRef<AbortController | null>(null);
   // Cleared when the dialog's page is left, so an answer arriving after that starts nothing.
   const mounted = useRef(true);
+  // Counts openings and closings: only the latest opening's answer may start following.
+  const opening = useRef(0);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; abort.current?.abort(); };
   }, []);
 
   useEffect(() => {
+    // An answer still on its way from an earlier opening is stale from here on.
+    const mine = ++opening.current;
     // Closed during an update and opened again: still showing that update.
     if (!open || abort.current) return;
     setResult(null);
@@ -66,7 +70,7 @@ export function VersionDialog({ open, onClose, version }: {
     // An update already under way, started before a reload or in another tab: follow it.
     void api.api.system["update-status"].get()
       .then(({ data }) => {
-        if (!mounted.current || !worthFollowing(data) || abort.current) return;
+        if (!mounted.current || mine !== opening.current || !worthFollowing(data) || abort.current) return;
         setUpdating(true);
         void follow(data, (abort.current = new AbortController()));
       })
@@ -85,7 +89,10 @@ export function VersionDialog({ open, onClose, version }: {
   /** Follow the update whose status is `first` to its end: a reload, or why there is none. */
   const follow = async (first: UpdateStatus, controller: AbortController) => {
     try {
-      const outcome = await followUpdate(first, setProgress, controller.signal);
+      const outcome = await followUpdate(first, status => {
+        setProgress(status);
+        if (status.phase === "restarting") setRestarting(true);
+      }, controller.signal);
       if (outcome === null) return;
       if (outcome.kind === "failed") return failWith(controller, outcome.error);
       if (outcome.kind === "installed") {

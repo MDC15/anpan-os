@@ -53,8 +53,11 @@ export interface WebUpdateDeps {
   withLock: <T>(fn: () => Promise<T>) => Promise<T>;
   /** The service manager's command that restarts anpan-os, or null without a service. */
   restartCommand: () => string[] | null;
-  /** Starts that command once this process has nothing left to answer. */
-  restart: (argv: string[]) => void;
+  /**
+   * Runs that command, and resolves with why it was refused, or null. A restart that works
+   * stops this process first, so it never resolves.
+   */
+  restart: (argv: string[]) => Promise<string | null>;
   /** The version this process runs. */
   currentVersion: string;
 }
@@ -69,6 +72,13 @@ export class WebUpdate {
     phase: "idle", version: null, received: 0, total: null, error: null,
   };
 
+  /**
+   * A start still finding out whether it holds the lock. Asking who holds a refused lock
+   * reads it, and a second request in that moment saw "downloading" and was told an update
+   * had started when none had; it now waits for the first one's answer.
+   */
+  private starting: Promise<StartResult> | null = null;
+
   constructor(private readonly deps: WebUpdateDeps) {}
 
   /** A copy of where the update stands. */
@@ -76,9 +86,12 @@ export class WebUpdate {
     return { ...this.current, instance: INSTANCE_ID, current: this.deps.currentVersion };
   }
 
-  /** Whether an update is under way in this process. */
+  /**
+   * Whether an update is under way in this process. Restarting counts: another update begun
+   * then would be marked failed by the first one's refused restart.
+   */
   get running(): boolean {
-    return this.current.phase === "downloading" || this.current.phase === "installing";
+    return this.current.phase === "downloading" || this.current.phase === "installing" || this.current.phase === "restarting";
   }
 
   /**
@@ -88,9 +101,14 @@ export class WebUpdate {
    * opened since, follows it rather than being refused. One run by `anpan-os --upgrade`
    * holds the lock in another process and is refused with 409, as before.
    */
-  async start(): Promise<StartResult> {
-    if (this.running) return { ok: true, status: this.status() };
+  start(): Promise<StartResult> {
+    if (this.starting) return this.starting;
+    if (this.running) return Promise.resolve({ ok: true, status: this.status() });
+    this.starting = this.begin().finally(() => { this.starting = null; });
+    return this.starting;
+  }
 
+  private async begin(): Promise<StartResult> {
     const previous = this.current;
     this.current = { phase: "downloading", version: null, received: 0, total: null, error: null };
 
@@ -98,7 +116,7 @@ export class WebUpdate {
     const locked = new Promise<void>(resolve => { holding = resolve; });
     const run = this.deps.withLock(async () => {
       holding();
-      await this.steps();
+      return this.steps();
     });
 
     // Whichever comes first: the lock held, or the run over without it (refused, or failed).
@@ -117,13 +135,14 @@ export class WebUpdate {
       return { ok: false, httpStatus: outcome instanceof UpdateError ? outcome.status : 500, error: this.current.error ?? "" };
     }
 
-    // From here on, a failure is reported through the status.
-    run.catch((e: unknown) => this.fail(e));
+    // From here on, a failure is reported through the status. The restart is run once the
+    // lock is let go: a restart that works stops this process before it could release it.
+    run.then(command => (command ? this.restartWith(command) : undefined), (e: unknown) => this.fail(e));
     return { ok: true, status: this.status() };
   }
 
-  /** Look up, download, verify and install; then restart, or say a restart is needed. */
-  private async steps(): Promise<void> {
+  /** Look up, download, verify and install. Returns the restart command, or null without one. */
+  private async steps(): Promise<string[] | null> {
     const release = await this.deps.lookUp();
     this.current = { ...this.current, version: release.version };
 
@@ -136,7 +155,18 @@ export class WebUpdate {
 
     const command = this.deps.restartCommand();
     this.current = { ...this.current, phase: command ? "restarting" : "installed" };
-    if (command) this.deps.restart(command);
+    return command;
+  }
+
+  /**
+   * Restart, and on a refusal say so in the status. Left at "restarting", a page opened
+   * later followed it again and showed the refusal again.
+   */
+  private async restartWith(command: string[]): Promise<void> {
+    const refusal = await this.deps.restart(command).catch((e: unknown) => (e instanceof Error ? e.message : String(e)));
+    if (refusal !== null) {
+      this.current = { ...this.current, phase: "failed", error: `The new version is installed, but anpan-os did not restart: ${refusal}` };
+    }
   }
 
   private fail(e: unknown): void {
@@ -150,7 +180,7 @@ export class WebUpdate {
 export function realWebUpdateDeps(
   currentVersion: string,
   restartCommand: () => string[] | null,
-  restart: (argv: string[]) => void,
+  restart: (argv: string[]) => Promise<string | null>,
 ): WebUpdateDeps {
   return {
     lookUp:   () => fetchLatestRelease(),

@@ -1,5 +1,6 @@
 import { api } from "./api";
 import { abortableSleep, probeServer } from "./power-flow";
+import { RESTART_MS } from "./service-restart";
 import type { UpdateStatus } from "../../../lib/web-update";
 
 export type { UpdateStatus };
@@ -23,7 +24,7 @@ export const FOLLOW_MS = 12 * 60_000;
 
 /** How the update ended, as far as the page is concerned. */
 export type FollowOutcome =
-  /** Installed, and the service asked to restart: wait for a process other than `before`. */
+  /** Another process answers, on the version installed: reload once it is there. */
   | { kind: "restart"; before: string }
   /** Installed, with no service to restart it. */
   | { kind: "installed" }
@@ -50,8 +51,12 @@ async function askStatus(signal: AbortSignal): Promise<UpdateStatus | null> {
 }
 
 /**
- * Follow the update whose status is `first` until it is installed or has failed, calling
- * `onStatus` with each status seen. Returns null when `signal` aborts.
+ * Follow the update whose status is `first` until another process runs the new version, or
+ * it has failed, calling `onStatus` with each status seen. Returns null when `signal` aborts.
+ *
+ * It goes on asking through "restarting" rather than handing over to the restart wait: the
+ * process that comes back is checked against the version installed, and a refused restart
+ * is the server's own "failed" with its reason.
  */
 export async function followUpdate(
   first: UpdateStatus,
@@ -59,6 +64,7 @@ export async function followUpdate(
   signal: AbortSignal,
   deps: FollowDeps = {},
   withinMs: number = FOLLOW_MS,
+  withinRestartMs: number = RESTART_MS,
 ): Promise<FollowOutcome | null> {
   const { ask = askStatus, probe = probeServer, sleep = abortableSleep, now = Date.now } = deps;
   const before = first.instance;
@@ -67,6 +73,8 @@ export async function followUpdate(
   // The version being installed, once the server has looked the release up.
   let target: string | null = first.version;
   let status: UpdateStatus | null = first;
+  // When "restarting" was first seen: from then, the old process has RESTART_MS to go.
+  let restartingSince: number | null = null;
   for (;;) {
     if (status) {
       // Another process answering means a restart has already happened: this update's, or
@@ -82,11 +90,15 @@ export async function followUpdate(
       }
       target = status.version ?? target;
       onStatus(status);
-      if (status.phase === "restarting") return { kind: "restart", before };
+      if (status.phase === "restarting") restartingSince ??= now();
       if (status.phase === "installed")  return { kind: "installed" };
       if (status.phase === "failed")     return { kind: "failed", error: status.error ?? "The update failed." };
       // "idle" from the process that was asked: it has not started one, so nothing is coming.
       if (status.phase === "idle")       return { kind: "failed", error: "The server is not updating." };
+    }
+    // Checked whether or not the status answered: the old process may stay, and stop answering it.
+    if (restartingSince !== null && now() - restartingSince >= withinRestartMs) {
+      return { kind: "failed", error: "The new version is installed, but anpan-os did not restart: it is still running the old process. Restart the anpan-os service on the machine." };
     }
     if (now() - since >= withinMs) {
       return { kind: "failed", error: "The server stopped reporting on the update. Check anpan-os on the machine." };

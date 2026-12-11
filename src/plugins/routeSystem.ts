@@ -145,7 +145,10 @@ export function systemPlugin(jwtSecret: string) {
 const webUpdate = new WebUpdate(realWebUpdateDeps(
   APP_VERSION,
   () => service.restartSelfCommand(),
-  argv => void selfRestart.request(argv),
+  async argv => {
+    await selfRestart.request(argv);
+    return selfRestart.failure;
+  },
 ));
 
 // ─── Power control ───────────────────────────────────────────────────────────
