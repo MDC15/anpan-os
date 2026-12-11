@@ -54,9 +54,10 @@ describe("SelfRestart", () => {
     const restart = new SelfRestart(() => answers.shift()!, 0);
     const first = restart.request(["a"]);
     await Bun.sleep(5);
-    await restart.request(["b"]);
+    expect(await restart.request(["b"])).toBeNull();
     slow.resolve(1);
-    await first;
+    // Its own refusal still reaches whoever asked for it (an update), and only `failure` forgets it.
+    expect(await first).toBe("a refused: too late");
     expect(restart.failure).toBeNull();
   });
 

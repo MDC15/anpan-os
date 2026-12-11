@@ -25,10 +25,12 @@ export class SelfRestart {
   get failure(): string | null { return this.refusal; }
 
   /**
-   * Run `argv`, the service manager's restart command, once the caller has answered. The
-   * result is for tests; in a restart that works, this process is gone before there is one.
+   * Run `argv`, the service manager's restart command, once the caller has answered.
+   * Resolves with why this request was refused, or null; in a restart that works, this
+   * process is gone before it resolves. Its own refusal, not `failure`: a restart asked for
+   * meanwhile, by the Backups page, replaces that.
    */
-  async request(argv: string[]): Promise<void> {
+  async request(argv: string[]): Promise<string | null> {
     const mine = ++this.latest;
     this.refusal = null;
     console.log(`[restart] requested: ${argv.join(" ")}`);
@@ -41,9 +43,10 @@ export class SelfRestart {
       // Such as a command that is not installed.
       refusal = `${argv.join(" ")} could not be run: ${e instanceof Error ? e.message : String(e)}`;
     }
-    if (refusal === null) return;
+    if (refusal === null) return null;
     console.error(`[restart] ${refusal}`);
     if (mine === this.latest) this.refusal = refusal;
+    return refusal;
   }
 }
 

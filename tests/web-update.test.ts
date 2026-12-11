@@ -122,7 +122,10 @@ describe("WebUpdate", () => {
     let release!: () => void;
     const cli = withUpdateLock(() => new Promise<void>(r => { release = r; }), target);
     await settle();
-    const [a, b] = await Promise.all([update.start(), update.start()]);
+    const first = update.start();
+    // Asked while the refusal is being described: nothing has started, so nothing to follow.
+    expect(update.status().phase).toBe("idle");
+    const [a, b] = await Promise.all([first, update.start()]);
     expect(a.ok).toBe(false);
     expect(b).toEqual(a);
     expect(update.status().phase).toBe("idle");
@@ -238,6 +241,11 @@ describe("followUpdate", () => {
     const { outcome, second } = await follow([status({ phase: "restarting" }), null], undefined, () => "old", 5000);
     expect(outcome?.kind).toBe("failed");
     expect(second).toBe(6);
+  });
+
+  test("after \"restarting\", nothing answering at all is a service that has not come back", async () => {
+    const { outcome } = await follow([status({ phase: "restarting" }), null], undefined, () => null, 5000);
+    expect(outcome).toEqual({ kind: "failed", error: "The new version is installed, but anpan-os has not come back. Check the service on the machine." });
   });
 
   test("a restart refused on the server is its failure, with the reason", async () => {

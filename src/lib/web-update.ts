@@ -109,12 +109,12 @@ export class WebUpdate {
   }
 
   private async begin(): Promise<StartResult> {
-    const previous = this.current;
-    this.current = { phase: "downloading", version: null, received: 0, total: null, error: null };
-
     let holding!: () => void;
     const locked = new Promise<void>(resolve => { holding = resolve; });
     const run = this.deps.withLock(async () => {
+      // Only once the lock is held: set before, a page asking in the moment a refused lock
+      // was being described saw "downloading" for an update that never started.
+      this.current = { phase: "downloading", version: null, received: 0, total: null, error: null };
       holding();
       return this.steps();
     });
@@ -127,7 +127,6 @@ export class WebUpdate {
     if (outcome !== null) {
       if (outcome instanceof UpdateError && outcome.status === 409) {
         // Never got the lock: nothing of this attempt happened, so what was there stays.
-        this.current = previous;
         return { ok: false, httpStatus: 409, error: outcome.message };
       }
       // The lock could not be taken at all, such as a directory it cannot write.

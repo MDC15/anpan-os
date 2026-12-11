@@ -75,6 +75,8 @@ export async function followUpdate(
   let status: UpdateStatus | null = first;
   // When "restarting" was first seen: from then, the old process has RESTART_MS to go.
   let restartingSince: number | null = null;
+  // Whether the old process answered last time, by status or health; false when nothing did.
+  let oldAnswered = true;
   for (;;) {
     if (status) {
       // Another process answering means a restart has already happened: this update's, or
@@ -98,7 +100,12 @@ export async function followUpdate(
     }
     // Checked whether or not the status answered: the old process may stay, and stop answering it.
     if (restartingSince !== null && now() - restartingSince >= withinRestartMs) {
-      return { kind: "failed", error: "The new version is installed, but anpan-os did not restart: it is still running the old process. Restart the anpan-os service on the machine." };
+      return {
+        kind: "failed",
+        error: oldAnswered
+          ? "The new version is installed, but anpan-os did not restart: it is still running the old process. Restart the anpan-os service on the machine."
+          : "The new version is installed, but anpan-os has not come back. Check the service on the machine.",
+      };
     }
     if (now() - since >= withinMs) {
       return { kind: "failed", error: "The server stopped reporting on the update. Check anpan-os on the machine." };
@@ -118,6 +125,9 @@ export async function followUpdate(
       const seen = await probe(signal);
       if (signal.aborted) return null;
       if (seen !== null && seen !== before) return { kind: "restart", before };
+      oldAnswered = seen === before;
+    } else {
+      oldAnswered = true;   // a new process's status returns above
     }
   }
 }
