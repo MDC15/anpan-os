@@ -1,5 +1,5 @@
 import { api } from "./api";
-import { abortableSleep } from "./power-flow";
+import { abortableSleep, probeServer } from "./power-flow";
 import type { UpdateStatus } from "../../../lib/web-update";
 
 export type { UpdateStatus };
@@ -32,6 +32,8 @@ export type FollowOutcome =
 export interface FollowDeps {
   /** The update's status, or null when the server did not answer. */
   ask?: (signal: AbortSignal) => Promise<UpdateStatus | null>;
+  /** The id of the server process answering /api/health, or null when none does. */
+  probe?: (signal: AbortSignal) => Promise<string | null>;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   now?: () => number;
 }
@@ -58,7 +60,7 @@ export async function followUpdate(
   deps: FollowDeps = {},
   withinMs: number = FOLLOW_MS,
 ): Promise<FollowOutcome | null> {
-  const { ask = askStatus, sleep = abortableSleep, now = Date.now } = deps;
+  const { ask = askStatus, probe = probeServer, sleep = abortableSleep, now = Date.now } = deps;
   const before = first.instance;
   const since  = now();
 
@@ -93,6 +95,18 @@ export async function followUpdate(
     if (signal.aborted) return null;
     status = await ask(signal);
     if (signal.aborted) return null;
+
+    // No status: restarting, a proxy's moment, or a new process without the route -- an
+    // update to a version older than this page, which answers 404. The last one left the
+    // page asking for twelve minutes, its bar stopped short of the end: the download, the
+    // install and the restart had all fitted between two asks. Every version answers
+    // /api/health, and another process there means the restart has happened. Its version
+    // cannot be checked without the status; the reload shows it.
+    if (status === null) {
+      const seen = await probe(signal);
+      if (signal.aborted) return null;
+      if (seen !== null && seen !== before) return { kind: "restart", before };
+    }
   }
 }
 

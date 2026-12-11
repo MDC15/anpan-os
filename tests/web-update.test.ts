@@ -165,11 +165,12 @@ describe("followUpdate", () => {
   });
 
   /** Follows against a server that answers `answers[i]` on the i-th ask, then its last answer for good. */
-  async function follow(answers: (UpdateStatus | null)[], withinMs?: number) {
+  async function follow(answers: (UpdateStatus | null)[], withinMs?: number, health: (second: number) => string | null = () => "old") {
     let second = 0;
     const seen: UpdateStatus[] = [];
     const outcome = await followUpdate(status({}), s => seen.push(s), new AbortController().signal, {
       ask: async () => answers[Math.min(second - 1, answers.length - 1)] ?? null,
+      probe: async () => health(second),
       sleep: async () => { second++; },
       now: () => second * 1000,
     }, withinMs);
@@ -221,8 +222,21 @@ describe("followUpdate", () => {
     expect((await follow([status({ phase: "idle" })])).outcome).toEqual({ kind: "failed", error: "The server is not updating." });
   });
 
+  test("a new process without the status route (an older version) is still a restart", async () => {
+    // What happened on the first real try: 98.8 of 111.4 MB, then the rest of the download,
+    // the install and the restart between two asks, and v0.16.2 answering 404 for the status.
+    const { outcome, seen } = await follow([status({ received: 103_600_000 }), null], undefined, s => (s >= 2 ? "new" : "old"));
+    expect(outcome).toEqual({ kind: "restart", before: "old" });
+    expect(seen.at(-1)!.received).toBe(103_600_000);
+  });
+
+  test("no status and no other process: it keeps asking", async () => {
+    const { outcome } = await follow([null, null, null, status({ phase: "restarting" })], undefined, s => (s === 2 ? null : "old"));
+    expect(outcome).toEqual({ kind: "restart", before: "old" });
+  });
+
   test("gives up on a server that stops answering", async () => {
-    const { outcome, second } = await follow([null], 10_000);
+    const { outcome, second } = await follow([null], 10_000, () => null);
     expect(outcome).toEqual({ kind: "failed", error: "The server stopped reporting on the update. Check anpan-os on the machine." });
     expect(second).toBe(10);
   });
