@@ -51,6 +51,7 @@ const MATRIX: Row[] = [
   ["POST",   "/api/system/shutdown",                     false, false, true ],
   ["POST",   "/api/system/restart",                      false, false, true ],
   ["POST",   "/api/system/update",                       false, false, true ],
+  ["GET",    "/api/system/update-status",                true,  true,  true ],
   ["POST",   "/api/samba/shares",                        false, false, true ],
   ["POST",   "/api/casaos/import/x",                     false, false, true ],
   ["GET",    "/api/docker/disk-usage",                   true,  true,  true ],

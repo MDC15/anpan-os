@@ -1,0 +1,113 @@
+import { api } from "./api";
+import { abortableSleep } from "./power-flow";
+import type { UpdateStatus } from "../../../lib/web-update";
+
+export type { UpdateStatus };
+
+/**
+ * Following "Update now" from the page until the update is installed.
+ *
+ * The server answers the request as soon as the update has started, and downloads in the
+ * background (see lib/web-update): a request that waited for the download was cut off by
+ * reverse proxies. So the page asks for the update's status every second, shows how much
+ * has arrived, and hands over to the restart wait once the update is installed.
+ */
+
+const POLL_MS = 1000;
+
+/**
+ * How long to keep asking. The download alone may take ten minutes before the server gives
+ * up on it, and the server says so when it does; this is for a server that stops answering.
+ */
+export const FOLLOW_MS = 12 * 60_000;
+
+/** How the update ended, as far as the page is concerned. */
+export type FollowOutcome =
+  /** Installed, and the service asked to restart: wait for a process other than `before`. */
+  | { kind: "restart"; before: string }
+  /** Installed, with no service to restart it. */
+  | { kind: "installed" }
+  | { kind: "failed"; error: string };
+
+export interface FollowDeps {
+  /** The update's status, or null when the server did not answer. */
+  ask?: (signal: AbortSignal) => Promise<UpdateStatus | null>;
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  now?: () => number;
+}
+
+async function askStatus(signal: AbortSignal): Promise<UpdateStatus | null> {
+  try {
+    const { data } = await api.api.system["update-status"].get({
+      fetch: { signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) },
+    });
+    return data ?? null;
+  } catch {
+    return null;   // restarting, or a proxy in between had a moment
+  }
+}
+
+/**
+ * Follow the update whose status is `first` until it is installed or has failed, calling
+ * `onStatus` with each status seen. Returns null when `signal` aborts.
+ */
+export async function followUpdate(
+  first: UpdateStatus,
+  onStatus: (status: UpdateStatus) => void,
+  signal: AbortSignal,
+  deps: FollowDeps = {},
+  withinMs: number = FOLLOW_MS,
+): Promise<FollowOutcome | null> {
+  const { ask = askStatus, sleep = abortableSleep, now = Date.now } = deps;
+  const before = first.instance;
+  const since  = now();
+
+  // The version being installed, once the server has looked the release up.
+  let target: string | null = first.version;
+  let status: UpdateStatus | null = first;
+  for (;;) {
+    if (status) {
+      // Another process answering means a restart has already happened: this update's, or
+      // one by someone else. Only the version it runs tells them apart. When the target was
+      // never reported, any version but the one the update started from will do.
+      if (status.instance !== before) {
+        const updated = target !== null ? status.current === target : status.current !== first.current;
+        if (updated) return { kind: "restart", before };
+        return {
+          kind: "failed",
+          error: `anpan-os restarted without this update: it runs v${status.current}${target ? `, not v${target}` : ""}. Try again.`,
+        };
+      }
+      target = status.version ?? target;
+      onStatus(status);
+      if (status.phase === "restarting") return { kind: "restart", before };
+      if (status.phase === "installed")  return { kind: "installed" };
+      if (status.phase === "failed")     return { kind: "failed", error: status.error ?? "The update failed." };
+      // "idle" from the process that was asked: it has not started one, so nothing is coming.
+      if (status.phase === "idle")       return { kind: "failed", error: "The server is not updating." };
+    }
+    if (now() - since >= withinMs) {
+      return { kind: "failed", error: "The server stopped reporting on the update. Check anpan-os on the machine." };
+    }
+    await sleep(POLL_MS, signal);
+    if (signal.aborted) return null;
+    status = await ask(signal);
+    if (signal.aborted) return null;
+  }
+}
+
+/**
+ * Whether a page opened since should follow `status`: an update still under way, or one
+ * installed that is restarting or waiting to be restarted. Not one that failed: that was
+ * shown to whoever started it, and repeating it at every opening would be noise.
+ */
+export function worthFollowing(status: UpdateStatus | null | undefined): status is UpdateStatus {
+  return status?.phase === "downloading" || status?.phase === "installing"
+    || status?.phase === "restarting" || status?.phase === "installed";
+}
+
+/** "78.1 of 111.4 MB", or "78.1 MB" when the size is not known. */
+export function describeProgress(received: number, total: number | null): string {
+  const mb = (n: number) => (n / 1_048_576).toFixed(1);
+  return total ? `${mb(received)} of ${mb(total)} MB` : `${mb(received)} MB`;
+}

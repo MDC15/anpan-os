@@ -12,7 +12,8 @@ import { INSTANCE_ID } from "../lib/instance";
 import { selfRestart } from "../lib/self-restart";
 import { terminalUnavailable } from "../lib/terminals";
 import { hasPowerCommand, runPowerCommand, spawnPower } from "../lib/power";
-import { UpdateError, downloadVerified, fetchLatestRelease, installBinary, isNewer, withUpdateLock } from "../lib/self-update";
+import { fetchLatestRelease, isNewer } from "../lib/self-update";
+import { WebUpdate, realWebUpdateDeps } from "../lib/web-update";
 
 // Injected at build time via define; falls back to reading package.json from CWD in dev.
 const APP_VERSION: string =
@@ -127,35 +128,25 @@ export function systemPlugin(jwtSecret: string) {
         return { error: "Self-update is only available for an installed binary, not a source-mode run." };
       }
 
-      return runUpdate(set);
-    });
+      const started = await webUpdate.start();
+      if (!started.ok) { set.status = started.httpStatus; return { error: started.error }; }
+      set.status = 202;
+      return started.status;
+    })
+    // Where "Update now" has got to; the page asks this until the new process answers.
+    .get("/update-status", () => webUpdate.status());
 }
 
 /**
- * Download the latest release, verify it and replace the running binary, then restart.
- *
- * The steps live in lib/self-update, shared with `anpan-os --upgrade`; this maps their
- * failures to HTTP statuses. The update lock is held across the download and the replace,
- * so neither a second click nor a CLI upgrade in another process can interleave with it.
+ * The update "Update now" starts: one per process, answered as soon as it holds the update
+ * lock and followed through /update-status (see lib/web-update). The steps themselves are
+ * lib/self-update's, shared with `anpan-os --upgrade`.
  */
-async function runUpdate(
-  set: { status?: number | string },
-): Promise<{ ok: true; restarted: boolean; instance: string } | { error: string }> {
-  try {
-    await withUpdateLock(async () => {
-      const release = await fetchLatestRelease();
-      await installBinary(await downloadVerified(release));
-    });
-  } catch (e) {
-    if (e instanceof UpdateError) { set.status = e.status; return { error: e.message }; }
-    throw e;
-  }
-
-  const restart = service.restartSelfCommand();
-  if (restart) void selfRestart.request(restart);
-  // Which process this was, for the page to know the next one by.
-  return { ok: true, restarted: restart !== null, instance: INSTANCE_ID };
-}
+const webUpdate = new WebUpdate(realWebUpdateDeps(
+  APP_VERSION,
+  () => service.restartSelfCommand(),
+  argv => void selfRestart.request(argv),
+));
 
 // ─── Power control ───────────────────────────────────────────────────────────
 
