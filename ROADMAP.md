@@ -1,5 +1,18 @@
 # Roadmap
 
+## v0.16.3 — 2026-12-11
+
+Update now gets its answer at once and shows the download as it happens.
+
+### Bug fixes
+- **Update now no longer fails behind a reverse proxy.** The button used to wait for the whole download, about 117 MB, so a proxy with a 60-second limit cut it and the page said "Update failed" while the update carried on. The server now answers as soon as the update has started, and the download continues in the background
+- **The download shows its progress.** The version dialog shows a bar with how much has arrived, then "installing", then reloads the page once the new version is running
+- **The page follows an update it did not start.** Opening the version dialog during an update, or reloading the page in the middle of one, picks up the progress where it is
+- **The page notices the restart.** When the new version comes back, the page reloads instead of staying on the last percentage. If anpan-os restarts without the new version, or does not come back, the page says so
+- **"An update is already in progress" says who holds it.** The refusal names the process and how long ago it started, so you can wait for it instead of deleting the lock
+
+---
+
 ## v0.16.2 — 2026-12-11
 
 The API keys page shows the keys, with creating one and the how-to in their own dialogs.
