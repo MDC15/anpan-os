@@ -1,5 +1,5 @@
 import { dirname, join } from "node:path";
-import { chmod, rename, rm } from "node:fs/promises";
+import { chmod, rename, rm, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { binaryName, currentBinaryPath } from "./platform";
 import { DirLock, LockBusyError } from "./dir-lock";
@@ -190,7 +190,30 @@ export async function withUpdateLock<T>(fn: () => Promise<T>, target: string = c
   try {
     return await lock.run(fn);
   } catch (err) {
-    if (err instanceof LockBusyError) throw new UpdateError("An update is already in progress.", 409);
+    if (err instanceof LockBusyError) {
+      throw new UpdateError(`An update is already in progress${await describeHolder(err.lockDir)}. Wait for it to finish.`, 409);
+    }
     throw err;
   }
+}
+
+/**
+ * Who holds the update lock and since when, as " (process 123, started 3 minutes ago)".
+ *
+ * Without it, the refusal read like a lock left behind, and someone could delete a lock
+ * whose owner was still downloading. Empty when the lock cannot be read.
+ */
+export async function describeHolder(lockDir: string, now: number = Date.now()): Promise<string> {
+  let pid: number;
+  let since: number;
+  try {
+    pid   = Number.parseInt((await Bun.file(join(lockDir, "pid")).text()).split(":")[0] ?? "", 10);
+    since = (await stat(lockDir)).mtimeMs;   // the directory is made once; the heartbeat rewrites only the file
+  } catch {
+    return "";
+  }
+  if (!Number.isFinite(pid) || pid <= 0) return "";
+  const minutes = Math.floor((now - since) / 60_000);
+  const ago = minutes < 1 ? "less than a minute ago" : minutes === 1 ? "1 minute ago" : `${minutes} minutes ago`;
+  return ` (process ${pid}, started ${ago})`;
 }

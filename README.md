@@ -248,14 +248,14 @@ anpan-os --upgrade --check   # is a newer release out? (no root needed)
 sudo anpan-os --upgrade      # download, verify, install, restart
 ```
 
-**From the web UI:** open the version dialog and choose **Update now**.
+**From the web UI:** open the version dialog and choose **Update now**. The download runs on the server and the dialog shows its progress, so it works behind a reverse proxy that cuts off slow requests. Closing the dialog or reloading the page does not stop it: open the dialog again to follow it.
 
 **With the install script:** re-run the [one-liner](#one-liner-linux-and-macos). It also does what the other two cannot: install a specific release with `--release`, or roll back to an older one.
 
 Notes:
 
 - `--upgrade` replaces the binary it was started from, wherever that is, so it needs write access there. That is why it needs `sudo` for `/usr/local/bin/anpan-os`. It checks this before downloading anything.
-- Only one update runs at a time. If a terminal upgrade and a web update overlap, the second one is refused and nothing is downloaded.
+- Only one update runs at a time. If a terminal upgrade and a web update overlap, the second one is refused and nothing is downloaded. The refusal names the process that holds the update and when it started. Wait for that one to finish rather than deleting `.anpan-os-update.lock`.
 - If the service does not come back after an upgrade, restart it yourself: the new binary is already in place.
 
   ```bash
