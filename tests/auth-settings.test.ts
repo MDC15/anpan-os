@@ -5,8 +5,8 @@ import { config } from "../src/config";
 import { db } from "../src/db/index";
 import { oidcLinks, passkeys, sessions, users } from "../src/db/schema";
 import {
-  AuthSettings, DEFAULT_OIDC_LABEL, applyInput, defaultAuthSettings, issuerProblem, parseStored,
-  settingsProblem, waysIn,
+  AuthSettings, DEFAULT_OIDC_LABEL, applyInput, defaultAuthSettings, issuerProblem, oidcVerified, parseStored,
+  secretFingerprint, settingsProblem, waysIn,
 } from "../src/lib/auth-settings";
 import type { AuthSettingsInput, GuardContext, StoredAuthSettings } from "../src/lib/auth-settings";
 import { hostnameOfHost, isLocalRequest, isPrivateAddress } from "../src/lib/request-locality";
@@ -104,7 +104,7 @@ const ctx = (over: Partial<GuardContext> = {}): GuardContext => ({
 });
 const verifiedSettings = (): StoredAuthSettings => {
   const s = defaultAuthSettings();
-  return { ...s, oidc: { ...s.oidc, issuer: ISSUER, clientId: "anpan", clientSecret: "old", verified: { issuer: ISSUER, clientId: "anpan", at: 1 } } };
+  return { ...s, oidc: { ...s.oidc, issuer: ISSUER, clientId: "anpan", clientSecret: "old", verified: { issuer: ISSUER, clientId: "anpan", secret: secretFingerprint("old"), at: 1 } } };
 };
 const noLocks = { password: false, passkeys: false };
 
@@ -133,10 +133,20 @@ describe("applyInput", () => {
     expect(applyInput(verifiedSettings(), input({}, { clearClientSecret: true }), noLocks).oidc.clientSecret).toBe("");
   });
 
-  test("the test result belongs to one issuer and client ID", () => {
+  test("the test result belongs to one issuer, client ID and secret", () => {
     expect(applyInput(verifiedSettings(), input({}, { issuer: ` ${ISSUER} ` }), noLocks).oidc.verified).not.toBeNull();
     expect(applyInput(verifiedSettings(), input({}, { issuer: `${ISSUER}/` }), noLocks).oidc.verified).toBeNull();
     expect(applyInput(verifiedSettings(), input({}, { clientId: "other" }), noLocks).oidc.verified).toBeNull();
+    // A blank secret keeps the stored one, and the test with it; a new or removed one does not.
+    expect(oidcVerified(applyInput(verifiedSettings(), input({}, { clientSecret: "" }), noLocks).oidc)).toBe(true);
+    expect(applyInput(verifiedSettings(), input({}, { clientSecret: "old" }), noLocks).oidc.verified).not.toBeNull();
+    expect(applyInput(verifiedSettings(), input({}, { clientSecret: "new" }), noLocks).oidc.verified).toBeNull();
+    expect(applyInput(verifiedSettings(), input({}, { clearClientSecret: true }), noLocks).oidc.verified).toBeNull();
+    // And a stored test made with another secret is no test of this one.
+    expect(oidcVerified({ ...verifiedSettings().oidc, clientSecret: "changed behind it" })).toBe(false);
+    // Nor is one stored before the secret was part of it.
+    const legacy = JSON.stringify({ oidc: { issuer: ISSUER, clientId: "anpan", verified: { issuer: ISSUER, clientId: "anpan", at: 1 } } });
+    expect(parseStored(legacy).oidc.verified).toBeNull();
   });
 
   test("what config.toml locks keeps its saved value", () => {
@@ -496,7 +506,7 @@ describe("changes made at the same moment", () => {
     AuthSettings.save({
       ...s,
       passwordScope: "local",
-      oidc: { ...s.oidc, enabled: true, issuer, clientId: "c", verified: { issuer, clientId: "c", at: Date.now() } },
+      oidc: { ...s.oidc, enabled: true, issuer, clientId: "c", verified: { issuer, clientId: "c", secret: secretFingerprint(""), at: Date.now() } },
     });
     const [pk] = await db.insert(passkeys).values({ userId, credentialId: `race-${username}`, publicKey: "x", counter: 0, rpId: PUBLIC }).returning();
     const [link] = await db.insert(oidcLinks).values({ userId, issuer, subject: `race-${username}` }).returning();

@@ -21,6 +21,8 @@ export interface OidcFlow {
   /** The settings it started with; the callback refuses it if they changed meanwhile. */
   issuer: string;
   clientId: string;
+  /** The client secret's fingerprint (auth-settings' secretFingerprint), likewise. */
+  secret: string;
   redirectUri: string;
   codeVerifier: string;
   nonce: string;
@@ -48,19 +50,28 @@ export class OidcFlows {
     private readonly now: () => number = Date.now,
     /** Ten minutes: long enough to sign in at the provider, passkey prompt and all. */
     readonly ttlMs = 10 * 60_000,
-    /** A bound, so a flood of starts cannot grow the map without end. */
+    /**
+     * A bound for each of the two kinds — sign-ins anyone may start, and the links and tests
+     * of someone signed in — so a flood of starts cannot grow the map without end.
+     */
     private readonly max = 200,
   ) {}
 
-  /** Hold a flow under `state` until its callback, or until it expires. */
+  /**
+   * Hold a flow under `state` until its callback, or until it expires.
+   *
+   * When its kind is full, the oldest of that kind goes. Sign-in starts need no session, so
+   * anyone can make many; counted apart, they never push out a signed-in user's link or test.
+   * The oldest go rather than the new one being refused: refused, a burst of starts would shut
+   * everyone out of signing in for the flows' whole lifetime; evicting, only for as long as it
+   * keeps up.
+   */
   hold(state: string, flow: Omit<OidcFlow, "expiresAt">): void {
     this.prune();
-    // Full: the oldest goes. Maps iterate in insertion order.
-    while (this.flows.size >= this.max) {
-      const oldest = this.flows.keys().next().value;
-      if (oldest === undefined) break;
-      this.flows.delete(oldest);
-    }
+    const anonymous = flow.intent === "login";
+    const ofKind = [...this.flows].filter(([, f]) => (f.intent === "login") === anonymous);
+    // Maps iterate in insertion order: the first of the kind is its oldest.
+    for (let i = 0; i <= ofKind.length - this.max; i++) this.flows.delete(ofKind[i]![0]);
     this.flows.set(state, { ...flow, expiresAt: this.now() + this.ttlMs });
   }
 

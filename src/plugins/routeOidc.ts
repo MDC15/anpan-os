@@ -3,7 +3,7 @@ import type { Cookie } from "elysia";
 import { jwt } from "@elysiajs/jwt";
 import { originGuard } from "./originGuard";
 import { bearerCredential } from "../lib/api-key-auth";
-import { AuthSettings, oidcConfigured, waysIn } from "../lib/auth-settings";
+import { AuthSettings, oidcClientIdentity, oidcConfigured, sameOidcClient, waysIn } from "../lib/auth-settings";
 import { withAuthStateLock } from "../lib/auth-state-lock";
 import { OidcError, oidcClient, randomToken } from "../lib/oidc";
 import { FLOW_COOKIE, FLOW_COOKIE_PATH, callbackPage, hashBinding, oidcFlows } from "../lib/oidc-flows";
@@ -82,7 +82,7 @@ async function startFlow(
   }
 
   oidcFlows.hold(state, {
-    intent, issuer: oidc.issuer, clientId: oidc.clientId, redirectUri, codeVerifier, nonce,
+    intent, ...oidcClientIdentity(oidc), redirectUri, codeVerifier, nonce,
     browserHash: hashBinding(binding), userId: who?.userId, sid: who?.sid,
   });
   cookie.value = binding;
@@ -100,6 +100,15 @@ const addressOf = (server: Server, request: Request) => server?.requestIP(reques
 
 /** The username slot the sign-in limiter uses for provider sign-ins: never a real username. */
 const LIMITER_ACCOUNT = "~oidc";
+
+/**
+ * Sign-ins with the provider whose token exchange is under way, and the most there may be at
+ * once. The exchange is a round trip of up to a few seconds per request, so it holds no
+ * sign-in limiter reservation — that would hold up every other sign-in from the address,
+ * which behind the reverse proxy is everyone's — and this bounds them instead.
+ */
+const MAX_LOGIN_EXCHANGES = 16;
+let loginExchanges = 0;
 
 /**
  * Sign-in with an OpenID Connect provider (Pocket ID), and linking an identity there to the
@@ -237,10 +246,9 @@ export function oidcPlugin(jwtSecret: string) {
     }, { params: t.Object({ id: t.String({ maxLength: 16 }) }) });
 }
 
-/** Whether the provider settings still name the issuer and client a flow started with. */
+/** Whether the provider settings still name the issuer, client and secret a flow started with. */
 function sameClient(flow: OidcFlow): boolean {
-  const { oidc } = AuthSettings.get();
-  return oidc.issuer === flow.issuer && oidc.clientId === flow.clientId;
+  return sameOidcClient(AuthSettings.get().oidc, flow);
 }
 
 const SETTINGS_CHANGED = {
@@ -253,7 +261,14 @@ const TURNED_OFF = { ok: false, title: "Sign-in with the identity provider is of
 
 const SIGNED_OUT = { ok: false, title: "You were signed out meanwhile", message: "Sign in again and start over." } as const;
 
-/** Sign in the linked user, under the sign-in limiter. Never asks for a two-factor code. */
+/**
+ * Sign in the linked user. Never asks for a two-factor code.
+ *
+ * Under the sign-in limiter's delays, which its failures count towards, but without holding
+ * its reservations across the provider round trip; see {@link MAX_LOGIN_EXCHANGES}. A failure
+ * here is not a guess at a secret — the code is the provider's, the state single-use and bound
+ * to this browser — so concurrent callbacks are not the burst the reservations stop.
+ */
 async function finishLogin(
   flow: OidcFlow,
   code: string,
@@ -264,42 +279,45 @@ async function finishLogin(
 ): Promise<Response> {
   const back = BACK.login;
   if (!AuthSettings.oidcUsable()) return callbackPage({ ...TURNED_OFF, ...back });
-  const attempt = signInLimiter.begin(addressOf(server, request), LIMITER_ACCOUNT);
-  if ("waitMs" in attempt) {
-    return callbackPage({ ok: false, title: "Too many attempts", message: `Try again in ${Math.ceil(attempt.waitMs / 1000)} s.`, ...back });
+  const ticket = signInLimiter.ticketFor(addressOf(server, request), LIMITER_ACCOUNT);
+  const waitMs = signInLimiter.waitMs(ticket);
+  if (waitMs > 0) {
+    return callbackPage({ ok: false, title: "Too many attempts", message: `Try again in ${Math.ceil(waitMs / 1000)} s.`, ...back });
   }
+  if (loginExchanges >= MAX_LOGIN_EXCHANGES) {
+    return callbackPage({ ok: false, title: "Too many sign-ins at once", message: "Wait a moment, then start again.", ...back });
+  }
+  let identity;
+  loginExchanges++;
   try {
-    let identity;
-    try {
-      identity = await oidcClient.finish(AuthSettings.get().oidc, { code, redirectUri: flow.redirectUri, codeVerifier: flow.codeVerifier, nonce: flow.nonce });
-    } catch (err) {
-      signInLimiter.fail(attempt.ticket);
-      if (err instanceof OidcError) return callbackPage({ ok: false, title: "Sign-in failed", message: err.message, ...back });
-      throw err;
-    }
-    const link = OidcLinkStore.find(identity.issuer, identity.subject);
-    const user = link ? await UserStore.findById(link.userId) : null;
-    if (!link || !user) {
-      signInLimiter.fail(attempt.ticket);
-      console.log(`[auth] refused a sign-in by an unlinked identity at ${identity.issuer}`);
-      return callbackPage({
-        ok: false,
-        title: "This account is not linked",
-        message: `${identity.label ?? "This identity"} is not linked to anpan-os. Sign in another way, then link it in Account → Security.`,
-        ...back,
-      });
-    }
-    // Checked again after the round trip to the provider: sign-in with it may have been
-    // turned off, or pointed at another provider or client, while the exchange was waiting.
-    if (!AuthSettings.oidcUsable()) return callbackPage({ ...TURNED_OFF, ...back });
-    if (!sameClient(flow)) return callbackPage({ ...SETTINGS_CHANGED, ...back });
-    signInLimiter.succeed(attempt.ticket);
-    await issueSession(jwtCtx, sessionCookie, user, request);
-    OidcLinkStore.touch(link.id);
-    return callbackPage({ ok: true, title: "Signed in", message: "Taking you to anpan-os…", continueTo: DONE_PATH.login });
+    identity = await oidcClient.finish(AuthSettings.get().oidc, { code, redirectUri: flow.redirectUri, codeVerifier: flow.codeVerifier, nonce: flow.nonce });
+  } catch (err) {
+    signInLimiter.fail(ticket);
+    if (err instanceof OidcError) return callbackPage({ ok: false, title: "Sign-in failed", message: err.message, ...back });
+    throw err;
   } finally {
-    signInLimiter.end(attempt.ticket);
+    loginExchanges--;
   }
+  const link = OidcLinkStore.find(identity.issuer, identity.subject);
+  const user = link ? await UserStore.findById(link.userId) : null;
+  if (!link || !user) {
+    signInLimiter.fail(ticket);
+    console.log(`[auth] refused a sign-in by an unlinked identity at ${identity.issuer}`);
+    return callbackPage({
+      ok: false,
+      title: "This account is not linked",
+      message: `${identity.label ?? "This identity"} is not linked to anpan-os. Sign in another way, then link it in Account → Security.`,
+      ...back,
+    });
+  }
+  // Checked again after the round trip to the provider: sign-in with it may have been
+  // turned off, or pointed at another provider or client, while the exchange was waiting.
+  if (!AuthSettings.oidcUsable()) return callbackPage({ ...TURNED_OFF, ...back });
+  if (!sameClient(flow)) return callbackPage({ ...SETTINGS_CHANGED, ...back });
+  signInLimiter.succeed(ticket);
+  await issueSession(jwtCtx, sessionCookie, user, request);
+  OidcLinkStore.touch(link.id);
+  return callbackPage({ ok: true, title: "Signed in", message: "Taking you to anpan-os…", continueTo: DONE_PATH.login });
 }
 
 /** A link or a test, for the user and session that started it. */
@@ -320,8 +338,10 @@ async function finishForUser(flow: OidcFlow, code: string): Promise<Response> {
     throw err;
   }
   // And again after the round trip, which can take a while: a sign-out while it waited
-  // cancels the link or test as one before it does.
+  // cancels the link or test as one before it does, and so does a change of provider, client
+  // or secret — the identity would be linked at the old provider, the old settings proven.
   if (!(await SessionStore.isActive(sid, userId))) return callbackPage({ ...SIGNED_OUT, ...back });
+  if (!sameClient(flow)) return callbackPage({ ...SETTINGS_CHANGED, ...back });
 
   if (flow.intent === "link") {
     const outcome = OidcLinkStore.link(userId, identity.issuer, identity.subject, identity.label);
@@ -331,7 +351,7 @@ async function finishForUser(flow: OidcFlow, code: string): Promise<Response> {
     console.log(`[auth] linked an identity at ${identity.issuer} (${identity.label ?? identity.subject})`);
   }
   // A link is a round trip too: it proves the settings as well as a test does.
-  AuthSettings.markVerified(flow.issuer, flow.clientId);
+  AuthSettings.markVerified(flow);
   return callbackPage({
     ok: true,
     title: flow.intent === "test" ? "The test worked" : "Linked",

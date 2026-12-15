@@ -3,7 +3,7 @@ import { eq } from "drizzle-orm";
 import { createApp } from "../src/app";
 import { db } from "../src/db/index";
 import { oidcLinks, users } from "../src/db/schema";
-import { AuthSettings, defaultAuthSettings } from "../src/lib/auth-settings";
+import { AuthSettings, defaultAuthSettings, secretFingerprint } from "../src/lib/auth-settings";
 import { OidcFlows } from "../src/lib/oidc-flows";
 import { endpointUsable, oidcClient, pkceChallenge } from "../src/lib/oidc";
 import { SessionStore } from "../src/stores/session-store";
@@ -80,7 +80,7 @@ function configure(extra: Partial<ReturnType<typeof defaultAuthSettings>["oidc"]
 
 /** Settings already proven and turned on, as after a test and a save. */
 function configureUsable() {
-  configure({ enabled: true, verified: { issuer: provider.issuer, clientId: provider.clientId, at: Date.now() } });
+  configure({ enabled: true, verified: { issuer: provider.issuer, clientId: provider.clientId, secret: secretFingerprint(provider.clientSecret), at: Date.now() } });
 }
 
 async function signIn(): Promise<string> {
@@ -164,6 +164,17 @@ describe("testing the settings", () => {
     expect(after.oidcStatus).toMatchObject({ verified: false, usable: false });
     // A blank label is the default, and a blank secret kept the old one.
     expect(after.settings).toMatchObject({ oidc: { label: "Sign in with Pocket ID", hasClientSecret: true } });
+  });
+
+  test("a new client secret, or none, is not tested by the old test", async () => {
+    for (const secret of [{ clientSecret: "a-new-secret" }, { clearClientSecret: true }]) {
+      configureUsable();
+      AuthSettings.save({ ...AuthSettings.get(), oidc: { ...AuthSettings.get().oidc, enabled: false } });
+      const body = { passwordScope: "everywhere", passkeys: true, requireTwoFactor: false, oidc: { enabled: false, issuer: provider.issuer, clientId: provider.clientId, label: "", ...secret } };
+      expect((await call("PUT", "/api/settings/auth", { body, cookie: session })).status).toBe(200);
+      const after = await json(await call("GET", "/api/settings/auth", { cookie: session }));
+      expect(after.oidcStatus).toMatchObject({ verified: false, usable: false });
+    }
   });
 
   test("a test that comes back after the settings changed proves nothing", async () => {
@@ -332,6 +343,25 @@ describe("linking and signing in", () => {
     expect(AuthSettings.get().oidc.verified).toBeNull();
   });
 
+  test("a link or test whose client changes while the provider exchange waits does nothing", async () => {
+    const changes = [
+      () => configure({ clientId: "changed-meanwhile" }),
+      // The same issuer and client ID with another secret: a test with the old one proves nothing.
+      () => configure({ clientSecret: "changed-meanwhile" }),
+    ];
+    for (const change of changes) {
+      for (const path of ["/api/auth/oidc/link", "/api/auth/oidc/test"]) {
+        configure();
+        provider.tamper.duringToken = change;
+        const { html } = await flow(path, session);
+        expect(html).toContain("changed meanwhile");
+        provider.tamper = {};
+      }
+    }
+    expect((await json(await call("GET", "/api/auth/oidc/links", { cookie: session }))).links).toEqual([]);
+    expect(AuthSettings.get().oidc.verified).toBeNull();
+  });
+
   test("unlinking: refused for someone else's, and then the identity no longer signs in", async () => {
     await flow("/api/auth/oidc/link", session);
     const [link] = (await json(await call("GET", "/api/auth/oidc/links", { cookie: session }))).links as { id: number }[];
@@ -369,6 +399,42 @@ describe("linking and signing in", () => {
     await Bun.sleep(1100);
     // The linked identity, once the delay is over, signs in and clears the count.
     expect((await flow("/api/auth/oidc/login")).res.status).toBe(200);
+  });
+});
+
+describe("exchanges under way", () => {
+  /** Make the next token request wait until released; later ones go straight through. */
+  function holdNextExchange() {
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    let reached!: () => void;
+    const waiting = new Promise<void>(r => { reached = r; });
+    let first = true;
+    provider.tamper.duringToken = async () => {
+      if (!first) return;
+      first = false;
+      reached();
+      await gate;
+    };
+    return { waiting, release };
+  }
+
+  test("one sign-in waiting on the provider holds up neither another one nor the password", async () => {
+    await flow("/api/auth/oidc/link", session);
+    configureUsable();
+    const held = holdNextExchange();
+    const slow = begin("/api/auth/oidc/login").then(started => callback(started.callbackUrl!, started.binding!.pair));
+    await held.waiting;
+    try {
+      // From the same address (in-process: the same "unknown" one), as behind the proxy.
+      const other = await flow("/api/auth/oidc/login");
+      expect(other.res.status).toBe(200);
+      expect(setCookie(other.res, "anpan_session")).not.toBeNull();
+      expect((await call("POST", "/api/auth/login", { body: { username, password } })).status).toBe(200);
+    } finally {
+      held.release();
+    }
+    expect((await slow).status).toBe(200);
   });
 });
 
@@ -432,7 +498,7 @@ describe("refused callbacks and starts", () => {
     const changes: [() => void, string][] = [
       [() => AuthSettings.save({ ...AuthSettings.get(), oidc: { ...AuthSettings.get().oidc, enabled: false } }), "turned off"],
       // Still on and tested, but for another client than the one this sign-in went to.
-      [() => configure({ enabled: true, clientId: "another-client", verified: { issuer: provider.issuer, clientId: "another-client", at: Date.now() } }), "changed meanwhile"],
+      [() => configure({ enabled: true, clientId: "another-client", verified: { issuer: provider.issuer, clientId: "another-client", secret: secretFingerprint(provider.clientSecret), at: Date.now() } }), "changed meanwhile"],
     ];
     for (const [change, expected] of changes) {
       configureUsable();
@@ -458,7 +524,7 @@ describe("OidcFlows", () => {
   test("a flow is taken once, expires, and the oldest go when full", () => {
     let now = 0;
     const flows = new OidcFlows(() => now, 1000, 3);
-    const base = { intent: "login" as const, issuer: "i", clientId: "c", redirectUri: "r", codeVerifier: "v", nonce: "n", browserHash: "h" };
+    const base = { intent: "login" as const, issuer: "i", clientId: "c", secret: "s", redirectUri: "r", codeVerifier: "v", nonce: "n", browserHash: "h" };
     flows.hold("a", base);
     expect(flows.take("a")).toMatchObject(base);
     expect(flows.take("a")).toBeNull();
@@ -469,6 +535,20 @@ describe("OidcFlows", () => {
     expect(flows.size).toBe(3);
     expect(flows.take("c")).toBeNull();
     expect(flows.take("f")).not.toBeNull();
+  });
+
+  test("sign-in starts, which need no session, never push out a link or test", () => {
+    const flows = new OidcFlows(() => 0, 1000, 3);
+    const base = { issuer: "i", clientId: "c", secret: "s", redirectUri: "r", codeVerifier: "v", nonce: "n", browserHash: "h" };
+    flows.hold("link", { ...base, intent: "link", userId: 1, sid: "x" });
+    for (let i = 0; i < 10; i++) flows.hold(`login-${i}`, { ...base, intent: "login" });
+    expect(flows.take("link")).toMatchObject({ intent: "link" });
+    expect(flows.take("login-6")).toBeNull();
+    expect(flows.take("login-7")).not.toBeNull();
+    // Links and tests have a bound of their own.
+    for (let i = 0; i < 4; i++) flows.hold(`test-${i}`, { ...base, intent: "test", userId: 1, sid: "x" });
+    expect(flows.take("test-0")).toBeNull();
+    expect(flows.take("login-9")).not.toBeNull();
   });
 
   test("endpoints: https or loopback http, a query allowed, no fragment or user name", () => {

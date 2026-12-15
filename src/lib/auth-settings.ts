@@ -22,8 +22,12 @@ import { appSettings } from "../db/schema";
 /** Where password sign-in (and first-time setup) is accepted. */
 export type PasswordScope = "everywhere" | "local";
 
-/** A round trip to the provider that succeeded, and for which issuer and client. */
-export interface OidcVerification { issuer: string; clientId: string; at: number }
+/**
+ * A round trip to the provider that succeeded, and for which issuer, client and secret. The
+ * secret as {@link secretFingerprint}: a new or removed secret is a client the provider may
+ * refuse, and needs its own test.
+ */
+export interface OidcVerification { issuer: string; clientId: string; secret: string; at: number }
 
 /** Sign-in with an OpenID Connect provider such as Pocket ID. */
 export interface OidcSettings {
@@ -36,7 +40,7 @@ export interface OidcSettings {
   clientSecret: string;
   /** The sign-in button's text. */
   label: string;
-  /** Cleared by any change of issuer or client ID: a test proves one pair, not the next. */
+  /** Cleared by any change of issuer, client ID or secret: a test proves one client, not the next. */
   verified: OidcVerification | null;
 }
 
@@ -117,18 +121,42 @@ export function parseStored(raw: string | null): StoredAuthSettings {
       clientId:     str(oidc.clientId, ""),
       clientSecret: str(oidc.clientSecret, ""),
       label:        str(oidc.label, "") || DEFAULT_OIDC_LABEL,
-      verified: isObject(v) && typeof v.issuer === "string" && typeof v.clientId === "string" && typeof v.at === "number"
-        ? { issuer: v.issuer, clientId: v.clientId, at: v.at }
+      // One without a secret fingerprint predates it, and proves nothing about the secret.
+      verified: isObject(v) && typeof v.issuer === "string" && typeof v.clientId === "string" && typeof v.secret === "string" && typeof v.at === "number"
+        ? { issuer: v.issuer, clientId: v.clientId, secret: v.secret, at: v.at }
         : null,
     };
   }
   return settings;
 }
 
-/** Whether a round trip has succeeded with these exact issuer and client ID. */
+/**
+ * What a verification keeps of the client secret: enough to tell it changed, nothing to use.
+ * SHA-256, salted with a label; the secret itself is in the same stored value anyway.
+ */
+export function secretFingerprint(secret: string): string {
+  return new Bun.CryptoHasher("sha256").update(`anpan-os oidc client secret\0${secret}`).digest("hex");
+}
+
+/** Whether a round trip has succeeded with these exact issuer, client ID and secret. */
 export function oidcVerified(oidc: OidcSettings): boolean {
   return !!oidc.verified && !!oidc.issuer && !!oidc.clientId
-    && oidc.verified.issuer === oidc.issuer && oidc.verified.clientId === oidc.clientId;
+    && oidc.verified.issuer === oidc.issuer && oidc.verified.clientId === oidc.clientId
+    && oidc.verified.secret === secretFingerprint(oidc.clientSecret);
+}
+
+/** Which client a flow runs as: issuer, client ID and {@link secretFingerprint}. */
+export interface OidcClientIdentity { issuer: string; clientId: string; secret: string }
+
+/** The client the settings name now. */
+export function oidcClientIdentity(oidc: OidcSettings): OidcClientIdentity {
+  return { issuer: oidc.issuer, clientId: oidc.clientId, secret: secretFingerprint(oidc.clientSecret) };
+}
+
+/** Whether the settings still name `client`: a flow or test started with it is still about them. */
+export function sameOidcClient(oidc: OidcSettings, client: OidcClientIdentity): boolean {
+  const now = oidcClientIdentity(oidc);
+  return now.issuer === client.issuer && now.clientId === client.clientId && now.secret === client.secret;
 }
 
 /** Whether there is enough to start a flow with: an issuer and a client ID. */
@@ -151,7 +179,7 @@ export function applyInput(current: StoredAuthSettings, input: AuthSettingsInput
   const clientId = input.oidc.clientId.trim();
   const newSecret = input.oidc.clientSecret ?? "";
   const clientSecret = input.oidc.clearClientSecret ? "" : newSecret !== "" ? newSecret : current.oidc.clientSecret;
-  const sameClient = issuer === current.oidc.issuer && clientId === current.oidc.clientId;
+  const sameClient = issuer === current.oidc.issuer && clientId === current.oidc.clientId && clientSecret === current.oidc.clientSecret;
   return {
     passwordScope: locks.password ? current.passwordScope : input.passwordScope,
     passkeys: locks.passkeys ? current.passkeys : input.passkeys,
@@ -238,7 +266,7 @@ export function settingsProblem(current: StoredAuthSettings, next: StoredAuthSet
   if (oidc.enabled && !oidcConfigured(oidc)) return "Enter the issuer URL and client ID before turning Pocket ID sign-in on";
   if (oidc.enabled && !oidcVerified(oidc)) {
     return current.oidc.enabled && !oidcVerified({ ...oidc, verified: current.oidc.verified })
-      ? "Changing the issuer or client ID needs a new successful test: turn sign-in with it off, save, then Test"
+      ? "Changing the issuer, client ID or client secret needs a new successful test: turn sign-in with it off, save, then Test"
       : "Test the connection first: sign-in with the provider can be turned on after one test succeeds";
   }
 
@@ -319,13 +347,15 @@ export class AuthSettings {
   }
 
   /**
-   * Record a successful round trip with `issuer` and `clientId` — only if they are still the
-   * configured ones: a test that finishes after the settings changed proves nothing about them.
+   * Record a successful round trip with `client` — only if it is still the configured one: a
+   * test that finishes after the settings changed proves nothing about them.
    */
-  static markVerified(issuer: string, clientId: string, at: number = Date.now()): boolean {
+  static markVerified(client: OidcClientIdentity, at: number = Date.now()): boolean {
     const current = this.get();
-    if (current.oidc.issuer !== issuer || current.oidc.clientId !== clientId) return false;
-    this.save({ ...current, oidc: { ...current.oidc, verified: { issuer, clientId, at } } });
+    if (!sameOidcClient(current.oidc, client)) return false;
+    // Field by field: `client` may be a whole flow, whose verifier and nonce stay out of storage.
+    const verified = { issuer: client.issuer, clientId: client.clientId, secret: client.secret, at };
+    this.save({ ...current, oidc: { ...current.oidc, verified } });
     return true;
   }
 }

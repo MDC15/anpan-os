@@ -48,12 +48,7 @@ export class SignInLimiter {
    * long to wait. A refused start holds nothing.
    */
   begin(address: string, username: string): SignInStart {
-    const account = username.toLowerCase();
-    const ticket: SignInTicket = {
-      userKey:    `login|${address}|${account}`,
-      addressKey: `login-address|${address}`,
-      accountKey: `login-account|${account}`,
-    };
+    const ticket = this.ticketFor(address, username);
 
     const userWait = this.perAddressUser.retryAfterMs(ticket.userKey);
     if (userWait > 0) return { waitMs: userWait };
@@ -69,6 +64,31 @@ export class SignInLimiter {
       return { waitMs: accountWait };
     }
     return { ticket };
+  }
+
+  /**
+   * The keys an attempt from `address` at `username` counts against, reserving nothing. For a
+   * sign-in that is not a guess checked here — the identity provider's, whose slow part is a
+   * round trip to the provider — and so must not hold the address or account while it runs:
+   * check {@link waitMs} first, then settle with {@link fail} or {@link succeed}. Never
+   * {@link end} such a ticket: that would release a password check's reservation.
+   */
+  ticketFor(address: string, username: string): SignInTicket {
+    const account = username.toLowerCase();
+    return {
+      userKey:    `login|${address}|${account}`,
+      addressKey: `login-address|${address}`,
+      accountKey: `login-account|${account}`,
+    };
+  }
+
+  /** How long the attempt `ticket` names must wait for any of its budgets' delays; 0 if none. */
+  waitMs(ticket: SignInTicket): number {
+    return Math.max(
+      this.perAddressUser.retryAfterMs(ticket.userKey),
+      this.perAddress.retryAfterMs(ticket.addressKey),
+      this.perAccount.retryAfterMs(ticket.accountKey),
+    );
   }
 
   /** A wrong password, or an unknown username: counts against all three budgets. */

@@ -397,7 +397,7 @@ Or in a project's `.mcp.json`, keeping the key in an environment variable:
 
 1. In Pocket ID, create an OIDC client for anpan-os. Add the **callback URL** shown on the settings page (`https://<address>/api/auth/oidc/callback`), once for each address you open anpan-os at: the domain and the LAN IP. Scopes: `openid profile email`. Pocket ID can make it a public client (no secret, PKCE only); anpan-os works either way.
 2. In **Server settings → Authentication**, enter Pocket ID's **issuer URL** (its address, exactly as it names itself, with no slash at the end), the **client ID** and the **client secret**, and save. The secret is never shown again; leave the field blank to keep it.
-3. Press **Test**. You sign in at Pocket ID and come back; nothing changes about who is signed in here. Sign-in with Pocket ID can be turned on only after a test succeeds, and changing the issuer or client ID needs a new one.
+3. Press **Test**. You sign in at Pocket ID and come back; nothing changes about who is signed in here. Sign-in with Pocket ID can be turned on only after a test succeeds, and changing the issuer, client ID or client secret needs a new one.
 4. Turn on **Show "Sign in with Pocket ID" on the sign-in page** (the label is yours to change) and save.
 5. In **Account → Security**, press **Link Pocket ID**. Only identities linked there can sign in: anpan-os matches the identity's issuer and subject, never an email address or username, so a Pocket ID account you did not link gets a refusal. Linking also counts as a successful test.
 

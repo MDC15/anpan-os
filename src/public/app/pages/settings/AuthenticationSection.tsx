@@ -155,7 +155,7 @@ export function AuthenticationSection({ hidden, onNavigate }: { hidden: boolean;
   const clientEdited = form.issuer !== saved.issuer || form.clientId !== saved.clientId;
   const secretEdited = form.clientSecret !== "" || form.clearClientSecret;
   const canTest = oidcStatus.configured && !clientEdited && !secretEdited;
-  const canEnable = form.enabled || (oidcStatus.verified && !clientEdited);
+  const canEnable = form.enabled || (oidcStatus.verified && !clientEdited && !secretEdited);
   const callbackUrl = `${location.origin}/api/auth/oidc/callback`;
 
   const update = (patch: Partial<Form>) => {
@@ -163,8 +163,9 @@ export function AuthenticationSection({ hidden, onNavigate }: { hidden: boolean;
     setForm(f => {
       if (!f) return f;
       const next = { ...f, ...patch };
-      // A different issuer or client is untested: sign-in with it goes off until tested.
-      if ((next.issuer !== saved.issuer || next.clientId !== saved.clientId) && next.enabled) next.enabled = false;
+      // A different issuer, client or secret is untested: sign-in with it goes off until tested.
+      const changed = next.issuer !== saved.issuer || next.clientId !== saved.clientId || next.clientSecret !== "" || next.clearClientSecret;
+      if (changed && next.enabled) next.enabled = false;
       return next;
     });
   };
