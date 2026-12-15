@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { Upload, X } from "lucide-react";
 import type { AppConfigState, OpenMode } from "./types";
-import { resolveLaunchUrl } from "../utils";
+import { resolveLaunch } from "../utils";
+import { HostLinksEditor } from "./HostLinksEditor";
 
 const OPEN_MODES: Array<{ value: OpenMode; label: string }> = [
   { value: "new-page",  label: "New Page" },
@@ -27,12 +28,15 @@ export function AppConfigTab({ value, onChange }: Props) {
   const set = (partial: Partial<AppConfigState>) => onChange({ ...value, ...partial });
 
   const hostname = typeof window !== "undefined" ? window.location.hostname : "localhost";
-  const liveUrl  = resolveLaunchUrl({
+  const live     = resolveLaunch({
     scheme:    value.scheme,
     address:   value.address,
     port:      value.portMap,
     indexPath: value.indexPath,
-  }) ?? "";
+    hostLinks: value.hostLinks,
+    pageHost:  hostname,
+  });
+  const liveUrl  = live.url ?? "";
 
   // Debounced preview URL — updates 600 ms after the user stops typing
   const [previewSrc, setPreviewSrc] = useState(value.icon);
@@ -157,9 +161,9 @@ export function AppConfigTab({ value, onChange }: Props) {
         <label className="block text-[10px] font-semibold text-gray-500 uppercase tracking-widest mb-1.5">
           Access URL
         </label>
-        <div className="grid grid-cols-12 gap-2 items-end">
-          {/* Scheme — 2 cols */}
-          <div className="col-span-2">
+        <div className="grid grid-cols-2 sm:grid-cols-12 gap-2 items-end">
+          {/* Scheme — 2 cols (half a row on a phone, where twelve columns are unreadable) */}
+          <div className="col-span-1 sm:col-span-2">
             <p className="text-[9px] text-gray-600 uppercase tracking-widest mb-1">Scheme</p>
             <select
               value={value.scheme}
@@ -171,7 +175,7 @@ export function AppConfigTab({ value, onChange }: Props) {
             </select>
           </div>
           {/* Address — 3 cols */}
-          <div className="col-span-3">
+          <div className="col-span-1 sm:col-span-3">
             <p className="text-[9px] text-gray-600 uppercase tracking-widest mb-1">
               Address <span className="normal-case font-normal text-gray-700">(blank = host)</span>
             </p>
@@ -184,7 +188,7 @@ export function AppConfigTab({ value, onChange }: Props) {
             />
           </div>
           {/* Port — 2 cols */}
-          <div className="col-span-2">
+          <div className="col-span-1 sm:col-span-2">
             <p className="text-[9px] text-gray-600 uppercase tracking-widest mb-1">Port</p>
             <input
               type="text"
@@ -195,7 +199,7 @@ export function AppConfigTab({ value, onChange }: Props) {
             />
           </div>
           {/* Path — 3 cols */}
-          <div className="col-span-3">
+          <div className="col-span-1 sm:col-span-3">
             <p className="text-[9px] text-gray-600 uppercase tracking-widest mb-1">Path</p>
             <input
               type="text"
@@ -206,7 +210,7 @@ export function AppConfigTab({ value, onChange }: Props) {
             />
           </div>
           {/* Open Mode — 2 cols */}
-          <div className="col-span-2">
+          <div className="col-span-2 sm:col-span-2">
             <p className="text-[9px] text-gray-600 uppercase tracking-widest mb-1">Open</p>
             <select
               value={value.openMode}
@@ -222,6 +226,20 @@ export function AppConfigTab({ value, onChange }: Props) {
           </div>
         </div>
       </div>
+
+      <HostLinksEditor
+        rows={value.hostLinks}
+        onChange={hostLinks => set({ hostLinks })}
+        pageHost={hostname}
+      />
+
+      {/* Opened at a proxied domain with no address: "this host" would be anpan-os itself. */}
+      {live.needsLinkFor && (
+        <p className="bg-amber-500/10 border border-amber-500/30 rounded-lg px-4 py-2.5 text-xs text-amber-200">
+          Opened at <span className="font-mono">{live.needsLinkFor}</span>, a blank address would open anpan-os itself, so this app has no link here.
+          Add a link for <span className="font-mono">{live.needsLinkFor}</span> above, or set an address.
+        </p>
+      )}
 
       {/* Live URL preview */}
       {liveUrl && (

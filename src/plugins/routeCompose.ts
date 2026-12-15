@@ -9,7 +9,7 @@ import type { SSEMsg } from "../lib/sse";
 import { jobs, stackLogPath, type JobSummary } from "../lib/jobs";
 import {
   checkInstall, checkRedeploy, runDeploy, runRepair, runStart, runUpdate, runUpdateAll, updatableDir,
-  type DeployRequest,
+  type DeployRequest, type StackMeta,
 } from "../lib/stack-ops";
 import { DockerClient } from "../lib/docker";
 import { buildComposeSourceReport, scanComposeSources } from "../lib/compose-source";
@@ -19,6 +19,8 @@ import { STACK_NAME_RE } from "../constants/stack";
 import { COMPOSE_FILE, composeCommand } from "../lib/compose-cmd";
 import { listTags } from "../lib/registry";
 import { loadDockerCredentials } from "../lib/docker-credentials";
+import { HOST_LINKS_BODY } from "./routeDocker";
+import { checkHostLinks } from "../lib/host-links";
 
 const CONTAINER_NAME_RE = /^[a-zA-Z0-9_.\-]+$/;
 
@@ -32,9 +34,24 @@ const META_SCHEMA = t.Object({
   indexPath:   t.Optional(t.Nullable(t.String())),
   mainService: t.Optional(t.Nullable(t.String())),
   address:     t.Optional(t.Nullable(t.String())),
+  hostLinks:   HOST_LINKS_BODY,
   note:        t.Optional(t.Nullable(t.String())),
   openMode:    t.Optional(t.Nullable(t.String())),
 });
+
+/**
+ * The deploy metadata as stored, or why its host links were refused.
+ *
+ * Checked before the job starts, so a bad row is a 400 on the request rather than an
+ * install that half-ran and then failed on its metadata.
+ */
+function storedMeta(meta: typeof META_SCHEMA.static | undefined): { ok: true; meta: StackMeta | undefined } | { ok: false; error: string } {
+  if (!meta) return { ok: true, meta };
+  const { hostLinks, ...rest } = meta;
+  if (hostLinks === undefined) return { ok: true, meta: rest };
+  const checked = checkHostLinks(hostLinks);
+  return checked.ok ? { ok: true, meta: { ...rest, hostLinks: checked.value } } : checked;
+}
 
 /**
  * The answer to a request that starts a job: 202 with the job, or 409 with the job already
@@ -200,7 +217,9 @@ export function composePlugin(jwtSecret: string) {
     .post(
       "/stacks",
       async ({ body, set }) => {
-        const req: DeployRequest = { name: body.name, compose: body.content, env: body.env, meta: body.meta };
+        const meta = storedMeta(body.meta);
+        if (!meta.ok) { set.status = 400; return { error: meta.error }; }
+        const req: DeployRequest = { name: body.name, compose: body.content, env: body.env, meta: meta.meta };
         const holder = busy(set, req.name);
         if (holder) return holder;
         const refused = await checkInstall(req);
@@ -225,7 +244,9 @@ export function composePlugin(jwtSecret: string) {
     .put(
       "/stacks/:name/file",
       async ({ params, body, set }) => {
-        const req: DeployRequest = { name: params.name, compose: body.content, env: body.env, meta: body.meta };
+        const meta = storedMeta(body.meta);
+        if (!meta.ok) { set.status = 400; return { error: meta.error }; }
+        const req: DeployRequest = { name: params.name, compose: body.content, env: body.env, meta: meta.meta };
         const holder = busy(set, req.name);
         if (holder) return holder;
         const refused = await checkRedeploy(req);

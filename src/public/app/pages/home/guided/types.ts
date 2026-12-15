@@ -33,6 +33,8 @@ export interface ServiceForm {
   workingDir:   string;
 }
 
+import type { HostLink } from "../../../../../lib/host-links";
+
 export type OpenMode = "new-page" | "here" | "contained";
 
 export interface AppConfigState {
@@ -43,6 +45,8 @@ export interface AppConfigState {
   portMap:   string;
   indexPath: string;
   address:   string;
+  /** Rows being edited; may be incomplete until saved. */
+  hostLinks: HostLink[];
   note:      string;
   openMode:  OpenMode;
 }

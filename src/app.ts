@@ -18,6 +18,8 @@ import { mcpPlugin }        from "./plugins/routeMcp";
 import { apiKeysPlugin }    from "./plugins/routeApiKeys";
 import { terminalPlugin }   from "./plugins/routeTerminal";
 import { twoFactorPlugin }  from "./plugins/routeTwoFactor";
+import { oidcPlugin }       from "./plugins/routeOidc";
+import { serverSettingsPlugin } from "./plugins/routeServerSettings";
 import { INSTANCE_ID }      from "./lib/instance";
 import { openapiPlugin }    from "./plugins/openapi";
 
@@ -97,6 +99,9 @@ export function createApp(jwtSecret: string) {
     .use(authPlugin(jwtSecret))
     .use(passkeyPlugin(jwtSecret))
     .use(twoFactorPlugin(jwtSecret))
+    .use(oidcPlugin(jwtSecret))
+    // Cookie-only too: who can sign in is not a key's to change.
+    .use(serverSettingsPlugin(jwtSecret))
     .use(apiPlugin(jwtSecret))
     .use(dockerPlugin(jwtSecret))
     .use(composePlugin(jwtSecret))

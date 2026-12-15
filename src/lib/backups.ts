@@ -41,6 +41,7 @@ import { MigrationManager } from "../db/migration-manager";
 import { CASAOS_APPS_DIR } from "./platform";
 import { stackDir } from "./stack-ops";
 import { STACK_NAME_RE } from "../constants/stack";
+import { parseHostLinks } from "./host-links";
 
 /** A backup's folder name: when it was taken, UTC, with a suffix when two share a second. */
 export const BACKUP_ID_RE = /^\d{8}-\d{6}(?:-\d{1,3})?$/;
@@ -289,6 +290,13 @@ function rowFrom(raw: Record<string, unknown> | null): Partial<Omit<NewStack, "i
     if (v === null || typeof v === "string") out[key] = v;
   }
   for (const key of ["managed", "backupLive"]) if (typeof raw[key] === "boolean") out[key] = raw[key];
+  // Re-serialised through the parser, so a manifest edited by hand cannot store rows the
+  // API would have refused.
+  if (raw.hostLinks === null) out.hostLinks = null;
+  else if (typeof raw.hostLinks === "string") {
+    const rows = parseHostLinks(raw.hostLinks);
+    out.hostLinks = rows.length ? JSON.stringify(rows) : null;
+  }
   if (raw.orderNo === null || Number.isInteger(raw.orderNo)) out.orderNo = raw.orderNo;
   return out as Partial<Omit<NewStack, "id">>;
 }

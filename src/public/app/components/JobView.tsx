@@ -10,11 +10,16 @@ import { useJobsStore, type JobSummary } from "../stores/jobsStore";
  * under the status says so while it runs. `onFinished` is called once when the job ends,
  * including when it had already ended before this mounted.
  */
-export function JobView({ jobId, onFinished, logHeight = "h-64" }: {
+export function JobView({ jobId, onFinished, logHeight = "h-64", fill = false }: {
   jobId: string;
   onFinished?: (job: JobSummary) => void;
-  /** Tailwind height class for the log box. */
+  /** Tailwind height class for the log box. Ignored with `fill`. */
   logHeight?: string;
+  /**
+   * Take the height of a flex-column parent (a Dialog with height="fill"), the log growing
+   * into whatever the status lines leave, down to a usable minimum.
+   */
+  fill?: boolean;
 }) {
   const job = useJobsStore(s => s.jobs[jobId]);
   const log = useJobsStore(s => s.logs[jobId]);
@@ -59,7 +64,7 @@ export function JobView({ jobId, onFinished, logHeight = "h-64" }: {
   };
 
   return (
-    <div className="space-y-3">
+    <div className={fill ? "flex-1 min-h-0 flex flex-col gap-3" : "space-y-3"}>
       <div className="flex items-start gap-3 flex-wrap">
         <div className="flex-1 min-w-48" role="status" aria-live="polite">
           <p className="flex items-center gap-2 text-sm">
@@ -111,7 +116,7 @@ export function JobView({ jobId, onFinished, logHeight = "h-64" }: {
         }}
         tabIndex={0}
         aria-label={`Log of ${job.title}`}
-        className={`${logHeight} bg-black rounded-lg border border-gray-700 p-3 text-xs text-green-400 font-mono overflow-y-auto whitespace-pre-wrap break-words`}
+        className={`${fill ? "flex-1 min-h-48" : logHeight} bg-black rounded-lg border border-gray-700 p-3 text-xs text-green-400 font-mono overflow-y-auto whitespace-pre-wrap break-words`}
       >
         {log && log.firstSeq > 0 ? `… ${log.firstSeq} earlier lines are in the stack's install log\n` : ""}
         {log?.lines.join("\n") ?? ""}

@@ -29,17 +29,20 @@ function Row({ r, tone }: { r: ImageUpdateResult; tone: "update" | "ok" | "error
   const age = tone === "update" ? since(r.firstSeenAt) : null;
 
   return (
-    <div className="flex items-center gap-2.5 py-1.5 border-b border-gray-800/40 last:border-0">
+    // On a phone the image, and then the reason, take lines of their own under the stack,
+    // wrapped rather than cut to a few characters; from sm up they share one line and the
+    // image gets whatever width is left.
+    <div className="flex flex-wrap sm:flex-nowrap items-center gap-x-2.5 gap-y-0.5 py-1.5 border-b border-gray-800/40 last:border-0">
       <span className="shrink-0">{icon}</span>
-      <span className="text-xs text-gray-300 w-32 shrink-0 truncate" title={r.stack}>{r.stack}</span>
-      <span className="text-[11px] text-gray-500 flex-1 truncate font-mono" title={r.image}>{r.image}</span>
+      <span className="text-xs text-gray-300 min-w-0 flex-1 sm:flex-none sm:w-44 sm:shrink-0 truncate" title={r.stack}>{r.stack}</span>
+      <span className="order-last sm:order-none basis-full sm:basis-auto pl-[23px] sm:pl-0 min-w-0 sm:flex-1 text-[11px] text-gray-500 font-mono break-all sm:truncate" title={r.image}>{r.image}</span>
       {age && (
         <span className="text-[10px] text-amber-500/80 shrink-0" title="How long this update has been available">
           {age}
         </span>
       )}
       {(r.error || r.skippedReason) && (
-        <span className="text-[10px] text-gray-600 shrink-0 max-w-48 truncate" title={r.error ?? r.skippedReason ?? ""}>
+        <span className="order-last sm:order-none basis-full sm:basis-auto pl-[23px] sm:pl-0 text-[10px] text-gray-600 break-words sm:shrink-0 sm:max-w-48 lg:max-w-80 sm:truncate" title={r.error ?? r.skippedReason ?? ""}>
           {r.error ?? r.skippedReason}
         </span>
       )}
@@ -92,12 +95,12 @@ export function UpdateReportDialog({ open, onClose, onUpdateStacks }: {
   const ago = since(checked);
 
   return (
-    <Dialog open={open} title="Image update report" onClose={onClose} size="lg"
+    <Dialog open={open} title="Image update report" onClose={onClose} size="xl" height="fill"
       footer={
-        <div className="flex items-center gap-2 w-full">
+        <div className="flex flex-wrap items-center gap-2 w-full">
           <button
             onClick={() => { setConfirmPurge(false); void startCheck({ auto: false, force: running }); }}
-            className="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-gray-800 text-gray-200 hover:bg-gray-700 transition-colors"
+            className="flex items-center gap-1.5 whitespace-nowrap text-xs px-3 py-1.5 rounded-lg bg-gray-800 text-gray-200 hover:bg-gray-700 transition-colors"
           >
             <RefreshCw size={12} /> Check all
           </button>
@@ -105,7 +108,7 @@ export function UpdateReportDialog({ open, onClose, onUpdateStacks }: {
           {updates.length > 0 && (
             <button
               onClick={onUpdateStacks}
-              className="text-xs px-3 py-1.5 rounded-lg bg-amber-500 text-black font-medium hover:bg-amber-400 transition-colors"
+              className="whitespace-nowrap text-xs px-3 py-1.5 rounded-lg bg-amber-500 text-black font-medium hover:bg-amber-400 transition-colors"
             >
               Update {updates.length} image{updates.length !== 1 ? "s" : ""}…
             </button>
@@ -131,7 +134,7 @@ export function UpdateReportDialog({ open, onClose, onUpdateStacks }: {
                 onClick={() => setConfirmPurge(true)}
                 disabled={running || results.length === 0}
                 title={running ? "Cancel the running check first" : "Delete stored results and check history"}
-                className="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg text-gray-500 hover:text-red-400 hover:bg-red-500/10 transition-colors disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-gray-500"
+                className="flex items-center gap-1.5 whitespace-nowrap text-xs px-3 py-1.5 rounded-lg text-gray-500 hover:text-red-400 hover:bg-red-500/10 transition-colors disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-gray-500"
               >
                 <Trash2 size={12} /> Clear results
               </button>

@@ -463,10 +463,12 @@ export class DockerClient {
    * This is the *index* digest recorded in RepoDigests — the same thing a registry reports
    * for a tag — which is what makes the comparison meaningful. Returns null for images
    * built locally, which have no RepoDigests and therefore nothing to compare against.
+   * Also null when `signal` aborts the request: the answer is then unknown.
    */
-  static async getLocalDigest(image: string): Promise<string | null> {
+  static async getLocalDigest(image: string, signal?: AbortSignal): Promise<string | null> {
     const result = await dockerFetch<{ RepoDigests?: string[] | null }>(
       `/images/${encodeURIComponent(image)}/json`,
+      signal ? { signal } : undefined,
     );
     if (!result.ok) return null;
     const digests = result.data.RepoDigests ?? [];

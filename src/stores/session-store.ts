@@ -1,6 +1,16 @@
-import { and, eq, lt } from "drizzle-orm";
+import { and, eq, gte, lt } from "drizzle-orm";
 import { db } from "../db/index";
-import { sessions } from "../db/schema";
+import { sessions, users } from "../db/schema";
+
+/**
+ * Who asks for a change: the browser session, and the user's password version when it was
+ * checked. A change is made only while both still hold, checked synchronously with the write:
+ * a password change meanwhile ends the session and bumps the version, and must win.
+ */
+export interface Asker { sid: string; tokenVersion: number }
+
+/** The database or a transaction on it: whatever the caller writes with. */
+type Reader = Pick<typeof db, "select">;
 
 /** How long a session lasts — the same lifetime as the JWT and cookie that carry it. */
 export const SESSION_MAX_AGE_S = 7 * 24 * 60 * 60;
@@ -48,6 +58,19 @@ export class SessionStore {
   /** End every session of `userId` — used when the password changes. */
   static async revokeAllFor(userId: number): Promise<void> {
     await db.delete(sessions).where(eq(sessions.userId, userId));
+  }
+
+  /**
+   * Whether `asker` still holds for `userId`: its session is there and not past its lifetime,
+   * and the password version is the one it was checked at. Synchronous, so a caller can make
+   * it and its write with nothing in between; pass the transaction to make it part of one.
+   */
+  static holds(userId: number, asker: Asker, reader: Reader = db): boolean {
+    const user = reader.select({ v: users.tokenVersion }).from(users).where(eq(users.id, userId)).get();
+    const session = reader.select({ id: sessions.id }).from(sessions)
+      // Not past its lifetime either: one that ran out while the password was being checked.
+      .where(and(eq(sessions.id, asker.sid), eq(sessions.userId, userId), gte(sessions.createdAt, SessionStore.cutoff()))).get();
+    return !!user && (user.v ?? 0) === asker.tokenVersion && !!session;
   }
 
   /** Sessions created before this moment have expired. */

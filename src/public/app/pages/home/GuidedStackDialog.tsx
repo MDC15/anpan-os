@@ -83,6 +83,7 @@ function initAppConfig(stack: Stack | null, initial?: InstallMeta): AppConfigSta
     portMap:   m?.portMap   ?? "",
     indexPath: m?.indexPath ?? "/",
     address:   stack?.meta?.address ?? "",
+    hostLinks: stack?.meta?.hostLinks?.map(r => ({ ...r })) ?? [],
     note:      m?.note      ?? "",
     openMode:  (stack?.meta?.openMode as OpenMode | undefined) ?? "new-page",
   };
@@ -335,6 +336,11 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
     portMap:   appConfig.portMap   || undefined,
     indexPath: appConfig.indexPath || undefined,
     address:   appConfig.address   || undefined,
+    // Always sent, so removing the last row clears them. Rows left wholly blank are
+    // unfinished additions, not something to refuse the save over.
+    hostLinks: appConfig.hostLinks
+      .map(r => ({ host: r.host.trim(), url: r.url.trim() }))
+      .filter(r => r.host || r.url),
     note:      appConfig.note      || undefined,
     openMode:  appConfig.openMode  || undefined,
   });
@@ -435,7 +441,12 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
     setError("");
     setStarting(true);
     try {
-      await api.api.docker.stacks({ name: target! }).patch(appMeta());
+      // A refused save (a bad host link, say) must stay open with the reason, not report success.
+      const { error: err } = await api.api.docker.stacks({ name: target! }).patch(appMeta());
+      if (err) {
+        setError((err.value as { error?: string } | null)?.error ?? "Saving the settings failed");
+        return;
+      }
       useToastStore.getState().push("Settings saved", "success");
       onDone();
       onClose();

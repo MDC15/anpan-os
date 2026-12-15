@@ -14,8 +14,22 @@ import { envConfig } from "../env-config";
 import { CASAOS_APPS_DIR } from "../lib/platform";
 import { findMissingStacks } from "../lib/missing-stacks";
 import { STACK_NAME_RE } from "../constants/stack";
+import { checkHostLinks, MAX_HOST_LINKS } from "../lib/host-links";
 
 type ComposeOrigin = "managed" | "casaos" | null;
+
+/**
+ * Host links as a request body carries them. Only the shape is checked here; what makes a
+ * row valid is `checkHostLinks`, which answers 400 naming the row, where a schema failure
+ * would be a generic 422.
+ */
+export const HOST_LINKS_BODY = t.Optional(t.Nullable(t.Array(
+  t.Object({
+    host: t.String({ description: "Hostname or IP the anpan-os page is opened at, e.g. anpan.example.com (no scheme, port or path)" }),
+    url:  t.String({ description: "Full http(s) URL of the app's web UI from that host" }),
+  }),
+  { description: `Where the web UI is, by how anpan-os was opened; first match wins, at most ${MAX_HOST_LINKS}. Null or [] clears them.` },
+)));
 
 /** Cache origin detection results for 5 minutes to avoid subprocess spam on every poll. */
 const originCache = new Map<string, { origin: ComposeOrigin; expiresAt: number }>();
@@ -141,9 +155,9 @@ export function dockerPlugin(jwtSecret: string) {
 
       try {
         return await Promise.all(result.data.map(async s => {
-          const meta   = metaMap.get(s.name) ?? null;
-          const origin = await detectOrigin(s.name, meta?.managed ?? false);
-          return { ...s, meta, origin };
+          const row    = metaMap.get(s.name) ?? null;
+          const origin = await detectOrigin(s.name, row?.managed ?? false);
+          return { ...s, meta: row && StackStore.view(row), origin };
         }));
       } catch (e) {
         console.error("[stacks] origin detection failed:", e);
@@ -202,9 +216,17 @@ export function dockerPlugin(jwtSecret: string) {
     .patch(
       "/stacks/:name",
       async ({ params, body, set }) => {
-        const updated = await StackStore.updateMeta(params.name, body);
+        const { hostLinks, ...rest } = body;
+        let patch: Parameters<typeof StackStore.updateMeta>[1] = rest;
+        // Absent leaves the stored rows alone; null or [] clears them.
+        if (hostLinks !== undefined) {
+          const checked = checkHostLinks(hostLinks);
+          if (!checked.ok) { set.status = 400; return { error: checked.error }; }
+          patch = { ...rest, hostLinks: checked.value };
+        }
+        const updated = await StackStore.updateMeta(params.name, patch);
         if (!updated) { set.status = 404; return { error: "Stack not found in DB" }; }
-        return updated;
+        return StackStore.view(updated);
       },
       {
         body: t.Object({
@@ -216,6 +238,7 @@ export function dockerPlugin(jwtSecret: string) {
           indexPath:   t.Optional(t.Nullable(t.String())),
           mainService: t.Optional(t.Nullable(t.String())),
           address:     t.Optional(t.Nullable(t.String())),
+          hostLinks:   HOST_LINKS_BODY,
           note:        t.Optional(t.Nullable(t.String())),
           openMode:    t.Optional(t.Nullable(t.String())),
           orderNo:     t.Optional(t.Nullable(t.Number())),

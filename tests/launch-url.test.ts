@@ -1,5 +1,7 @@
-import { test, expect, describe } from "bun:test";
-import { resolveLaunchUrl, launchLabel } from "../src/public/app/pages/home/utils";
+import { test, expect, describe, spyOn } from "bun:test";
+import { resolveLaunch, resolveLaunchUrl, launchLabel } from "../src/public/app/pages/home/utils";
+import * as hostLinks from "../src/lib/host-links";
+import type { HostLink } from "../src/lib/host-links";
 
 const url = (address: string | null, port: string | null, scheme = "http", indexPath = "/") =>
   resolveLaunchUrl({ scheme, address, port, indexPath });
@@ -160,5 +162,100 @@ describe("scheme safety", () => {
   test("an unknown scheme falls back to http rather than being dropped", () => {
     expect(resolveLaunchUrl({ scheme: "ftp", address: "example.com", port: null, indexPath: "/" }))
       .toBe("http://example.com/");
+  });
+});
+
+describe("host links", () => {
+  const links: HostLink[] = [
+    { host: "anpan.example.com", url: "https://jellyfin.example.com/" },
+    { host: "192.168.1.10",      url: "http://192.168.1.10:8096/web" },
+  ];
+  const from = (pageHost: string, extra: Partial<Parameters<typeof resolveLaunch>[0]> = {}) =>
+    resolveLaunch({ scheme: "http", address: null, port: "8096", indexPath: "/", hostLinks: links, pageHost, ...extra });
+
+  test("the row for the page's host wins over address and port", () => {
+    expect(from("anpan.example.com").url).toBe("https://jellyfin.example.com/");
+    expect(from("192.168.1.10").url).toBe("http://192.168.1.10:8096/web");
+    // A full URL is the whole target: the index path is not appended to it.
+    expect(from("anpan.example.com", { address: "nas.local", indexPath: "/admin" }).url)
+      .toBe("https://jellyfin.example.com/");
+  });
+
+  test("the host is matched case-insensitively", () => {
+    expect(from("ANPAN.Example.COM").url).toBe("https://jellyfin.example.com/");
+    const upper = resolveLaunchUrl({ port: "1", pageHost: "anpan.example.com", hostLinks: [{ host: "ANPAN.EXAMPLE.COM", url: "https://x.example.com/" }] });
+    expect(upper).toBe("https://x.example.com/");
+  });
+
+  test("the first matching row wins", () => {
+    const twice: HostLink[] = [
+      { host: "nas.lan", url: "http://first.lan/" },
+      { host: "nas.lan", url: "http://second.lan/" },
+    ];
+    expect(resolveLaunchUrl({ pageHost: "nas.lan", hostLinks: twice })).toBe("http://first.lan/");
+  });
+
+  test("with no matching row the address and port apply as before", () => {
+    expect(from("nas.local").url).toBe("http://nas.local:8096/");
+    expect(from("nas.local", { address: "media.example.com", scheme: "https" }).url).toBe("https://media.example.com/");
+    expect(from("other.example.com", { address: "192.168.1.20" }).url).toBe("http://192.168.1.20:8096/");
+  });
+
+  test("a blank address on a proxied domain is not a link to anpan-os itself", () => {
+    // Opened at https://anpan.example.com, "blank = this host" dropped the port and
+    // produced https://anpan.example.com/: the dashboard, not the app.
+    const r = resolveLaunch({ scheme: "http", address: "", port: "8096", indexPath: "/", pageHost: "anpan.example.com" });
+    expect(r.url).toBeNull();
+    expect(r.needsLinkFor).toBe("anpan.example.com");
+    expect(from("anpan.other.org")).toEqual({ url: null, needsLinkFor: "anpan.other.org" });
+  });
+
+  test("a blank address still means this host on an IP or LAN name", () => {
+    for (const host of ["192.168.1.10", "nas.local", "nas", "localhost"]) {
+      const r = resolveLaunch({ address: "", port: "8096", pageHost: host });
+      expect(r.url).toBe(`http://${host}:8096/`);
+      expect(r.needsLinkFor).toBeNull();
+    }
+  });
+
+  test("an address or port that is simply missing does not ask for a link", () => {
+    expect(resolveLaunch({ address: "", port: null, pageHost: "anpan.example.com" }))
+      .toEqual({ url: null, needsLinkFor: null });
+  });
+
+  test("bad rows are skipped, and a later good row can still match", () => {
+    const bad = [
+      { host: "anpan.example.com", url: "javascript:alert(1)" },
+      { host: "anpan.example.com", url: "https://good@evil.example.com/" },
+      { host: "anpan.example.com:443", url: "https://port-in-host.example.com/" },
+      { host: "anpan.example.com", url: "not a url" },
+      { host: 42, url: "https://wrong-type.example.com/" },
+      null,
+      "anpan.example.com",
+      { host: "anpan.example.com", url: "https://good.example.com/app" },
+    ] as unknown as HostLink[];
+    expect(resolveLaunchUrl({ port: "8096", pageHost: "anpan.example.com", hostLinks: bad }))
+      .toBe("https://good.example.com/app");
+    // With only bad rows it is as if there were none.
+    expect(resolveLaunch({ port: "8096", pageHost: "anpan.example.com", hostLinks: bad.slice(0, 7) }))
+      .toEqual({ url: null, needsLinkFor: "anpan.example.com" });
+  });
+
+  test("a matched URL that is not http(s) is never the launch URL, whatever matching returns", () => {
+    const spy = spyOn(hostLinks, "matchHostLink");
+    try {
+      for (const url of ["javascript:alert(1)", "data:text/html,x", "not a url"]) {
+        spy.mockReturnValue(url);
+        expect(resolveLaunchUrl({ port: "8096", pageHost: "nas.lan", hostLinks: [{ host: "nas.lan", url }] }))
+          .toBe("http://nas.lan:8096/");
+      }
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test("IPv6 page hosts match their bracketed form", () => {
+    const v6: HostLink[] = [{ host: "[fe80::1]", url: "http://[fe80::1]:8096/" }];
+    expect(resolveLaunchUrl({ pageHost: "[fe80::1]", hostLinks: v6 })).toBe("http://[fe80::1]:8096/");
   });
 });

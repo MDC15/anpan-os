@@ -2,7 +2,7 @@ import { useState, useEffect } from "react";
 import { ExternalLink } from "lucide-react";
 import { Dialog } from "../../components/Dialog";
 import type { ComposeOrigin, ContainerDetail, Stack } from "./types";
-import { buildLaunchUrl, stackStateColor } from "./utils";
+import { buildLaunch, stackStateColor } from "./utils";
 import { api } from "../../lib/api";
 
 const ORIGIN_LABEL: Record<NonNullable<ComposeOrigin>, { label: string; cls: string }> = {
@@ -109,7 +109,8 @@ function StackDetailDialogInner({ stack, onClose }: {
   stack: Stack;
   onClose: () => void;
 }) {
-  const launchUrl = buildLaunchUrl(stack);
+  const launch    = buildLaunch(stack);
+  const launchUrl = launch.url;
   const [tab, setTab] = useState<DetailTab>("docker");
 
   // Container details — fetched once on mount
@@ -196,6 +197,12 @@ function StackDetailDialogInner({ stack, onClose }: {
               <ExternalLink size={14} className="shrink-0" />
               <span className="truncate overflow-hidden whitespace-nowrap">Open web UI — {launchUrl}</span>
             </a>
+          )}
+          {launch.needsLinkFor && (
+            <p className="text-xs text-gray-400">
+              No web UI link from <span className="font-mono">{launch.needsLinkFor}</span>: with a blank address it would open anpan-os itself.
+              {stack.origin === "managed" && " Add a link for this host under Edit, App Config."}
+            </p>
           )}
 
           <div className="flex items-center gap-3">

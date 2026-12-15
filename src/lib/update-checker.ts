@@ -25,6 +25,12 @@ const IMAGE_TIMEOUT_MS = 20_000;
 /** Whole-run ceiling. A sweep past this is stuck, not slow. */
 const RUN_TIMEOUT_MS = 10 * 60_000;
 
+/**
+ * How long settling after an update waits for Docker to describe one image. Best effort: an
+ * image it does not hear about in time keeps its badge, and the update job moves on.
+ */
+const SETTLE_INSPECT_TIMEOUT_MS = 10_000;
+
 /** How long a completed run stays fresh enough to skip an automatic re-check. */
 const DEFAULT_STALENESS_MS = 3 * 60 * 60_000;
 
@@ -253,12 +259,16 @@ class UpdateChecker {
         const target = targets[index];
         if (!target) return;
 
+        const checkStartedAt = Date.now();
         const outcome = await this.checkOne(target, tokenCache, signal, credentials);
         if (signal.aborted) return;
 
         // Publishing the stored row rather than the raw outcome means subscribers and a
-        // page reload see byte-identical data. Null means the stack was deleted mid-sweep.
-        const row = await UpdateCheckStore.putResult(runId, { ...target, ...outcome }, opts.sweepStartedAt);
+        // page reload see byte-identical data. Null means the stack was deleted mid-sweep,
+        // or updated while this image was being checked: the local digest read may predate
+        // the pull, and writing it would bring back the badge the update just settled (see
+        // settleAfterUpdate). putResult checks that in the same turn as its write.
+        const row = await UpdateCheckStore.putResult(runId, { ...target, ...outcome }, opts.sweepStartedAt, checkStartedAt);
         if (row && outcome.hasUpdate) updatesFound++;
         if (outcome.usedGetFallback)  getFallbacks++;
         completed++;
@@ -266,8 +276,15 @@ class UpdateChecker {
         await UpdateCheckStore.recordProgress(runId, completed, updatesFound, getFallbacks);
 
         // Checked again: the stack may have been deleted while recordProgress was awaited.
+        // Or updated and settled: then this row may no longer be what is stored (a settle
+        // publishes the rows it changes), and it may also be one the settle left as it was,
+        // which nothing else would announce. So the row as stored now is published, read in
+        // this same turn: whatever wrote last, clients end up with it.
         if (row && !UpdateCheckStore.isFenced(row.stack, opts.sweepStartedAt)) {
-          this.bus.publish({ type: "result", result: row });
+          const current = UpdateCheckStore.updatedSince(row.stack, checkStartedAt)
+            ? UpdateCheckStore.currentRow(row.stack, row.image)
+            : row;
+          if (current) this.bus.publish({ type: "result", result: current });
         }
         this.bus.publish({ type: "progress", completed, total: targets.length, updatesFound });
       }
@@ -307,6 +324,53 @@ class UpdateChecker {
       const finalRun = await UpdateCheckStore.findRun(runId);
       if (finalRun) this.bus.publish({ type: "finished", run: finalRun });
     }
+  }
+
+  /**
+   * Bring a stack's stored state in line with its images after an update pulled them and
+   * recreated its containers, and tell connected clients.
+   *
+   * Nothing re-checked a stack after it was updated, so its badge, the update count and the
+   * report kept offering updates that had already been installed until the next sweep.
+   *
+   * Settled from Docker alone, without asking any registry: for each image still marked
+   * as having an update, the digest now on disk is read again. When the pull changed it,
+   * the image is up to date as of the pull and the row is marked so. When it did not (the
+   * compose file now names another tag, the service is never pulled, Docker could not be
+   * asked), the row keeps its badge: an image that was not pulled has not been updated.
+   *
+   * Call only after a successful pull and `up`; a stack whose update failed keeps its
+   * badge by never getting here.
+   *
+   * Each question to Docker is bounded by `inspectTimeoutMs` and ends when `signal` (the
+   * update job's cancellation) aborts, so a stalled daemon cannot hold the job and its stack;
+   * an image not heard about keeps its badge, and once aborted the rest are left as they are.
+   */
+  async settleAfterUpdate(
+    stack: string,
+    { signal, inspectTimeoutMs = SETTLE_INSPECT_TIMEOUT_MS }: { signal?: AbortSignal; inspectTimeoutMs?: number } = {},
+  ): Promise<{ cleared: string[]; kept: string[] }> {
+    // Before reading anything, so a sweep check that began earlier is dropped rather than
+    // written over what this settles.
+    UpdateCheckStore.noteUpdated(stack);
+
+    const cleared: string[] = [];
+    const kept: string[] = [];
+    for (const row of await UpdateCheckStore.stateFor(stack)) {
+      if (!row.hasUpdate) continue;
+      if (signal?.aborted) { kept.push(row.image); continue; }
+      const timeout = AbortSignal.timeout(inspectTimeoutMs);
+      const digest = await DockerClient.getLocalDigest(row.image, signal ? AbortSignal.any([signal, timeout]) : timeout);
+      if (!digest || digest === row.localDigest) { kept.push(row.image); continue; }
+
+      const updated = await UpdateCheckStore.markCurrent(stack, row.image, digest, row);
+      if (!updated) continue;
+      cleared.push(row.image);
+      // The same event a sweep publishes for a re-checked image, so every client already
+      // knows how to apply it: the badge, the count and the report change in place.
+      this.bus.publish({ type: "result", result: updated });
+    }
+    return { cleared, kept };
   }
 
   /** Resolve one image: local digest from Docker, remote digest from its registry. */

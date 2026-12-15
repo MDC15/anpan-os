@@ -1,4 +1,5 @@
 import type { Stack } from "./types";
+import { matchHostLink, type HostLink } from "../../../../lib/host-links";
 
 export function toGB(bytes: number): string {
   return (bytes / 1_073_741_824).toFixed(1) + "G";
@@ -124,6 +125,16 @@ function safeScheme(raw: string | null | undefined): "http" | "https" {
   return raw?.trim().toLowerCase() === "https" ? "https" : "http";
 }
 
+/** Whether `raw` parses as an absolute http: or https: URL. */
+function isWebUrl(raw: string): boolean {
+  try {
+    const { protocol } = new URL(raw);
+    return protocol === "http:" || protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 /** Keep the first numeric group of a port field (`8080`, `8080:80`, `8080/tcp`). */
 function normalizePort(raw: string | null): string | null {
   if (!raw) return null;
@@ -144,33 +155,57 @@ export interface LaunchInput {
   /** Published port from the stack metadata / compose port map. */
   port?:      string | null;
   indexPath?: string | null;
-  /** Host to fall back to when `address` is blank. */
-  fallbackHost?: string;
+  /** Per-host URLs; the row for `pageHost` replaces everything else. */
+  hostLinks?: readonly HostLink[] | null;
+  /** Host this page is served from. Defaults to `window.location.hostname`. */
+  pageHost?:  string;
+}
+
+/** A launch URL, or why there is none that anpan-os can offer from this page. */
+export interface LaunchResolution {
+  url: string | null;
+  /**
+   * The page host when the URL is null only because nothing says where the app is from
+   * here: no host link matches, the address is blank, and the page is on a proxied domain,
+   * where the published port is unreachable and the bare host is anpan-os itself. Telling
+   * the user which host to add a link for is the fix.
+   */
+  needsLinkFor: string | null;
 }
 
 /**
  * Resolve the URL used to open a stack's web UI.
  *
- * The published port is only appended when the target is actually reached on
- * it. An address pointing at a public domain name is assumed to sit behind a
- * reverse proxy and is opened as-is; an explicit port typed into the address
- * always wins, which is the escape hatch for a domain served on a custom port.
+ * A host link whose host is the page's own wins outright: it is a full URL for exactly
+ * this way of reaching anpan-os, so scheme, port and index path do not apply to it.
+ *
+ * Otherwise the published port is only appended when the target is actually reached on
+ * it. An address pointing at a public domain name is assumed to sit behind a reverse
+ * proxy and is opened as-is; an explicit port typed into the address always wins, which
+ * is the escape hatch for a domain served on a custom port.
  *
  * ```
  * app.example.com  + 8080 -> https://app.example.com/
  * app.example.com:8080    -> https://app.example.com:8080/
  * nas.local        + 8080 -> http://nas.local:8080/
  * 192.168.1.10     + 8080 -> http://192.168.1.10:8080/
- * (blank)          + 8080 -> http://<current host>:8080/
+ * (blank)          + 8080 -> http://<page host>:8080/   page on an IP or LAN name
+ * (blank)          + 8080 -> none                       page on a proxied domain
  * ```
- *
- * @returns the absolute URL, or `null` when there is nothing to open.
  */
-export function resolveLaunchUrl(input: LaunchInput): string | null {
+export function resolveLaunch(input: LaunchInput): LaunchResolution {
+  const pageHost = input.pageHost
+    ?? (typeof window !== "undefined" ? window.location.hostname : "localhost");
+  const linked = matchHostLink(input.hostLinks, pageHost);
+  // matchHostLink keeps only http(s) URLs already; checked again here, where the value
+  // becomes an href, so a future change there cannot make a javascript: link clickable.
+  if (linked && isWebUrl(linked)) return { url: linked, needsLinkFor: null };
+
+  const none = { url: null, needsLinkFor: null };
   const rawAddress = input.address?.trim() || "";
   const metaPort   = normalizePort(input.port?.trim() || null);
   // Need at least an address or a port to point at something
-  if (!rawAddress && !metaPort) return null;
+  if (!rawAddress && !metaPort) return none;
 
   let scheme      = safeScheme(input.scheme);
   let path        = input.indexPath?.trim() || "/";
@@ -182,25 +217,28 @@ export function resolveLaunchUrl(input: LaunchInput): string | null {
   if (rawAddress.includes("://")) {
     // Full URL in the address field — it describes the target completely
     let url: URL;
-    try { url = new URL(rawAddress); } catch { return null; }
+    try { url = new URL(rawAddress); } catch { return none; }
     selfContained = true;
     scheme       = safeScheme(url.protocol.replace(/:$/, ""));
     host         = url.hostname;
     // A port inside a full URL is no more trustworthy than one typed into the port field.
     explicitPort = url.port ? validPort(url.port) : null;
-    if (url.port && !explicitPort) return null;
+    if (url.port && !explicitPort) return none;
     // Query and fragment are part of where the user is pointing — dropping "?tab=logs"
     // or "#panel" lands them somewhere else in the app.
     if (url.pathname !== "/" || url.search || url.hash) path = url.pathname + url.search + url.hash;
   } else if (rawAddress) {
     const parts = splitAuthority(rawAddress);
     // No launch URL at all is better than one pointing somewhere the label does not say.
-    if (!parts) return null;
+    if (!parts) return none;
     host         = parts.host;
     explicitPort = parts.port;
   } else {
-    host = input.fallbackHost
-        ?? (typeof window !== "undefined" ? window.location.hostname : "localhost");
+    // A proxied domain answers on the default port with whatever the proxy maps that name
+    // to — anpan-os itself here. Dropping the port, as for a typed domain, used to turn
+    // every blank-address tile into a link back to the dashboard.
+    if (isProxiedDomain(pageHost)) return { url: null, needsLinkFor: pageHost };
+    host = pageHost;
   }
 
   // An address with its own port always wins; otherwise fall back to the
@@ -210,16 +248,32 @@ export function resolveLaunchUrl(input: LaunchInput): string | null {
   if (port === DEFAULT_PORTS[scheme]) port = null;
 
   if (!path.startsWith("/")) path = `/${path}`;
-  return `${scheme}://${host}${port ? `:${port}` : ""}${path}`;
+  return { url: `${scheme}://${host}${port ? `:${port}` : ""}${path}`, needsLinkFor: null };
 }
 
-export function buildLaunchUrl(stack: Stack): string | null {
-  return resolveLaunchUrl({
+/**
+ * The URL that opens a stack's web UI, as {@link resolveLaunch} decides it.
+ *
+ * @returns the absolute URL, or `null` when there is nothing to open.
+ */
+export function resolveLaunchUrl(input: LaunchInput): string | null {
+  return resolveLaunch(input).url;
+}
+
+/** {@link resolveLaunch} for a stack's saved metadata, from this page. */
+export function buildLaunch(stack: Stack, pageHost?: string): LaunchResolution {
+  return resolveLaunch({
     scheme:    stack.meta?.scheme,
     address:   stack.meta?.address,
     port:      stack.meta?.portMap,
     indexPath: stack.meta?.indexPath,
+    hostLinks: stack.meta?.hostLinks,
+    pageHost,
   });
+}
+
+export function buildLaunchUrl(stack: Stack, pageHost?: string): string | null {
+  return buildLaunch(stack, pageHost).url;
 }
 
 /**

@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from "react";
-import { Menu, X, LayoutGrid, FolderOpen, Activity, Network, RotateCcw, PowerOff, ShoppingBag, HardDrive, Archive, UserRound, LogOut, ChevronDown, SquareTerminal } from "lucide-react";
+import { Menu, X, LayoutGrid, FolderOpen, Activity, Network, RotateCcw, PowerOff, ShoppingBag, HardDrive, Archive, UserRound, LogOut, ChevronDown, SquareTerminal, Settings2 } from "lucide-react";
 import { DoctorDialog }   from "../../components/DoctorDialog";
 import { DiskCleanupDialog } from "../../components/DiskCleanupDialog";
 import { VersionDialog }  from "../../components/VersionDialog";
@@ -45,7 +45,7 @@ const MENU_ITEMS: NavItem[] = [
  * links that open in a new tab), exposes system power actions when allowed, and controls
  * the tool dialogs (Doctor, Disk Cleanup, Ports, Version). Account actions (Docker Hub,
  * password, passkey, API keys) live on the Account page. The user button at the right end
- * of the bar opens a short menu: Account, to go there, and Sign out.
+ * of the bar opens a short menu: Account, Server settings, and Sign out.
  *
  * @param version - Application version string shown next to the branding
  * @param onNavigate - Callback invoked with a path when a navigation item, the branding or the user button is activated
@@ -68,6 +68,7 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
   const username  = useAuthStore(s => s.username);
   const avatarUrl = useAuthStore(s => s.avatarUrl);
   const onAccountPage = currentPath === "/account" || currentPath.startsWith("/account/");
+  const onSettingsPage = currentPath === "/settings" || currentPath.startsWith("/settings/");
 
   const [open, setOpen]                     = useState(false);
   const [pos,  setPos]                      = useState({ left: 0, top: 0 });
@@ -199,7 +200,7 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
         v{version}
       </button>
 
-      {/* User button — a short menu: Account, and Sign out */}
+      {/* User button — a short menu: Account, Server settings, and Sign out */}
       <button
         ref={userBtnRef}
         type="button"
@@ -209,7 +210,7 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
         aria-label={username ? `Account menu: ${username}` : "Account menu"}
         title={username ? `Account: ${username}` : "Account"}
         className={`ml-1 flex items-center justify-center gap-1.5 pl-1 pr-1.5 sm:pr-2 py-1 rounded-full transition-colors shrink-0 ${TARGET} ${
-          userMenuOpen || onAccountPage ? "bg-gray-800 text-white" : "text-gray-400 hover:text-white hover:bg-gray-800"
+          userMenuOpen || onAccountPage || onSettingsPage ? "bg-gray-800 text-white" : "text-gray-400 hover:text-white hover:bg-gray-800"
         }`}
       >
         <Avatar url={avatarUrl} username={username} size={24} alt="" />
@@ -240,6 +241,18 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
             className="w-full flex items-center gap-2.5 px-3 py-1.5 rounded-lg hover:bg-gray-700 focus-visible:bg-gray-700 text-gray-200 transition-colors"
           >
             <UserRound size={14} aria-hidden="true" className="text-gray-400 shrink-0" /> Account
+          </a>
+          <a
+            href="/settings"
+            onClick={e => {
+              if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+              e.preventDefault();
+              setUserMenuOpen(false);
+              if (!onSettingsPage) onNavigate("/settings/authentication");
+            }}
+            className="w-full flex items-center gap-2.5 px-3 py-1.5 rounded-lg hover:bg-gray-700 focus-visible:bg-gray-700 text-gray-200 transition-colors"
+          >
+            <Settings2 size={14} aria-hidden="true" className="text-gray-400 shrink-0" /> Server settings
           </a>
           <button
             type="button"

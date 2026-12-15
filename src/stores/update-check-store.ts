@@ -19,6 +19,9 @@ export interface ResultInput {
 /** When each recently deleted stack was fenced off from running sweeps; see fenceStack. */
 const fencedAt = new Map<string, number>();
 
+/** When each recently updated stack had its state settled; see noteUpdated. */
+const updatedAt = new Map<string, number>();
+
 /** Repository for update-check runs and per-image update state. */
 export class UpdateCheckStore {
   // Runs
@@ -120,15 +123,24 @@ export class UpdateCheckStore {
    * `firstSeenAt` is preserved while an update remains outstanding and cleared once the
    * digests agree again, so it answers "how long has this been waiting" without a history
    * table behind it.
+   *
+   * @param sweepStartedAt - When the sweep began: a stack deleted since is not written back.
+   * @param checkStartedAt - When this image's check began: a stack updated since is not
+   *   written over (see {@link noteUpdated}).
    */
-  static async putResult(runId: number, r: ResultInput, sweepStartedAt?: number): Promise<ImageUpdateStateRow | null> {
+  static async putResult(runId: number, r: ResultInput, sweepStartedAt?: number, checkStartedAt?: number): Promise<ImageUpdateStateRow | null> {
     // Null, like a failed write: the sweep then neither counts nor publishes it.
     if (UpdateCheckStore.isFenced(r.stack, sweepStartedAt)) return null;
+    // A check that began before the stack's update settled may hold the digest from before
+    // the pull; the settled row is newer. Checked here, in the same synchronous turn as the
+    // write below (run(), not await): an awaited write runs a microtask later, and a settle
+    // landing in that gap would be overwritten.
+    if (checkStartedAt !== undefined && UpdateCheckStore.updatedSince(r.stack, checkStartedAt)) return null;
     const hasUpdate = r.hasUpdate ?? false;
     const now = new Date();
     const nowSeconds = Math.floor(now.getTime() / 1000);
 
-    await db.insert(imageUpdateState)
+    db.insert(imageUpdateState)
       .values({
         stack: r.stack,
         image: r.image,
@@ -158,10 +170,7 @@ export class UpdateCheckStore {
             : sql`NULL`,
         },
       })
-      // Returning the stored row saves the caller a read: the sweep previously fetched
-      // every row after each image to find the one it had just written, which is a full
-      // table scan per image with six workers on one SQLite connection.
-      .returning();
+      .run();
 
     const rows = await db.select().from(imageUpdateState)
       .where(and(eq(imageUpdateState.stack, r.stack), eq(imageUpdateState.image, r.image)))
@@ -171,6 +180,60 @@ export class UpdateCheckStore {
 
   static async allState(): Promise<ImageUpdateStateRow[]> {
     return db.select().from(imageUpdateState).orderBy(imageUpdateState.stack, imageUpdateState.image);
+  }
+
+  /**
+   * One image's stored row, read synchronously: a caller can publish it in the same turn, so
+   * no write lands between what it read and what it announces.
+   */
+  static currentRow(stack: string, image: string): ImageUpdateStateRow | null {
+    return db.select().from(imageUpdateState)
+      .where(and(eq(imageUpdateState.stack, stack), eq(imageUpdateState.image, image)))
+      .get() ?? null;
+  }
+
+  /** Every stored row for one stack. */
+  static async stateFor(stack: string): Promise<ImageUpdateStateRow[]> {
+    return db.select().from(imageUpdateState)
+      .where(eq(imageUpdateState.stack, stack))
+      .orderBy(imageUpdateState.image);
+  }
+
+  /**
+   * Record that `image` in `stack` now runs `digest`, pulled from its registry moments ago,
+   * so it no longer has an update waiting.
+   *
+   * The remote digest is set to the local one because a pull by tag fetches whatever the
+   * registry serves for that tag at that moment: as of the pull, the two agree. Returns the
+   * stored row, or null when there was none to update.
+   *
+   * Only while the row is still `seen`, the one the caller read before asking Docker: a check
+   * that began after the update may have written a newer result meanwhile (a newer digest
+   * on the registry, say), and that one stands. Compared field by field, checkedAt included —
+   * it is kept in whole seconds, so the digests and run say which check wrote it too.
+   */
+  static async markCurrent(stack: string, image: string, digest: string, seen: ImageUpdateStateRow): Promise<ImageUpdateStateRow | null> {
+    const same = <T>(column: Parameters<typeof eq>[0], value: T | null) => (value === null ? isNull(column) : eq(column, value));
+    const rows = await db.update(imageUpdateState)
+      .set({
+        localDigest: digest,
+        remoteDigest: digest,
+        hasUpdate: false,
+        error: null,
+        skippedReason: null,
+        firstSeenAt: null,
+        checkedAt: new Date(),
+      })
+      .where(and(
+        eq(imageUpdateState.stack, stack), eq(imageUpdateState.image, image),
+        same(imageUpdateState.localDigest, seen.localDigest),
+        same(imageUpdateState.remoteDigest, seen.remoteDigest),
+        eq(imageUpdateState.hasUpdate, seen.hasUpdate),
+        eq(imageUpdateState.checkedAt, seen.checkedAt),
+        same(imageUpdateState.runId, seen.runId),
+      ))
+      .returning();
+    return rows[0] ?? null;
   }
 
   static async outdated(): Promise<ImageUpdateStateRow[]> {
@@ -217,6 +280,25 @@ export class UpdateCheckStore {
    */
   static isFenced(stack: string, sweepStartedAt: number | undefined): boolean {
     return sweepStartedAt !== undefined && (fencedAt.get(stack) ?? -Infinity) >= sweepStartedAt;
+  }
+
+  /**
+   * Record that `stack` was just updated and its state settled from the images now on disk.
+   *
+   * A sweep may be checking the stack at the same time. A check that read the local digest
+   * before the pull would write the old "update available" back over the settled row, and
+   * the badge would return until the next sweep; {@link updatedSince} lets the sweep drop
+   * such a result instead.
+   */
+  static noteUpdated(stack: string, at = Date.now()): void {
+    updatedAt.set(stack, at);
+    // Only a sweep already running can carry a stale result, and none outlives an hour.
+    for (const [name, t] of updatedAt) if (at - t > 60 * 60_000) updatedAt.delete(name);
+  }
+
+  /** Whether `stack` was updated at or after a check of one of its images began at `checkStartedAt`. */
+  static updatedSince(stack: string, checkStartedAt: number): boolean {
+    return (updatedAt.get(stack) ?? -Infinity) >= checkStartedAt;
   }
 
   /** Remove all stored results and run history. Badges reappear after the next sweep. */
