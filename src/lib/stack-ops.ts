@@ -42,6 +42,8 @@ export interface StackMeta {
   indexPath?:   string | null;
   mainService?: string | null;
   address?:     string | null;
+  /** Host links as stored: JSON text from `checkHostLinks`, never a client's raw value. */
+  hostLinks?:   string | null;
   note?:        string | null;
   openMode?:    string | null;
 }

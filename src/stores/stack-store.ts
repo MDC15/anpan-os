@@ -3,6 +3,13 @@ import { db } from "../db/index";
 import { imageUpdateState, stacks } from "../db/schema";
 import type { Stack, NewStack } from "../db/schema";
 import { UpdateCheckStore } from "./update-check-store";
+import { parseHostLinks, type HostLink } from "../lib/host-links";
+
+/**
+ * A stack row as the API returns it: `hostLinks` as parsed rows, not the stored JSON text,
+ * so no client has to parse (or trust) the column itself.
+ */
+export type StackView = Omit<Stack, "hostLinks"> & { hostLinks: HostLink[] };
 
 /** When each stack was last deleted, so a listing already in flight cannot re-add it. */
 const deletedAt = new Map<string, number>();
@@ -17,6 +24,11 @@ export class StackStore {
    */
   static deletedSince(id: string, since: number): boolean {
     return (deletedAt.get(id) ?? -Infinity) >= since;
+  }
+
+  /** The API's view of a row. */
+  static view(row: Stack): StackView {
+    return { ...row, hostLinks: parseHostLinks(row.hostLinks) };
   }
 
   static async findAll(): Promise<Stack[]> {

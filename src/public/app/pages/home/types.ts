@@ -1,3 +1,5 @@
+import type { HostLink } from "../../../../lib/host-links";
+
 export interface DockerPort {
   PublicPort?: number;
   PrivatePort?: number;
@@ -22,6 +24,8 @@ export interface StackMeta {
   indexPath: string | null;
   mainService: string | null;
   address: string | null;
+  /** Where the web UI is, by the host anpan-os is opened at; first match wins. */
+  hostLinks?: HostLink[] | null;
   note: string | null;
   openMode: string | null;
   managed: boolean | null;
