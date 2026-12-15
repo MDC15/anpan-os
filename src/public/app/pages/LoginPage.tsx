@@ -28,9 +28,13 @@ export function LoginPage({ onSuccess }: { onSuccess: (username: string) => Prom
   const [code, setCode]         = useState("");
   const [recovery, setRecovery] = useState(false);
   const codeId = useId();
+  // One way of signing in at a time: a password accepted while the identity provider's start
+  // is pending would sign in, and then that start would still navigate away to the provider.
+  const busy = loading || pkLoading || oidcLoading;
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (busy) return;
     setError("");
     setLoading(true);
     try {
@@ -66,6 +70,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (username: string) => Prom
 
   /** Off to the identity provider; it sends the browser back to the callback, which signs in. */
   async function handleOidc() {
+    if (busy) return;
     setError("");
     setOidcLoading(true);
     try {
@@ -84,6 +89,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (username: string) => Prom
   }
 
   async function handlePasskey() {
+    if (busy) return;
     setError("");
     setPkLoading(true);
     try {
@@ -99,7 +105,6 @@ export function LoginPage({ onSuccess }: { onSuccess: (username: string) => Prom
   const showForm    = loginMethods.form;
   const showPasskey = loginMethods.passkey && webAuthnSupported;
   const oidc        = loginMethods.oidc;
-  const busy        = loading || pkLoading || oidcLoading;
 
   // Said wherever the form is missing for that reason, so no one hunts for it.
   const localOnlyNote = loginMethods.formLocalOnly && (
@@ -170,7 +175,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (username: string) => Prom
         <form onSubmit={handleSubmit}>
           <Field label="Username" value={username} onChange={setUsername} />
           <Field label="Password" type="password" value={password} onChange={setPassword} />
-          <SubmitButton label="Sign in" loading={loading} />
+          <SubmitButton label="Sign in" loading={loading} disabled={busy} />
           {error && <ErrorMsg message={error} />}
         </form>
       )}

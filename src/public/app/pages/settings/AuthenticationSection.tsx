@@ -6,6 +6,7 @@ import { PasswordPrompt } from "../account/PasswordPrompt";
 import { INPUT, LABEL, PRIMARY_BUTTON, QUIET_BUTTON } from "../account/styles";
 import { Switch } from "../../components/Switch";
 import { api } from "../../lib/api";
+import { keepEdits } from "../../lib/keep-edits";
 import { useAuthStore } from "../../stores/authStore";
 import { useToastStore } from "../../stores/toastStore";
 
@@ -186,6 +187,7 @@ export function AuthenticationSection({ hidden, onNavigate }: { hidden: boolean;
   };
 
   const save = async () => {
+    const sent = form;
     setSaving(true);
     setError("");
     try {
@@ -211,7 +213,7 @@ export function AuthenticationSection({ hidden, onNavigate }: { hidden: boolean;
       }
       if (data && "settings" in data) {
         setView(data);
-        setForm(formFrom(data));
+        setForm(now => (now ? keepEdits(formFrom(data), sent, now) : formFrom(data)));
         setAskPassword(false);
         setPassword("");
         useToastStore.getState().push("Authentication settings saved", "success");
