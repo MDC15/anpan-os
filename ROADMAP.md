@@ -1,5 +1,16 @@
 # Roadmap
 
+## v0.17.1 — 2026-12-15
+
+anpan-os has its own icon.
+
+### Bug fixes
+- **A favicon.** The browser tab shows the anpan-os icon instead of a blank page icon
+- **The icon is the logo** in the top bar and on the sign-in and setup screen, in place of the bread emoji
+- **The icon at a fixed address.** anpan-os serves it at `/anpan-icon.svg`, for an identity provider's client logo, a bookmark or another dashboard. Behind Nginx Proxy Manager, a custom `location = /anpan-icon.svg` block that served the icon is no longer needed, and can be removed once this version runs
+
+---
+
 ## v0.17.0 — 2026-12-15
 
 Server settings, sign-in with OpenID Connect, and app links that follow the address you open anpan-os at.
