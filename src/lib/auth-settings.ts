@@ -70,7 +70,7 @@ export interface AuthSettingsInput {
 /** Methods config.toml has turned off. */
 export interface AuthLocks { password: boolean; passkeys: boolean }
 
-export const DEFAULT_OIDC_LABEL = "Sign in with Pocket ID";
+export const DEFAULT_OIDC_LABEL = "Sign in with OpenID Connect";
 export const OIDC_LABEL_MAX = 64;
 export const OIDC_CLIENT_ID_MAX = 256;
 export const OIDC_SECRET_MAX = 1024;
@@ -263,7 +263,7 @@ export function settingsProblem(current: StoredAuthSettings, next: StoredAuthSet
   if (oidc.label.length > OIDC_LABEL_MAX) return `The button label must be at most ${OIDC_LABEL_MAX} characters`;
   if (/[\u0000-\u001f\u007f]/.test(oidc.label + oidc.clientId + oidc.issuer)) return "The OpenID Connect fields must not contain control characters";
 
-  if (oidc.enabled && !oidcConfigured(oidc)) return "Enter the issuer URL and client ID before turning Pocket ID sign-in on";
+  if (oidc.enabled && !oidcConfigured(oidc)) return "Enter the issuer URL and client ID before turning OpenID Connect sign-in on";
   if (oidc.enabled && !oidcVerified(oidc)) {
     return current.oidc.enabled && !oidcVerified({ ...oidc, verified: current.oidc.verified })
       ? "Changing the issuer, client ID or client secret needs a new successful test: turn sign-in with it off, save, then Test"
@@ -276,7 +276,7 @@ export function settingsProblem(current: StoredAuthSettings, next: StoredAuthSet
 
   if (waysIn(next, ctx).length === 0) {
     return "This would leave you no way to sign in from this address: "
-      + "password sign-in would be local-network only, and you have no passkey here and no linked, tested Pocket ID sign-in. "
+      + "password sign-in would be local-network only, and you have no passkey here and no linked, tested OpenID Connect sign-in. "
       + "Keep one of them, or make this change from the local network.";
   }
   return null;

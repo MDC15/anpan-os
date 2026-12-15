@@ -7,7 +7,7 @@ import type { OidcLink } from "../db/schema";
 export type LinkOutcome = "linked" | "relinked" | "taken";
 
 /**
- * Identities at an OpenID Connect provider (Pocket ID) linked to a user, one row each.
+ * Identities at an OpenID Connect provider (such as Pocket ID) linked to a user, one row each.
  *
  * Sign-in with the provider finds the user here by the token's issuer and subject, and
  * nowhere else: an email or username claim is never matched to an account, so whoever

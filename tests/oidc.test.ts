@@ -163,7 +163,7 @@ describe("testing the settings", () => {
     const after = await json(await call("GET", "/api/settings/auth", { cookie: session }));
     expect(after.oidcStatus).toMatchObject({ verified: false, usable: false });
     // A blank label is the default, and a blank secret kept the old one.
-    expect(after.settings).toMatchObject({ oidc: { label: "Sign in with Pocket ID", hasClientSecret: true } });
+    expect(after.settings).toMatchObject({ oidc: { label: "Sign in with OpenID Connect", hasClientSecret: true } });
   });
 
   test("a new client secret, or none, is not tested by the old test", async () => {
@@ -244,7 +244,7 @@ describe("linking and signing in", () => {
     // Linking proves the settings as a test does.
     expect(AuthSettings.get().oidc.verified).not.toBeNull();
     const listed = await json(await call("GET", "/api/auth/oidc/links", { cookie: session }));
-    expect(listed).toMatchObject({ configured: true, usable: false, label: "Sign in with Pocket ID" });
+    expect(listed).toMatchObject({ configured: true, usable: false, label: "Sign in with OpenID Connect" });
     const links = listed.links as { id: number; label: string; current: boolean; lastUsedAt: string | null }[];
     expect(links).toHaveLength(1);
     expect(links[0]).toMatchObject({ label: "ana@example.com", current: true, lastUsedAt: null });

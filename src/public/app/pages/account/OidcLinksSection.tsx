@@ -58,7 +58,7 @@ function LinkRow({ link, onChanged }: { link: Link; onChanged: () => void }) {
 }
 
 /**
- * Identities at the identity provider (Pocket ID) linked to this account. Linking is the only
+ * Identities at the identity provider (such as Pocket ID) linked to this account. Linking is the only
  * way one comes to sign in: the provider's account is never matched by email or name.
  */
 export function OidcLinksSection() {
@@ -112,7 +112,7 @@ export function OidcLinksSection() {
   // Not set up on the server, and nothing linked: nothing to show.
   if (data && !data.configured && data.links.length === 0) return null;
 
-  const label = data?.label ?? "Pocket ID";
+  const label = data?.label ?? "OpenID Connect";
   const provider = label.replace(/^sign in with\s+/i, "") || "the identity provider";
 
   return (

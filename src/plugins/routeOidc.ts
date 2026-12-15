@@ -111,7 +111,7 @@ const MAX_LOGIN_EXCHANGES = 16;
 let loginExchanges = 0;
 
 /**
- * Sign-in with an OpenID Connect provider (Pocket ID), and linking an identity there to the
+ * Sign-in with an OpenID Connect provider (such as Pocket ID), and linking an identity there to the
  * account. The link-once model: an identity signs in only once it was linked from Account →
  * Security by someone already signed in; no email or username claim is ever matched.
  *

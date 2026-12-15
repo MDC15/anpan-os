@@ -100,7 +100,7 @@ function CopyValue({ label, value }: { label: string; value: string }) {
 
 /**
  * Server settings → Authentication: where the password works, passkeys, requiring two-factor
- * sign-in, and sign-in with an OpenID Connect provider (Pocket ID). One form, saved at once;
+ * sign-in, and sign-in with an OpenID Connect provider (such as Pocket ID). One form, saved at once;
  * the server refuses a combination that would leave no way in from where you are, and says why.
  */
 export function AuthenticationSection({ hidden, onNavigate }: { hidden: boolean; onNavigate: (path: string) => void }) {
@@ -307,8 +307,8 @@ export function AuthenticationSection({ hidden, onNavigate }: { hidden: boolean;
         </Section>
 
         <Section
-          title="Pocket ID (OpenID Connect)"
-          description="Sign in through an identity provider such as Pocket ID. Only identities linked in Account → Security can sign in; an email address alone is never enough."
+          title="OpenID Connect (OIDC)"
+          description="Sign in through any OpenID Connect provider, such as Pocket ID, Authelia, Authentik or Keycloak. Only identities linked in Account → Security can sign in; an email address alone is never enough."
         >
           <div className="space-y-4">
             <p role="status" className="text-xs">
@@ -324,7 +324,7 @@ export function AuthenticationSection({ hidden, onNavigate }: { hidden: boolean;
             </p>
 
             <ol className="list-decimal pl-5 space-y-1 text-xs text-gray-300 leading-relaxed">
-              <li>In Pocket ID, add an OIDC client for anpan-os with the callback URL below. Add one for each address you open anpan-os at (the domain and the LAN IP).</li>
+              <li>In your provider, add an OIDC client for anpan-os with the callback URL below. Add one for each address you open anpan-os at (the domain and the LAN IP).</li>
               <li>Copy its issuer URL, client ID and client secret here, and save.</li>
               <li>Test. Then turn sign-in with it on, save, and link your identity in Account → Security.</li>
             </ol>
@@ -337,7 +337,7 @@ export function AuthenticationSection({ hidden, onNavigate }: { hidden: boolean;
 
             <TextField label="Issuer URL" value={form.issuer} onChange={v => update({ issuer: v })} type="url" mono maxLength={512}
               placeholder="https://id.example.com"
-              hint="Exactly as the provider names itself; Pocket ID's is its address, with no slash at the end." />
+              hint="Exactly as the provider names itself, usually its address with no slash at the end." />
             <TextField label="Client ID" value={form.clientId} onChange={v => update({ clientId: v })} mono maxLength={256} />
             <div className="space-y-2">
               <TextField label="Client secret" value={form.clientSecret} onChange={v => update({ clientSecret: v, clearClientSecret: false })}
@@ -352,7 +352,7 @@ export function AuthenticationSection({ hidden, onNavigate }: { hidden: boolean;
               )}
             </div>
             <TextField label="Button label" value={form.label} onChange={v => update({ label: v })} maxLength={64}
-              placeholder="Sign in with Pocket ID" hint="The sign-in button's text." />
+              placeholder="Sign in with OpenID Connect" hint="The sign-in button's text." />
 
             <div className="flex flex-wrap items-center gap-2">
               <button type="button" onClick={() => void test()} disabled={!canTest || testing || saving} className={QUIET_BUTTON}>
@@ -369,7 +369,7 @@ export function AuthenticationSection({ hidden, onNavigate }: { hidden: boolean;
               checked={form.enabled}
               onChange={v => update({ enabled: v })}
               disabled={!canEnable}
-              label={`Show “${form.label.trim() || "Sign in with Pocket ID"}” on the sign-in page`}
+              label={`Show “${form.label.trim() || "Sign in with OpenID Connect"}” on the sign-in page`}
               hint={canEnable ? undefined : "Can be turned on after a successful test of these settings."}
             />
           </div>
