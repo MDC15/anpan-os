@@ -43,14 +43,22 @@ export class FakeOidcProvider {
   private jwk!: JWK;
   private readonly codes = new Map<string, Issued>();
 
-  get issuer(): string { return `http://127.0.0.1:${this.server.port}`; }
+  /**
+   * @param host - How the issuer names this server: 127.0.0.1 in tests; `localhost` for a
+   *   browser check, so it is another site than an app at 127.0.0.1.
+   * @param port - 0 for any free port.
+   */
+  constructor(private readonly host = "127.0.0.1", private readonly port = 0) {}
+
+  get issuer(): string { return `http://${this.host}:${this.server.port}`; }
 
   async start(): Promise<this> {
     const pair = await generateKeyPair("RS256");
     this.key = pair.privateKey;
     this.foreign = (await generateKeyPair("RS256")).privateKey;
     this.jwk = { ...(await exportJWK(pair.publicKey)), kid: "k1", alg: "RS256", use: "sig" };
-    this.server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: req => this.handle(req) });
+    // "localhost" may resolve to ::1 or 127.0.0.1: listen on both then.
+    this.server = Bun.serve({ port: this.port, hostname: this.host === "localhost" ? "::" : this.host, fetch: req => this.handle(req) });
     return this;
   }
 

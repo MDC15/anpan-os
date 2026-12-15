@@ -219,7 +219,9 @@ describe("linking and signing in", () => {
     expect(linked.html).toContain("/account/security?oidc=linked");
     // Linking proves the settings as a test does.
     expect(AuthSettings.get().oidc.verified).not.toBeNull();
-    const links = (await json(await call("GET", "/api/auth/oidc/links", { cookie: session }))) as unknown as { id: number; label: string; current: boolean; lastUsedAt: string | null }[];
+    const listed = await json(await call("GET", "/api/auth/oidc/links", { cookie: session }));
+    expect(listed).toMatchObject({ configured: true, usable: false, label: "Sign in with Pocket ID" });
+    const links = listed.links as { id: number; label: string; current: boolean; lastUsedAt: string | null }[];
     expect(links).toHaveLength(1);
     expect(links[0]).toMatchObject({ label: "ana@example.com", current: true, lastUsedAt: null });
 
@@ -237,7 +239,7 @@ describe("linking and signing in", () => {
     const other = await flow("/api/auth/oidc/login");
     expect(other.res.status).toBe(400);
     expect(other.html).toContain("not linked");
-    const touched = (await json(await call("GET", "/api/auth/oidc/links", { cookie: session }))) as unknown as { lastUsedAt: string | null }[];
+    const touched = (await json(await call("GET", "/api/auth/oidc/links", { cookie: session }))).links as { lastUsedAt: string | null }[];
     expect(touched[0]!.lastUsedAt).not.toBeNull();
   });
 
@@ -276,7 +278,9 @@ describe("linking and signing in", () => {
     expect(attrs).toContain("httponly");
     expect(attrs).toContain("path=/api/auth/oidc");
     const res = await callback(started.callbackUrl!, started.binding!.pair);
-    expect(setCookie(res, "anpan_oidc")?.attrs.toLowerCase()).toContain("max-age=0");
+    const cleared = setCookie(res, "anpan_oidc")!.attrs.toLowerCase();
+    expect(cleared).toContain("max-age=0");
+    expect(cleared).toContain("path=/api/auth/oidc");
   });
 
   test("a link needs the password once the session is not new, and a session to start", async () => {
@@ -298,12 +302,12 @@ describe("linking and signing in", () => {
     expect((await call("POST", "/api/auth/logout", { cookie: own })).status).toBe(200);
     const res = await callback(started.callbackUrl!, started.binding!.pair);
     expect(await res.text()).toContain("signed out meanwhile");
-    expect(await json(await call("GET", "/api/auth/oidc/links", { cookie: session }))).toEqual([] as unknown as Record<string, unknown>);
+    expect((await json(await call("GET", "/api/auth/oidc/links", { cookie: session }))).links).toEqual([]);
   });
 
   test("unlinking: refused for someone else's, and then the identity no longer signs in", async () => {
     await flow("/api/auth/oidc/link", session);
-    const [link] = (await json(await call("GET", "/api/auth/oidc/links", { cookie: session }))) as unknown as { id: number }[];
+    const [link] = (await json(await call("GET", "/api/auth/oidc/links", { cookie: session }))).links as { id: number }[];
     expect((await call("DELETE", `/api/auth/oidc/links/${link!.id + 1000}`, { cookie: session })).status).toBe(404);
     expect((await call("DELETE", `/api/auth/oidc/links/${link!.id}`, { cookie: session })).status).toBe(200);
     configureUsable();
@@ -312,7 +316,7 @@ describe("linking and signing in", () => {
 
   test("the last way in from here cannot be unlinked", async () => {
     await flow("/api/auth/oidc/link", session);
-    const [link] = (await json(await call("GET", "/api/auth/oidc/links", { cookie: session }))) as unknown as { id: number }[];
+    const [link] = (await json(await call("GET", "/api/auth/oidc/links", { cookie: session }))).links as { id: number }[];
     configureUsable();
     // Password local-only, and this in-process request is not from the local network.
     AuthSettings.save({ ...AuthSettings.get(), passwordScope: "local" });

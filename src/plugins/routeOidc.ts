@@ -38,7 +38,7 @@ const BACK: Record<OidcIntent, { linkTo: string; linkLabel: string }> = {
   test:  { linkTo: "/settings/authentication", linkLabel: "Back to Server settings" },
 };
 
-type FlowCookie = Pick<Cookie<string | undefined>, "value" | "httpOnly" | "sameSite" | "secure" | "maxAge" | "path" | "remove">;
+type FlowCookie = Pick<Cookie<string | undefined>, "value" | "httpOnly" | "sameSite" | "secure" | "maxAge" | "path">;
 type Server = { requestIP(request: Request): { address: string } | null } | null;
 
 /**
@@ -109,7 +109,7 @@ const LIMITER_ACCOUNT = "~oidc";
  *   POST   /login        → { url }  public; only while sign-in with the provider is on and tested
  *   POST   /link         → { url }  browser session; the password unless signed in moments ago
  *   POST   /test         → { url }  browser session; a round trip that marks the settings tested
- *   GET    /links        → the session user's linked identities
+ *   GET    /links        → { configured, usable, label, links }: the session user's identities
  *   DELETE /links/:id    → unlink one; not the last way in from here
  *   GET    /callback     → where the provider sends the browser back: an HTML page
  */
@@ -139,7 +139,8 @@ export function oidcPlugin(jwtSecret: string) {
       if (!binding || hashBinding(binding) !== flow.browserHash) {
         return callbackPage({ ok: false, title: "This sign-in was started elsewhere", message: "It was started in another browser, or another one was started since in this browser. Start again from anpan-os.", ...back });
       }
-      bindingCookie.remove();
+      // Spent. Cleared on its own path: a removal for "/" would leave it in place.
+      bindingCookie.set({ value: "", path: FLOW_COOKIE_PATH, maxAge: 0, httpOnly: true, sameSite: "lax" });
 
       if (typeof query.error === "string") {
         const said = typeof query.error_description === "string" && query.error_description ? query.error_description : query.error;
@@ -198,17 +199,23 @@ export function oidcPlugin(jwtSecret: string) {
       return startFlow("test", request, cookie[FLOW_COOKIE]!, { userId: session.user.id, sid: session.sid });
     })
 
+    // The links, and enough about the provider for Account → Security to offer linking.
     .get("/links", ({ session }) => {
       const { oidc } = AuthSettings.get();
-      return OidcLinkStore.list(session.user.id).map(link => ({
-        id: link.id,
-        label: link.label,
-        issuer: link.issuer,
-        // A link at an issuer no longer configured signs nobody in until it is again.
-        current: link.issuer === oidc.issuer,
-        createdAt: link.createdAt,
-        lastUsedAt: link.lastUsedAt,
-      }));
+      return {
+        configured: oidcConfigured(oidc),
+        usable: AuthSettings.oidcUsable(),
+        label: oidc.label,
+        links: OidcLinkStore.list(session.user.id).map(link => ({
+          id: link.id,
+          label: link.label,
+          issuer: link.issuer,
+          // A link at an issuer no longer configured signs nobody in until it is again.
+          current: link.issuer === oidc.issuer,
+          createdAt: link.createdAt,
+          lastUsedAt: link.lastUsedAt,
+        })),
+      };
     })
 
     .delete("/links/:id", async ({ session, request, server, params }) => {
