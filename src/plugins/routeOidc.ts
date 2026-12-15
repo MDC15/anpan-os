@@ -153,10 +153,7 @@ export function oidcPlugin(jwtSecret: string) {
       const code = typeof query.code === "string" ? query.code : "";
       if (!code) return callbackPage({ ok: false, title: "No sign-in code", message: "The identity provider sent the browser back without a code.", ...back });
 
-      const { oidc } = AuthSettings.get();
-      if (oidc.issuer !== flow.issuer || oidc.clientId !== flow.clientId) {
-        return callbackPage({ ok: false, title: "The settings changed meanwhile", message: "The identity provider's settings were changed while this was under way. Start again.", ...back });
-      }
+      if (!sameClient(flow)) return callbackPage({ ...SETTINGS_CHANGED, ...back });
 
       return flow.intent === "login"
         ? finishLogin(flow, code, jwtCtx, cookie.anpan_session!, request, server)
@@ -236,6 +233,22 @@ export function oidcPlugin(jwtSecret: string) {
     }, { params: t.Object({ id: t.String({ maxLength: 16 }) }) });
 }
 
+/** Whether the provider settings still name the issuer and client a flow started with. */
+function sameClient(flow: OidcFlow): boolean {
+  const { oidc } = AuthSettings.get();
+  return oidc.issuer === flow.issuer && oidc.clientId === flow.clientId;
+}
+
+const SETTINGS_CHANGED = {
+  ok: false,
+  title: "The settings changed meanwhile",
+  message: "The identity provider's settings were changed while this was under way. Start again.",
+} as const;
+
+const TURNED_OFF = { ok: false, title: "Sign-in with the identity provider is off", message: "It was turned off while you were signing in." } as const;
+
+const SIGNED_OUT = { ok: false, title: "You were signed out meanwhile", message: "Sign in again and start over." } as const;
+
 /** Sign in the linked user, under the sign-in limiter. Never asks for a two-factor code. */
 async function finishLogin(
   flow: OidcFlow,
@@ -246,9 +259,7 @@ async function finishLogin(
   server: Server,
 ): Promise<Response> {
   const back = BACK.login;
-  if (!AuthSettings.oidcUsable()) {
-    return callbackPage({ ok: false, title: "Sign-in with the identity provider is off", message: "It was turned off while you were signing in.", ...back });
-  }
+  if (!AuthSettings.oidcUsable()) return callbackPage({ ...TURNED_OFF, ...back });
   const attempt = signInLimiter.begin(addressOf(server, request), LIMITER_ACCOUNT);
   if ("waitMs" in attempt) {
     return callbackPage({ ok: false, title: "Too many attempts", message: `Try again in ${Math.ceil(attempt.waitMs / 1000)} s.`, ...back });
@@ -274,6 +285,10 @@ async function finishLogin(
         ...back,
       });
     }
+    // Checked again after the round trip to the provider: sign-in with it may have been
+    // turned off, or pointed at another provider or client, while the exchange was waiting.
+    if (!AuthSettings.oidcUsable()) return callbackPage({ ...TURNED_OFF, ...back });
+    if (!sameClient(flow)) return callbackPage({ ...SETTINGS_CHANGED, ...back });
     signInLimiter.succeed(attempt.ticket);
     await issueSession(jwtCtx, sessionCookie, user, request);
     OidcLinkStore.touch(link.id);
@@ -287,8 +302,9 @@ async function finishLogin(
 async function finishForUser(flow: OidcFlow, code: string): Promise<Response> {
   const back = BACK[flow.intent];
   // The session that started it must still be there: signed out meanwhile, nothing is done.
-  if (flow.userId === undefined || flow.sid === undefined || !(await SessionStore.isActive(flow.sid, flow.userId))) {
-    return callbackPage({ ok: false, title: "You were signed out meanwhile", message: "Sign in again and start over.", ...back });
+  const { userId, sid } = flow;
+  if (userId === undefined || sid === undefined || !(await SessionStore.isActive(sid, userId))) {
+    return callbackPage({ ...SIGNED_OUT, ...back });
   }
   let identity;
   try {
@@ -299,9 +315,12 @@ async function finishForUser(flow: OidcFlow, code: string): Promise<Response> {
     }
     throw err;
   }
+  // And again after the round trip, which can take a while: a sign-out while it waited
+  // cancels the link or test as one before it does.
+  if (!(await SessionStore.isActive(sid, userId))) return callbackPage({ ...SIGNED_OUT, ...back });
 
   if (flow.intent === "link") {
-    const outcome = OidcLinkStore.link(flow.userId, identity.issuer, identity.subject, identity.label);
+    const outcome = OidcLinkStore.link(userId, identity.issuer, identity.subject, identity.label);
     if (outcome === "taken") {
       return callbackPage({ ok: false, title: "Already linked elsewhere", message: `${identity.label ?? "This identity"} is linked to another account.`, ...back });
     }

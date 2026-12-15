@@ -94,20 +94,24 @@ beforeAll(async () => {
   session = await signIn();
 });
 afterAll(async () => {
-  // Leave the shared sign-in limiter as found: the failures above count against the in-process
-  // address every test file signs in from, and a right sign-in clears them.
-  provider.reset();
-  await db.delete(oidcLinks).where(eq(oidcLinks.userId, userId));
-  configure();
-  await flow("/api/auth/oidc/link", session);
-  configureUsable();
-  expect((await flow("/api/auth/oidc/login")).res.status).toBe(200);
-  provider.stop();
-  AuthSettings.reset();
-  oidcClient.forget();
-  TwoFactorStore.disable(userId);
-  await db.delete(oidcLinks).where(eq(oidcLinks.userId, userId));
-  await db.delete(users).where(eq(users.id, userId));
+  try {
+    // Leave the shared sign-in limiter as found: the failures above count against the
+    // in-process address every test file signs in from, and a right sign-in clears them.
+    provider.reset();
+    await db.delete(oidcLinks).where(eq(oidcLinks.userId, userId));
+    configure();
+    await flow("/api/auth/oidc/link", session);
+    configureUsable();
+    expect((await flow("/api/auth/oidc/login")).res.status).toBe(200);
+  } finally {
+    // Whatever happened above: no fake provider or saved settings left for the next file.
+    provider.stop();
+    AuthSettings.reset();
+    oidcClient.forget();
+    TwoFactorStore.disable(userId);
+    await db.delete(oidcLinks).where(eq(oidcLinks.userId, userId));
+    await db.delete(users).where(eq(users.id, userId));
+  }
 });
 beforeEach(async () => {
   provider.reset();
@@ -314,6 +318,20 @@ describe("linking and signing in", () => {
     expect((await json(await call("GET", "/api/auth/oidc/links", { cookie: session }))).links).toEqual([]);
   });
 
+  test("a link or test whose session signs out while the provider exchange waits does nothing", async () => {
+    for (const path of ["/api/auth/oidc/link", "/api/auth/oidc/test"]) {
+      const own = await signIn();
+      provider.tamper.duringToken = async () => {
+        expect((await call("POST", "/api/auth/logout", { cookie: own })).status).toBe(200);
+      };
+      const { html } = await flow(path, own);
+      expect(html).toContain("signed out meanwhile");
+      provider.tamper = {};
+    }
+    expect((await json(await call("GET", "/api/auth/oidc/links", { cookie: session }))).links).toEqual([]);
+    expect(AuthSettings.get().oidc.verified).toBeNull();
+  });
+
   test("unlinking: refused for someone else's, and then the identity no longer signs in", async () => {
     await flow("/api/auth/oidc/link", session);
     const [link] = (await json(await call("GET", "/api/auth/oidc/links", { cookie: session }))).links as { id: number }[];
@@ -407,6 +425,23 @@ describe("refused callbacks and starts", () => {
     const res = await callback(started.callbackUrl!, started.binding!.pair);
     expect(await res.text()).toContain("turned off");
     expect(setCookie(res, "anpan_session")).toBeNull();
+  });
+
+  test("a sign-in turned off, or moved to another client, while the provider exchange waits gets no session", async () => {
+    await flow("/api/auth/oidc/link", session);
+    const changes: [() => void, string][] = [
+      [() => AuthSettings.save({ ...AuthSettings.get(), oidc: { ...AuthSettings.get().oidc, enabled: false } }), "turned off"],
+      // Still on and tested, but for another client than the one this sign-in went to.
+      [() => configure({ enabled: true, clientId: "another-client", verified: { issuer: provider.issuer, clientId: "another-client", at: Date.now() } }), "changed meanwhile"],
+    ];
+    for (const [change, expected] of changes) {
+      configureUsable();
+      provider.tamper.duringToken = change;
+      const { res, html } = await flow("/api/auth/oidc/login");
+      expect(html).toContain(expected);
+      expect(setCookie(res, "anpan_session")).toBeNull();
+      provider.tamper = {};
+    }
   });
 
   test("API keys are refused by every route that is not the sign-in itself", async () => {
