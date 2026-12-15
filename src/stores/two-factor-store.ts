@@ -1,25 +1,15 @@
-import { and, count, eq, gte, isNull, lt, or } from "drizzle-orm";
+import { and, count, eq, isNull, lt, or } from "drizzle-orm";
 import { db } from "../db/index";
-import { recoveryCodes, sessions, users } from "../db/schema";
+import { recoveryCodes, users } from "../db/schema";
 import { hashRecoveryCode, matchTotp } from "../lib/totp";
 import { SessionStore } from "./session-store";
+import type { Asker } from "./session-store";
 
-/**
- * Who asks for a change: the browser session, and the user's password version when it was
- * checked. A change is made only while both still hold, checked in the same transaction as the
- * write: a password change meanwhile ends the session and bumps the version, and must win.
- */
-export interface Asker { sid: string; tokenVersion: number }
-
+export type { Asker } from "./session-store";
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 function stillValid(tx: Tx, userId: number, asker: Asker | undefined): boolean {
-  if (!asker) return true;
-  const user = tx.select({ v: users.tokenVersion }).from(users).where(eq(users.id, userId)).get();
-  const session = tx.select({ id: sessions.id }).from(sessions)
-    // Not past its lifetime either: one that ran out while the password was being checked.
-    .where(and(eq(sessions.id, asker.sid), eq(sessions.userId, userId), gte(sessions.createdAt, SessionStore.cutoff()))).get();
-  return !!user && (user.v ?? 0) === asker.tokenVersion && !!session;
+  return !asker || SessionStore.holds(userId, asker, tx);
 }
 
 /** Two-factor sign-in for a user: the authenticator app's secret, and the recovery codes. */

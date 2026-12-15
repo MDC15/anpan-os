@@ -191,7 +191,11 @@ export function isLoopbackHost(hostname: string): boolean {
 export interface GuardContext {
   /** The request comes from the local network; see lib/request-locality. */
   local: boolean;
-  /** The hostname of the page that sent it (its Origin), or null when there is none. */
+  /**
+   * The hostname of the page that sent it, where a passkey could be used: null when it is not
+   * known, or when `passkey_allowed_origins` does not list the page's origin (passkey sign-in
+   * is refused there, so no passkey counts as a way in from it).
+   */
   hostname: string | null;
   /** The user has two-factor sign-in on. */
   hasTotp: boolean;
@@ -293,6 +297,15 @@ export class AuthSettings {
   /** Whether password sign-in (and setup) is accepted for a request, local or not. */
   static passwordAllowed(local: boolean): boolean {
     return !this.locks().password && (this.get().passwordScope === "everywhere" || local);
+  }
+
+  /**
+   * Whether config.toml's `passkey_allowed_origins` lets a page at `origin` use passkeys.
+   * An empty list accepts every origin.
+   */
+  static passkeyOriginAllowed(origin: string): boolean {
+    const list = config.passkeyAllowedOrigins;
+    return list.length === 0 || list.includes(origin);
   }
 
   /** Whether passkeys may be used and registered. */

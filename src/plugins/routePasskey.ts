@@ -10,7 +10,6 @@ import type {
   RegistrationResponseJSON,
   AuthenticationResponseJSON,
 } from "@simplewebauthn/server";
-import { config } from "../config";
 import { AuthSettings } from "../lib/auth-settings";
 import { withAuthStateLock } from "../lib/auth-state-lock";
 import { requestIsLocal } from "../lib/request-locality";
@@ -54,15 +53,8 @@ function rpIdFromOrigin(origin: string): string {
   }
 }
 
-/**
- * Check that the request origin is permitted.
- * If passkey_allowed_origins is empty, every origin is accepted.
- */
-function originAllowed(origin: string): boolean {
-  const list = config.passkeyAllowedOrigins;
-  if (list.length === 0) return true;
-  return list.includes(origin);
-}
+/** Whether passkey_allowed_origins permits the request origin; the lockout guard uses the same rule. */
+const originAllowed = (origin: string) => AuthSettings.passkeyOriginAllowed(origin);
 
 // ─── Cookie schema (same as authPlugin) ──────────────────────────────────────
 
@@ -179,14 +171,22 @@ export function passkeyPlugin(jwtSecret: string) {
           return { error: "Authentication not verified" };
         }
 
-        await PasskeyStore.updateCounter(passkey.id, verification.authenticationInfo.newCounter);
+        // Checked again once verified, and the session issued, under the lock a settings save
+        // takes: passkeys turned off while this was verified must not still sign someone in.
+        return withAuthStateLock(async () => {
+          if (!AuthSettings.passkeysOn()) {
+            set.status = 403;
+            return { error: "Passkey auth is disabled" };
+          }
+          await PasskeyStore.updateCounter(passkey.id, verification.authenticationInfo.newCounter);
 
-        const dbUser = await UserStore.findById(passkey.userId);
-        if (!dbUser) { set.status = 500; return { error: "User not found" }; }
+          const dbUser = await UserStore.findById(passkey.userId);
+          if (!dbUser) { set.status = 500; return { error: "User not found" }; }
 
-        await issueSession(jwtCtx, anpan_session, dbUser, request);
+          await issueSession(jwtCtx, anpan_session, dbUser, request);
 
-        return { ok: true, username: dbUser.username, avatarUrl: avatarUrlOf(dbUser) };
+          return { ok: true, username: dbUser.username, avatarUrl: avatarUrlOf(dbUser) };
+        });
       },
       {
         cookie: cookieSchema,
@@ -302,17 +302,25 @@ export function passkeyPlugin(jwtSecret: string) {
         }
 
         const { credential } = verification.registrationInfo;
+        const userId = entry.userId;
 
-        await PasskeyStore.create({
-          userId:       entry.userId,
-          credentialId: credential.id,
-          publicKey:    Buffer.from(credential.publicKey).toString("base64url"),
-          counter:      credential.counter,
-          rpId:         entry.rpId,
-          deviceName:   body.deviceName?.trim() || undefined,
+        // As for sign-in: checked again once verified, and stored under the settings lock.
+        return withAuthStateLock(async () => {
+          if (!AuthSettings.passkeysOn()) {
+            set.status = 403;
+            return { error: "Passkey auth is disabled" };
+          }
+          await PasskeyStore.create({
+            userId,
+            credentialId: credential.id,
+            publicKey:    Buffer.from(credential.publicKey).toString("base64url"),
+            counter:      credential.counter,
+            rpId:         entry.rpId,
+            deviceName:   body.deviceName?.trim() || undefined,
+          });
+
+          return { ok: true };
         });
-
-        return { ok: true };
       },
       {
         body: t.Object({

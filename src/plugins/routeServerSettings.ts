@@ -12,6 +12,7 @@ import { oidcClient } from "../lib/oidc";
 import { reauthenticate } from "../lib/reauth";
 import { verifySession } from "../lib/session-auth";
 import { guardContextFor } from "../lib/sign-in-reach";
+import { SessionStore } from "../stores/session-store";
 
 const cookieSchema = t.Cookie({ anpan_session: t.Optional(t.String()) });
 
@@ -74,8 +75,9 @@ export function serverSettingsPlugin(jwtSecret: string) {
       return { session };
     })
 
+    // A same-origin GET carries no Origin: the view may read the page's address from Host.
     .get("/auth", async ({ session, request, server }) =>
-      view(AuthSettings.get(), await guardContextFor(session.user.id, request, server)))
+      view(AuthSettings.get(), await guardContextFor(session.user.id, request, server, { forDisplay: true })))
 
     .put("/auth", async ({ session, body, request, server, set }) => {
       // Who gets in is changed here: a stolen session alone must not be enough to open it up.
@@ -93,6 +95,12 @@ export function serverSettingsPlugin(jwtSecret: string) {
         const problem = settingsProblem(current, next, ctx);
         if (problem) return status(422, { error: problem });
 
+        // The session again, right before the save with no await between: a password change
+        // while the password above was checked, or the guard's reads, ends this session and must
+        // win over a policy change made from it. As two-factor disable does (TwoFactorStore).
+        if (!SessionStore.holds(session.user.id, { sid: session.sid, tokenVersion: session.user.tokenVersion ?? 0 })) {
+          return status(401, { error: "You were signed out meanwhile — sign in again" });
+        }
         AuthSettings.save(next);
         // A new issuer is read afresh, not from what was discovered for the old one.
         if (next.oidc.issuer !== current.oidc.issuer) oidcClient.forget();

@@ -337,6 +337,40 @@ describe("password only on the local network", () => {
       await db.delete(passkeys).where(eq(passkeys.userId, userId));
     }
   });
+
+  test("a passkey at an origin passkey_allowed_origins leaves out is no way in there", async () => {
+    await db.insert(passkeys).values({ userId, credentialId: `origin-${username}`, publicKey: "x", counter: 0, rpId: PUBLIC });
+    try {
+      Object.defineProperty(config, "passkeyAllowedOrigins", { value: ["https://elsewhere.example"], configurable: true });
+      try {
+        // The login route would refuse that passkey here, so it cannot be what keeps a way in.
+        const res = await call("PUT", "/api/settings/auth", { body: body({ passwordScope: "local" }), host: PUBLIC });
+        expect(res.status).toBe(422);
+        expect(String((await json(res)).error)).toContain("no way to sign in from this address");
+        // Listed, it counts again. (It must also be an allowed origin for the cross-site check.)
+        Object.defineProperty(config, "passkeyAllowedOrigins", { value: [`http://${PUBLIC}`], configurable: true });
+        expect((await call("PUT", "/api/settings/auth", { body: body({ passwordScope: "local" }), host: PUBLIC })).status).toBe(200);
+      } finally {
+        Reflect.deleteProperty(config, "passkeyAllowedOrigins");
+      }
+    } finally {
+      await db.delete(passkeys).where(eq(passkeys.userId, userId));
+    }
+  });
+
+  test("the page's view, a GET with no Origin, still sees the passkey for its address", async () => {
+    AuthSettings.save({ ...defaultAuthSettings(), passwordScope: "local" });
+    await db.insert(passkeys).values({ userId, credentialId: `view-${username}`, publicKey: "x", counter: 0, rpId: PUBLIC });
+    try {
+      const view = await json(await call("GET", "/api/settings/auth", { host: PUBLIC }));
+      expect(view).toMatchObject({ here: { local: false, passkey: true, waysIn: ["passkey"] } });
+      // At another address that passkey does not work, and the view says so.
+      const elsewhere = await json(await call("GET", "/api/settings/auth", { host: "other.example.com" }));
+      expect(elsewhere).toMatchObject({ here: { passkey: false, waysIn: [] } });
+    } finally {
+      await db.delete(passkeys).where(eq(passkeys.userId, userId));
+    }
+  });
 });
 
 describe("passkeys and config.toml's lock", () => {
@@ -417,6 +451,22 @@ describe("changes made at the same moment", () => {
     });
     return { paused, release, restore: () => spy.mockRestore() };
   }
+
+  test("a save whose session is signed out while it is checked saves nothing", async () => {
+    const own = /anpan_session=[^;]+/.exec((await login()).headers.get("set-cookie") ?? "")![0];
+    // The guard's read is the last await before the save: the sign-out lands in it.
+    const spy = spyOn(TwoFactorStore, "isEnabled").mockImplementationOnce(async () => {
+      expect((await call("POST", "/api/auth/logout", { body: {}, cookie: own })).status).toBe(200);
+      return false;
+    });
+    try {
+      const res = await call("PUT", "/api/settings/auth", { body: body({ passkeys: false }), cookie: own });
+      expect(res.status).toBe(401);
+      expect(AuthSettings.get().passkeys).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 
   test("requiring two-factor while it is being turned off: the turning off is refused", async () => {
     const secret = newTotpSecret();
