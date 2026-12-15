@@ -8,6 +8,7 @@ import { useAuthStore } from "../stores/authStore";
 import { useShallow } from "zustand/react/shallow";
 import { browserSupportsWebAuthn } from "@simplewebauthn/browser";
 import { LogIn } from "lucide-react";
+import { useOnPageRestore } from "../lib/restored-page";
 
 const webAuthnSupported = browserSupportsWebAuthn();
 
@@ -31,6 +32,8 @@ export function LoginPage({ onSuccess }: { onSuccess: (username: string) => Prom
   // One way of signing in at a time: a password accepted while the identity provider's start
   // is pending would sign in, and then that start would still navigate away to the provider.
   const busy = loading || pkLoading || oidcLoading;
+  // Back from the provider without signing in: the restored page must not stay disabled.
+  useOnPageRestore(() => setOidcLoading(false));
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();

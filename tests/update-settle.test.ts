@@ -197,10 +197,13 @@ describe("a sweep running during an update", () => {
     spies.push(spyOn(registry, "fetchRemoteDigest").mockResolvedValue({ digest: "sha256:new", usedGetFallback: false, rateLimitRemaining: null, error: null }));
     // The update's settle lands between that write and its announcement. It sees no update
     // waiting, so changes (and announces) nothing itself.
+    // Its answer is kept and checked after the run: an expect failing inside the worker
+    // would be caught by the sweep and end the run as failed, not fail this test.
     const realProgress = UpdateCheckStore.recordProgress.bind(UpdateCheckStore);
+    let settled = null as Awaited<ReturnType<typeof updateChecker.settleAfterUpdate>> | null;
     spies.push(spyOn(UpdateCheckStore, "recordProgress").mockImplementationOnce(async (...args) => {
       await realProgress(...args);
-      expect(await updateChecker.settleAfterUpdate("app")).toEqual({ cleared: [], kept: [] });
+      settled = await updateChecker.settleAfterUpdate("app");
     }));
 
     const ac = new AbortController();
@@ -213,6 +216,9 @@ describe("a sweep running during an update", () => {
     }
     ac.abort();
 
+    expect(settled).toEqual({ cleared: [], kept: [] });
+    const finished = events.find((e): e is Extract<CheckerEvent, { type: "finished" }> => e.type === "finished");
+    expect(finished?.run.status).toBe("done");
     const results = events.filter((e): e is Extract<CheckerEvent, { type: "result" }> => e.type === "result");
     expect(results.map(e => e.result.hasUpdate)).toEqual([false]);
   });

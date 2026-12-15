@@ -6,6 +6,7 @@ import { PasswordPrompt } from "./PasswordPrompt";
 import { PRIMARY_BUTTON, QUIET_BUTTON } from "./styles";
 import { api } from "../../lib/api";
 import { useToastStore } from "../../stores/toastStore";
+import { useOnPageRestore } from "../../lib/restored-page";
 
 /** GET /api/auth/oidc/links, as the server answers it. */
 type Links = Extract<NonNullable<Awaited<ReturnType<typeof api.api.auth.oidc.links.get>>["data"]>, { links: object }>;
@@ -67,6 +68,8 @@ export function OidcLinksSection() {
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // Back from the provider without linking: the restored page must not stay busy.
+  useOnPageRestore(() => setBusy(false));
 
   const generation = useRef(0);
   const load = useCallback(async () => {

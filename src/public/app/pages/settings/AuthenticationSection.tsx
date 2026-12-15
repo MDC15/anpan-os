@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useOnPageRestore } from "../../lib/restored-page";
 import { CheckCircle2, Copy, FlaskConical, Loader2, Lock, Save } from "lucide-react";
 import { Pane } from "../account/Pane";
 import { Section } from "../account/Section";
@@ -6,7 +7,7 @@ import { PasswordPrompt } from "../account/PasswordPrompt";
 import { INPUT, LABEL, PRIMARY_BUTTON, QUIET_BUTTON } from "../account/styles";
 import { Switch } from "../../components/Switch";
 import { api } from "../../lib/api";
-import { keepEdits } from "../../lib/keep-edits";
+import { keepEdits, keepTestedOnly } from "../../lib/keep-edits";
 import { useAuthStore } from "../../stores/authStore";
 import { useToastStore } from "../../stores/toastStore";
 
@@ -108,6 +109,8 @@ export function AuthenticationSection({ hidden, onNavigate }: { hidden: boolean;
   const [loadError, setLoadError] = useState("");
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  // Back from the provider without finishing the test: the restored page must not stay busy.
+  useOnPageRestore(() => setTesting(false));
   const [error, setError] = useState("");
   const [askPassword, setAskPassword] = useState(false);
   const [password, setPassword] = useState("");
@@ -213,7 +216,8 @@ export function AuthenticationSection({ hidden, onNavigate }: { hidden: boolean;
       }
       if (data && "settings" in data) {
         setView(data);
-        setForm(now => (now ? keepEdits(formFrom(data), sent, now) : formFrom(data)));
+        const fresh = formFrom(data);
+        setForm(now => (now ? keepTestedOnly(keepEdits(fresh, sent, now), fresh, data.oidcStatus.verified) : fresh));
         setAskPassword(false);
         setPassword("");
         useToastStore.getState().push("Authentication settings saved", "success");
