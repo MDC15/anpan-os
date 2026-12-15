@@ -9,6 +9,7 @@ import { ChangePasswordForm } from "./account/ChangePasswordForm";
 import { DockerHubForm } from "./account/DockerHubForm";
 import { PasskeysSection } from "./account/PasskeysSection";
 import { TwoFactorSection } from "./account/TwoFactorSection";
+import { OidcLinksSection } from "./account/OidcLinksSection";
 import { Avatar } from "../components/Avatar";
 import { CARD, LABEL, QUIET_BUTTON, TARGET } from "./account/styles";
 import { signOut } from "../lib/sign-out";
@@ -194,6 +195,7 @@ export function AccountPage({ onNavigate }: { onNavigate: (path: string) => void
                 <PasswordCard onChanged={() => setKeysGeneration(g => g + 1)} />
                 <TwoFactorSection />
                 <PasskeysSection />
+                <OidcLinksSection />
               </div>
             </Pane>
           )}

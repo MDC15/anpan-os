@@ -6,10 +6,17 @@ import {
 import { api } from "../lib/api";
 import type { View, AuthStatus } from "../types";
 
-interface LoginMethods {
+/** What the sign-in page offers, as the server says for where this browser is. */
+export interface LoginMethods {
   form:    boolean;
+  /** The password works, but only on the local network, and this is not it. */
+  formLocalOnly: boolean;
   passkey: boolean;
+  /** Sign-in with the identity provider, and its button's text; null when not offered. */
+  oidc:    { label: string } | null;
 }
+
+const DEFAULT_METHODS: LoginMethods = { form: true, formLocalOnly: false, passkey: true, oidc: null };
 
 interface AuthState {
   view:         View;
@@ -63,13 +70,13 @@ async function checkPasskeys(): Promise<boolean> {
 async function fetchLoginMethods(): Promise<LoginMethods> {
   try {
     const { data } = await api.api.auth.methods.get();
-    if (data && typeof (data as LoginMethods).form === "boolean" && typeof (data as LoginMethods).passkey === "boolean") {
-      return data as LoginMethods;
+    if (data && typeof data.form === "boolean" && typeof data.passkey === "boolean") {
+      return { ...DEFAULT_METHODS, ...data };
     }
   } catch {
     // ignore — fall through to default
   }
-  return { form: true, passkey: true };
+  return DEFAULT_METHODS;
 }
 
 /**
@@ -107,7 +114,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   username:     "",
   avatarUrl:    null,
   hasPasskey:   null,
-  loginMethods: { form: true, passkey: true },
+  loginMethods: DEFAULT_METHODS,
 
   checkAuth: async () => {
     try {
