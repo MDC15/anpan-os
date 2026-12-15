@@ -13,9 +13,9 @@ export async function runResetUser(): Promise<never> {
   await db.delete(apiKeys);
   await db.delete(oidcLinks);
   await db.delete(users);
-  // A server that requires two-factor sign-in would refuse to let the new admin turn it off
-  // until it is on; start that over too. The rest of the sign-in settings stay: they are the
-  // server's, not the old account's, and the password on the local network always works.
+  // The new admin starts without two-factor sign-in, so a requirement for it described an
+  // account that is gone; it is cleared. The other sign-in settings are the server's and stay:
+  // setup works from the local network whatever they say.
   const settings = AuthSettings.get();
   if (settings.requireTwoFactor) AuthSettings.save({ ...settings, requireTwoFactor: false });
   // The only place users are deleted, so the only place their avatar files must go too.
