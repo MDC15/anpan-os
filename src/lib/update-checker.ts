@@ -257,24 +257,22 @@ class UpdateChecker {
         const outcome = await this.checkOne(target, tokenCache, signal, credentials);
         if (signal.aborted) return;
 
-        // The stack was updated while this image was being checked: the local digest read
-        // may predate the pull, and writing it would bring back the badge the update just
-        // settled (see settleAfterUpdate). The settled row is the newer truth; keep it.
-        const superseded = UpdateCheckStore.updatedSince(target.stack, checkStartedAt);
-
         // Publishing the stored row rather than the raw outcome means subscribers and a
-        // page reload see byte-identical data. Null means the stack was deleted mid-sweep.
-        const row = superseded
-          ? null
-          : await UpdateCheckStore.putResult(runId, { ...target, ...outcome }, opts.sweepStartedAt);
+        // page reload see byte-identical data. Null means the stack was deleted mid-sweep,
+        // or updated while this image was being checked: the local digest read may predate
+        // the pull, and writing it would bring back the badge the update just settled (see
+        // settleAfterUpdate). putResult checks that in the same turn as its write.
+        const row = await UpdateCheckStore.putResult(runId, { ...target, ...outcome }, opts.sweepStartedAt, checkStartedAt);
         if (row && outcome.hasUpdate) updatesFound++;
         if (outcome.usedGetFallback)  getFallbacks++;
         completed++;
 
         await UpdateCheckStore.recordProgress(runId, completed, updatesFound, getFallbacks);
 
-        // Checked again: the stack may have been deleted while recordProgress was awaited.
-        if (row && !UpdateCheckStore.isFenced(row.stack, opts.sweepStartedAt)) {
+        // Checked again: the stack may have been deleted, or updated and settled, while
+        // recordProgress was awaited. A settle publishes the rows it changes itself.
+        if (row && !UpdateCheckStore.isFenced(row.stack, opts.sweepStartedAt)
+          && !UpdateCheckStore.updatedSince(row.stack, checkStartedAt)) {
           this.bus.publish({ type: "result", result: row });
         }
         this.bus.publish({ type: "progress", completed, total: targets.length, updatesFound });

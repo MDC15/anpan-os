@@ -9,6 +9,9 @@
  */
 import { test, expect, describe, afterEach, beforeEach, spyOn } from "bun:test";
 import { updateChecker, type CheckerEvent } from "../src/lib/update-checker";
+import { eq } from "drizzle-orm";
+import { db } from "../src/db/index";
+import { imageUpdateState } from "../src/db/schema";
 import { UpdateCheckStore } from "../src/stores/update-check-store";
 import { DockerClient } from "../src/lib/docker";
 import * as registry from "../src/lib/registry";
@@ -89,6 +92,25 @@ describe("settleAfterUpdate", () => {
 });
 
 describe("a sweep running during an update", () => {
+  test("putResult drops a result whose check began before the stack settled, in the same turn as its write", async () => {
+    const image = "ghcr.io/acme/web:1";
+    await seed("settled", image, { hasUpdate: false, localDigest: "sha256:new", remoteDigest: "sha256:new" });
+    const run = await UpdateCheckStore.createRun(true, 1);
+    const checkStartedAt = Date.now();
+    UpdateCheckStore.noteUpdated("settled", checkStartedAt + 1);
+
+    const stale = { stack: "settled", image, hasUpdate: true, localDigest: "sha256:old", remoteDigest: "sha256:new" };
+    expect(await UpdateCheckStore.putResult(run.id, stale, undefined, checkStartedAt)).toBeNull();
+    expect((await UpdateCheckStore.stateFor("settled"))[0]).toMatchObject({ hasUpdate: false, localDigest: "sha256:new" });
+
+    // Written before the call returns, not a microtask later: nothing can settle the stack
+    // between the check and the write.
+    const fresh = UpdateCheckStore.putResult(run.id, { ...stale, hasUpdate: false, localDigest: "sha256:new" }, undefined, checkStartedAt + 2);
+    const stored = db.select().from(imageUpdateState).where(eq(imageUpdateState.stack, "settled")).get();
+    expect(stored?.runId).toBe(run.id);
+    expect(await fresh).toMatchObject({ hasUpdate: false, localDigest: "sha256:new", runId: run.id });
+  });
+
   test("drops a result whose check began before the update settled, so the badge stays gone", async () => {
     const image = "ghcr.io/acme/web:1";
     await seed("app", image, { hasUpdate: true, localDigest: "sha256:old", remoteDigest: "sha256:new" });

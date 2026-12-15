@@ -123,15 +123,24 @@ export class UpdateCheckStore {
    * `firstSeenAt` is preserved while an update remains outstanding and cleared once the
    * digests agree again, so it answers "how long has this been waiting" without a history
    * table behind it.
+   *
+   * @param sweepStartedAt - When the sweep began: a stack deleted since is not written back.
+   * @param checkStartedAt - When this image's check began: a stack updated since is not
+   *   written over (see {@link noteUpdated}).
    */
-  static async putResult(runId: number, r: ResultInput, sweepStartedAt?: number): Promise<ImageUpdateStateRow | null> {
+  static async putResult(runId: number, r: ResultInput, sweepStartedAt?: number, checkStartedAt?: number): Promise<ImageUpdateStateRow | null> {
     // Null, like a failed write: the sweep then neither counts nor publishes it.
     if (UpdateCheckStore.isFenced(r.stack, sweepStartedAt)) return null;
+    // A check that began before the stack's update settled may hold the digest from before
+    // the pull; the settled row is newer. Checked here, in the same synchronous turn as the
+    // write below (run(), not await): an awaited write runs a microtask later, and a settle
+    // landing in that gap would be overwritten.
+    if (checkStartedAt !== undefined && UpdateCheckStore.updatedSince(r.stack, checkStartedAt)) return null;
     const hasUpdate = r.hasUpdate ?? false;
     const now = new Date();
     const nowSeconds = Math.floor(now.getTime() / 1000);
 
-    await db.insert(imageUpdateState)
+    db.insert(imageUpdateState)
       .values({
         stack: r.stack,
         image: r.image,
@@ -161,10 +170,7 @@ export class UpdateCheckStore {
             : sql`NULL`,
         },
       })
-      // Returning the stored row saves the caller a read: the sweep previously fetched
-      // every row after each image to find the one it had just written, which is a full
-      // table scan per image with six workers on one SQLite connection.
-      .returning();
+      .run();
 
     const rows = await db.select().from(imageUpdateState)
       .where(and(eq(imageUpdateState.stack, r.stack), eq(imageUpdateState.image, r.image)))
