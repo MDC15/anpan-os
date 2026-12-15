@@ -182,6 +182,16 @@ export class UpdateCheckStore {
     return db.select().from(imageUpdateState).orderBy(imageUpdateState.stack, imageUpdateState.image);
   }
 
+  /**
+   * One image's stored row, read synchronously: a caller can publish it in the same turn, so
+   * no write lands between what it read and what it announces.
+   */
+  static currentRow(stack: string, image: string): ImageUpdateStateRow | null {
+    return db.select().from(imageUpdateState)
+      .where(and(eq(imageUpdateState.stack, stack), eq(imageUpdateState.image, image)))
+      .get() ?? null;
+  }
+
   /** Every stored row for one stack. */
   static async stateFor(stack: string): Promise<ImageUpdateStateRow[]> {
     return db.select().from(imageUpdateState)
@@ -196,8 +206,14 @@ export class UpdateCheckStore {
    * The remote digest is set to the local one because a pull by tag fetches whatever the
    * registry serves for that tag at that moment: as of the pull, the two agree. Returns the
    * stored row, or null when there was none to update.
+   *
+   * Only while the row is still `seen`, the one the caller read before asking Docker: a check
+   * that began after the update may have written a newer result meanwhile (a newer digest
+   * on the registry, say), and that one stands. Compared field by field, checkedAt included —
+   * it is kept in whole seconds, so the digests and run say which check wrote it too.
    */
-  static async markCurrent(stack: string, image: string, digest: string): Promise<ImageUpdateStateRow | null> {
+  static async markCurrent(stack: string, image: string, digest: string, seen: ImageUpdateStateRow): Promise<ImageUpdateStateRow | null> {
+    const same = <T>(column: Parameters<typeof eq>[0], value: T | null) => (value === null ? isNull(column) : eq(column, value));
     const rows = await db.update(imageUpdateState)
       .set({
         localDigest: digest,
@@ -208,7 +224,14 @@ export class UpdateCheckStore {
         firstSeenAt: null,
         checkedAt: new Date(),
       })
-      .where(and(eq(imageUpdateState.stack, stack), eq(imageUpdateState.image, image)))
+      .where(and(
+        eq(imageUpdateState.stack, stack), eq(imageUpdateState.image, image),
+        same(imageUpdateState.localDigest, seen.localDigest),
+        same(imageUpdateState.remoteDigest, seen.remoteDigest),
+        eq(imageUpdateState.hasUpdate, seen.hasUpdate),
+        eq(imageUpdateState.checkedAt, seen.checkedAt),
+        same(imageUpdateState.runId, seen.runId),
+      ))
       .returning();
     return rows[0] ?? null;
   }

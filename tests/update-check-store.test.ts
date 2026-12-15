@@ -124,18 +124,32 @@ describe("state", () => {
 describe("after an update", () => {
   test("markCurrent clears the update and its age, and returns the stored row", async () => {
     const run = await UpdateCheckStore.createRun(false, 2);
-    await UpdateCheckStore.putResult(run.id, { stack: "s", image: "a:1", hasUpdate: true, localDigest: "sha256:old", remoteDigest: "sha256:new" });
+    const seen = await UpdateCheckStore.putResult(run.id, { stack: "s", image: "a:1", hasUpdate: true, localDigest: "sha256:old", remoteDigest: "sha256:new" });
     await UpdateCheckStore.putResult(run.id, { stack: "other", image: "a:1", hasUpdate: true, localDigest: "sha256:old", remoteDigest: "sha256:new" });
 
-    const row = await UpdateCheckStore.markCurrent("s", "a:1", "sha256:new");
+    const row = await UpdateCheckStore.markCurrent("s", "a:1", "sha256:new", seen!);
     expect(row).toMatchObject({ stack: "s", image: "a:1", hasUpdate: false, localDigest: "sha256:new", remoteDigest: "sha256:new", firstSeenAt: null });
     // Only that stack's row: the same image in another stack was not updated.
     expect((await UpdateCheckStore.outdated()).map(r => r.stack)).toEqual(["other"]);
   });
 
   test("markCurrent creates nothing for an image that has no row", async () => {
-    expect(await UpdateCheckStore.markCurrent("s", "never-checked:1", "sha256:x")).toBeNull();
-    expect(await UpdateCheckStore.allState()).toEqual([]);
+    const run = await UpdateCheckStore.createRun(false, 1);
+    const elsewhere = await UpdateCheckStore.putResult(run.id, { stack: "t", image: "a:1", hasUpdate: true, localDigest: "sha256:old", remoteDigest: "sha256:new" });
+    expect(await UpdateCheckStore.markCurrent("s", "never-checked:1", "sha256:x", elsewhere!)).toBeNull();
+    expect((await UpdateCheckStore.allState()).map(r => r.stack)).toEqual(["t"]);
+  });
+
+  test("markCurrent leaves a row that a newer check wrote after it was read", async () => {
+    const run = await UpdateCheckStore.createRun(false, 2);
+    const seen = await UpdateCheckStore.putResult(run.id, { stack: "s", image: "a:1", hasUpdate: true, localDigest: "sha256:A", remoteDigest: "sha256:B" });
+    // While the settle asked Docker: a check begun after the update found B on disk, and C
+    // already on the registry.
+    const newer = await UpdateCheckStore.createRun(false, 1);
+    await UpdateCheckStore.putResult(newer.id, { stack: "s", image: "a:1", hasUpdate: true, localDigest: "sha256:B", remoteDigest: "sha256:C" });
+
+    expect(await UpdateCheckStore.markCurrent("s", "a:1", "sha256:B", seen!)).toBeNull();
+    expect((await UpdateCheckStore.stateFor("s"))[0]).toMatchObject({ hasUpdate: true, localDigest: "sha256:B", remoteDigest: "sha256:C" });
   });
 
   test("stateFor returns one stack's rows only", async () => {

@@ -81,6 +81,27 @@ describe("settleAfterUpdate", () => {
     expect(events[0]).toMatchObject({ type: "result", result: { stack: "app", image: "ghcr.io/acme/web:1", hasUpdate: false } });
   });
 
+  test("a Docker inspect that stalls is given up on: by its timeout, or when the job is cancelled", async () => {
+    await seed("app", "ghcr.io/acme/web:1", { hasUpdate: true, localDigest: "sha256:old", remoteDigest: "sha256:new" });
+    await seed("app", "ghcr.io/acme/db:1",  { hasUpdate: true, localDigest: "sha256:db", remoteDigest: "sha256:db2" });
+    // Docker never answers; only the request's signal ends it, as for the real socket fetch.
+    const stalled = spyOn(DockerClient, "getLocalDigest").mockImplementation((_image, signal) => new Promise(resolve => {
+      signal?.addEventListener("abort", () => resolve(null), { once: true });
+    }));
+    spies.push(stalled);
+
+    expect(await updateChecker.settleAfterUpdate("app", { inspectTimeoutMs: 20 })).toEqual({ cleared: [], kept: ["ghcr.io/acme/db:1", "ghcr.io/acme/web:1"] });
+
+    const job = new AbortController();
+    const settling = updateChecker.settleAfterUpdate("app", { signal: job.signal });
+    await Bun.sleep(10);
+    job.abort();
+    // The second image is not asked about once cancelled.
+    expect(await settling).toEqual({ cleared: [], kept: ["ghcr.io/acme/db:1", "ghcr.io/acme/web:1"] });
+    expect(stalled).toHaveBeenCalledTimes(3);
+    expect((await UpdateCheckStore.outdated())).toHaveLength(2);
+  });
+
   test("asks Docker nothing when the stack has no update waiting", async () => {
     await seed("app", "ghcr.io/acme/ok:1", { hasUpdate: false, localDigest: "sha256:ok", remoteDigest: "sha256:ok" });
     const digest = spyOn(DockerClient, "getLocalDigest").mockResolvedValue("sha256:ok");
@@ -156,6 +177,42 @@ describe("a sweep running during an update", () => {
 
     expect((await UpdateCheckStore.allState())[0]).toMatchObject({ hasUpdate: false, localDigest: "sha256:new" });
     // The settled row was published; the stale sweep result was not.
+    const results = events.filter((e): e is Extract<CheckerEvent, { type: "result" }> => e.type === "result");
+    expect(results.map(e => e.result.hasUpdate)).toEqual([false]);
+  });
+  test("a result written before the update settled, and left as it was, still reaches clients", async () => {
+    const image = "ghcr.io/acme/web:1";
+    // The badge clients have: an update was waiting.
+    await seed("app", image, { hasUpdate: true, localDigest: "sha256:old", remoteDigest: "sha256:new" });
+
+    // The sweep's check began after the pull: it reads the new image, and writes no update.
+    spies.push(spyOn(DockerClient, "getLocalDigest").mockResolvedValue("sha256:new"));
+    spies.push(spyOn(DockerClient, "listContainers").mockResolvedValue({
+      ok: true,
+      data: [{ Id: "c1", Names: ["/app-web-1"], Image: image, Labels: { "com.docker.compose.project": "app" } }],
+    } as unknown as Awaited<ReturnType<typeof DockerClient.listContainers>>));
+    spies.push(spyOn(dockerCredentials, "loadDockerCredentials").mockResolvedValue(
+      undefined as unknown as Awaited<ReturnType<typeof dockerCredentials.loadDockerCredentials>>,
+    ));
+    spies.push(spyOn(registry, "fetchRemoteDigest").mockResolvedValue({ digest: "sha256:new", usedGetFallback: false, rateLimitRemaining: null, error: null }));
+    // The update's settle lands between that write and its announcement. It sees no update
+    // waiting, so changes (and announces) nothing itself.
+    const realProgress = UpdateCheckStore.recordProgress.bind(UpdateCheckStore);
+    spies.push(spyOn(UpdateCheckStore, "recordProgress").mockImplementationOnce(async (...args) => {
+      await realProgress(...args);
+      expect(await updateChecker.settleAfterUpdate("app")).toEqual({ cleared: [], kept: [] });
+    }));
+
+    const ac = new AbortController();
+    const sub = updateChecker.attach(ac.signal);
+    expect((await updateChecker.start({ stack: "app" })).started).toBe(true);
+    const events: CheckerEvent[] = [];
+    for await (const e of sub.events) {
+      events.push(e);
+      if (e.type === "finished") break;
+    }
+    ac.abort();
+
     const results = events.filter((e): e is Extract<CheckerEvent, { type: "result" }> => e.type === "result");
     expect(results.map(e => e.result.hasUpdate)).toEqual([false]);
   });

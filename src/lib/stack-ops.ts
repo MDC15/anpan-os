@@ -481,7 +481,7 @@ export async function runUpdate(ctx: JobContext, name: string, dir: string): Pro
   ctx.step(`Restarting ${name} on the new images`);
   await composeUp(ctx, name, dir);
   try {
-    const { kept } = await updateChecker.settleAfterUpdate(name);
+    const { kept } = await updateChecker.settleAfterUpdate(name, { signal: ctx.signal });
     for (const image of kept) ctx.log(`${image}: still shown as having an update (the image on disk did not change, or Docker could not be asked)`);
   } catch (err) {
     ctx.log(`Could not refresh the update status of ${name}: ${err instanceof Error ? err.message : String(err)}`);
