@@ -5,7 +5,7 @@ import {
   MoreVertical, GripVertical, ExternalLink,
   Pencil, RefreshCcw, ArrowRightLeft, HardDrive, ArrowUp, RefreshCw } from "lucide-react";
 import type { ComposeOrigin, Stack, StackAction } from "./types";
-import { buildLaunchUrl, launchLabel, stackStateColor } from "./utils";
+import { buildLaunch, launchLabel, stackStateColor } from "./utils";
 import { useSystemStore } from "../../stores/systemStore";
 import { useUpdateCheckStore } from "../../stores/updateCheckStore";
 import { AnchoredMenu } from "../../components/AnchoredMenu";
@@ -160,7 +160,8 @@ export function StackTile({
   const [menuOpen, setMenuOpen] = useState(false);
   const menuButton  = useRef<HTMLButtonElement>(null);
   const closeMenu   = useCallback(() => setMenuOpen(false), []);
-  const launchUrl   = buildLaunchUrl(stack);
+  const launch      = buildLaunch(stack);
+  const launchUrl   = launch.url;
   const title       = stack.meta?.title ?? stack.name;
   const icon        = stack.meta?.icon ?? stack.icon ?? null;
   const initial     = stack.name.charAt(0).toUpperCase();
@@ -232,6 +233,14 @@ export function StackTile({
             >
               <ExternalLink size={10} /> Open {launchLabel(launchUrl)}
             </a>
+          )}
+          {launch.needsLinkFor && (
+            <p
+              className="text-[10px] text-gray-500"
+              title={`Opened at ${launch.needsLinkFor}, a blank address would open anpan-os itself.${stack.origin === "managed" ? " Add a link for this host under Edit, App Config." : ""}`}
+            >
+              No link from this host
+            </p>
           )}
           {stack.origin && (
             <div className="flex justify-center">
