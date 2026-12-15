@@ -1,4 +1,6 @@
 import { Elysia, ElysiaCustomStatusResponse, InvalidFileType } from "elysia";
+// Embedded as text, so the single-file build serves it with nothing on disk.
+import anpanIconSvg from "./public/anpan-icon.svg" with { type: "text" };
 import { authPlugin } from "./plugins/routeAuth";
 import { passkeyPlugin } from "./plugins/routePasskey";
 import { apiPlugin } from "./plugins/routeApi";
@@ -125,6 +127,13 @@ export function createApp(jwtSecret: string) {
     .use(openapiPlugin(jwtSecret))
     // `instance` tells one server process from the next; see lib/instance.
     .get("/api/health", () => ({ status: "ok", instance: INSTANCE_ID }))
+    // The logo at a fixed address, for whatever must link to it from outside the app: an
+    // identity provider's client logo, a bookmark, another dashboard. The app's own pages
+    // use the bundled copy, whose name changes with each build. A static Response, like
+    // /api/* below, so it outranks the page's catch-all GET /*.
+    .get("/anpan-icon.svg", new Response(anpanIconSvg, {
+      headers: { "content-type": "image/svg+xml", "cache-control": "public, max-age=86400" },
+    }))
     // The SPA's catch-all GET /* would otherwise answer an unknown API path with the app's
     // HTML and a 200, so a client calling a removed endpoint got a page instead of an error.
     // A static Response, not a function: the SPA bundle lives in Bun.serve's native route

@@ -1,4 +1,5 @@
 import React from "react";
+import { AnpanLogo } from "./AnpanLogo";
 
 export function AuthCard({ title, subtitle, children }: {
   title: string;
@@ -9,8 +10,8 @@ export function AuthCard({ title, subtitle, children }: {
     <div className="flex items-center justify-center min-h-screen bg-gray-950 px-4">
       <div className="w-full max-w-sm -mt-12">
         <div className="text-center mb-8">
-          <span className="text-4xl">🍞</span>
-          <h1 className="text-2xl font-bold text-white mt-2">anpan-os</h1>
+          <AnpanLogo size={64} className="mx-auto" />
+          <h1 className="text-2xl font-bold text-white mt-3">anpan-os</h1>
           {subtitle && <p className="text-gray-400 text-sm mt-1">{subtitle}</p>}
         </div>
 

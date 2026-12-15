@@ -15,6 +15,7 @@ import { usePowerStore } from "../../stores/powerStore";
 import type { PowerAction } from "../../lib/power-flow";
 import { UpdatesMenu } from "./UpdatesMenu";
 import { JobsMenu } from "./JobsMenu";
+import { AnpanLogo } from "../../components/AnpanLogo";
 
 interface NavItem {
   icon: React.ReactNode;
@@ -156,7 +157,7 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
         className="flex items-center gap-2.5 shrink-0 rounded-lg px-1 py-0.5 hover:bg-gray-800 transition-colors"
         aria-label="Go to dashboard"
       >
-        <span className="text-lg">🍞</span>
+        <AnpanLogo size={24} />
         <span className="font-bold text-amber-400 tracking-wide">anpan-os</span>
       </button>
 

@@ -52,3 +52,33 @@ describe("compose stack names in the path", () => {
     }
   });
 });
+
+describe("the logo at a fixed address", () => {
+  test("GET /anpan-icon.svg is the SVG, cacheable, without signing in", async () => {
+    const res = await req("GET", "/anpan-icon.svg");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/svg+xml");
+    expect(res.headers.get("cache-control")).toContain("max-age=");
+    const body = await res.text();
+    expect(body.startsWith("<svg")).toBe(true);
+    expect(body).toBe(await Bun.file(new URL("../src/public/anpan-icon.svg", import.meta.url)).text());
+  });
+
+  test("it outranks the page's catch-all on a real server", async () => {
+    // app.handle never consults Bun.serve's native route table, where the page's GET /*
+    // lives; only a listening server shows which of the two answers.
+    const { appPlugin } = await import("../src/plugins/routeApp");
+    const server = createApp(TEST_JWT).use(appPlugin).listen({ port: 0, hostname: "127.0.0.1" });
+    try {
+      const base = `http://127.0.0.1:${server.server!.port}`;
+      const icon = await fetch(`${base}/anpan-icon.svg`);
+      expect(icon.headers.get("content-type")).toBe("image/svg+xml");
+      expect((await icon.text()).startsWith("<svg")).toBe(true);
+      // Any other path is still the page.
+      const page = await fetch(`${base}/settings/authentication`);
+      expect(page.headers.get("content-type")).toContain("text/html");
+    } finally {
+      await server.stop(true);
+    }
+  });
+});
