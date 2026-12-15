@@ -12,6 +12,7 @@ import type {
 } from "@simplewebauthn/server";
 import { config } from "../config";
 import { AuthSettings } from "../lib/auth-settings";
+import { withAuthStateLock } from "../lib/auth-state-lock";
 import { requestIsLocal } from "../lib/request-locality";
 import { OidcLinkStore } from "../stores/oidc-link-store";
 import { avatarUrlOf } from "../lib/avatar";
@@ -360,35 +361,39 @@ export function passkeyPlugin(jwtSecret: string) {
       async ({ user, params, set, request, server }) => {
         const dbUser = await UserStore.findByUsername(user.username);
         if (!dbUser) { set.status = 404; return { error: "User not found" }; }
-        // Where the password does not work from here — turned off in config.toml, or limited
-        // to the local network and this is not it — and no linked identity provider does
-        // either, passkeys are the only way in, and the last one for this address must stay.
-        const passwordHere = AuthSettings.passwordAllowed(requestIsLocal(request, server));
-        const settings = AuthSettings.get();
-        const oidcHere = AuthSettings.oidcUsable() && OidcLinkStore.countAt(dbUser.id, settings.oidc.issuer) > 0;
-        if (!passwordHere && !oidcHere) {
-          const why = AuthSettings.locks().password ? "password sign-in is turned off" : "password sign-in works only on the local network";
-          // The address of the page that sent it. A request with no Origin is not from a browser
-          // page, and nothing else it carries can be trusted for this: Host and X-Forwarded-Host
-          // are the client's to set, and the URL is the internal address behind a proxy. Then
-          // every address is kept: null protects the removed passkey's own.
-          const origin = request.headers.get("origin");
-          const here = origin ? rpIdFromOrigin(origin) : null;
-          const outcome = PasskeyStore.deleteUnlessLast(Number(params.id), dbUser.id, here);
-          if (outcome === "last") {
-            set.status = 409;
-            return { error: `This is your only way to sign in from here: ${why}. Add another passkey first.` };
+        // Under the lock an unlink also takes: each counts on the other way in still being
+        // there, so the two at once must not both go through.
+        return withAuthStateLock(async () => {
+          // Where the password does not work from here — turned off in config.toml, or limited
+          // to the local network and this is not it — and no linked identity provider does
+          // either, passkeys are the only way in, and the last one for this address must stay.
+          const passwordHere = AuthSettings.passwordAllowed(requestIsLocal(request, server));
+          const settings = AuthSettings.get();
+          const oidcHere = AuthSettings.oidcUsable() && OidcLinkStore.countAt(dbUser.id, settings.oidc.issuer) > 0;
+          if (!passwordHere && !oidcHere) {
+            const why = AuthSettings.locks().password ? "password sign-in is turned off" : "password sign-in works only on the local network";
+            // The address of the page that sent it. A request with no Origin is not from a browser
+            // page, and nothing else it carries can be trusted for this: Host and X-Forwarded-Host
+            // are the client's to set, and the URL is the internal address behind a proxy. Then
+            // every address is kept: null protects the removed passkey's own.
+            const origin = request.headers.get("origin");
+            const here = origin ? rpIdFromOrigin(origin) : null;
+            const outcome = PasskeyStore.deleteUnlessLast(Number(params.id), dbUser.id, here);
+            if (outcome === "last") {
+              set.status = 409;
+              return { error: `This is your only way to sign in from here: ${why}. Add another passkey first.` };
+            }
+            if (outcome === "last-here") {
+              set.status = 409;
+              return { error: `This is the only passkey that works at this address, and ${why}. Add another one here first.` };
+            }
+            if (outcome === "missing") { set.status = 404; return { error: "Credential not found" }; }
+            return { ok: true };
           }
-          if (outcome === "last-here") {
-            set.status = 409;
-            return { error: `This is the only passkey that works at this address, and ${why}. Add another one here first.` };
-          }
-          if (outcome === "missing") { set.status = 404; return { error: "Credential not found" }; }
+          const deleted = await PasskeyStore.delete(Number(params.id), dbUser.id);
+          if (!deleted) { set.status = 404; return { error: "Credential not found" }; }
           return { ok: true };
-        }
-        const deleted = await PasskeyStore.delete(Number(params.id), dbUser.id);
-        if (!deleted) { set.status = 404; return { error: "Credential not found" }; }
-        return { ok: true };
+        });
       },
       { params: t.Object({ id: t.String() }) },
     );

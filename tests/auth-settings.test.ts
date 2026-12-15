@@ -1,4 +1,4 @@
-import { test, expect, describe, beforeAll, afterAll, beforeEach } from "bun:test";
+import { test, expect, describe, beforeAll, afterAll, beforeEach, spyOn } from "bun:test";
 import { eq } from "drizzle-orm";
 import { createApp } from "../src/app";
 import { config } from "../src/config";
@@ -11,6 +11,7 @@ import {
 import type { AuthSettingsInput, GuardContext, StoredAuthSettings } from "../src/lib/auth-settings";
 import { hostnameOfHost, isLocalRequest, isPrivateAddress } from "../src/lib/request-locality";
 import { base32Decode, hotp, newRecoveryCodes, newTotpSecret, stepAt } from "../src/lib/totp";
+import { PasskeyStore } from "../src/stores/passkey-store";
 import { TwoFactorStore } from "../src/stores/two-factor-store";
 import { UserStore } from "../src/stores/user-store";
 import { TEST_JWT } from "./helpers";
@@ -393,5 +394,79 @@ describe("requiring two-factor sign-in", () => {
 
     expect((await call("PUT", "/api/settings/auth", { body: body({ requireTwoFactor: false }) })).status).toBe(200);
     expect((await call("POST", "/api/auth/2fa/disable", { body: { code: code(secret) } })).status).toBe(200);
+  });
+});
+
+describe("changes made at the same moment", () => {
+  const code = (secret: string) => hotp(base32Decode(secret), stepAt(Date.now()));
+
+  /**
+   * Make the next call of a store read wait, once it has read, until released: a request
+   * paused between its check and its write, for another to run in the gap.
+   */
+  function holdNextRead<A extends unknown[], R>(obj: object, name: string, real: (...args: A) => Promise<R>) {
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    let reached!: () => void;
+    const paused = new Promise<void>(r => { reached = r; });
+    const spy = spyOn(obj as Record<string, (...args: A) => Promise<R>>, name).mockImplementationOnce(async (...args: A) => {
+      const value = await real(...args);
+      reached();
+      await gate;
+      return value;
+    });
+    return { paused, release, restore: () => spy.mockRestore() };
+  }
+
+  test("requiring two-factor while it is being turned off: the turning off is refused", async () => {
+    const secret = newTotpSecret();
+    TwoFactorStore.enable(userId, secret, stepAt(Date.now()) - 2, newRecoveryCodes());
+    const held = holdNextRead(TwoFactorStore, "isEnabled", TwoFactorStore.isEnabled.bind(TwoFactorStore));
+    try {
+      // The save has seen two-factor on, and waits before saving the requirement.
+      const save = call("PUT", "/api/settings/auth", { body: body({ requireTwoFactor: true }) });
+      await held.paused;
+      const off = call("POST", "/api/auth/2fa/disable", { body: { code: code(secret) } });
+      await Bun.sleep(50);   // time to finish, if nothing made it wait
+      held.release();
+      const [saved, turnedOff] = await Promise.all([save, off]);
+      expect(saved.status).toBe(200);
+      expect(turnedOff.status).toBe(409);
+      expect(AuthSettings.get().requireTwoFactor).toBe(true);
+      expect(await TwoFactorStore.isEnabled(userId)).toBe(true);
+    } finally {
+      held.restore();
+      TwoFactorStore.disable(userId);
+    }
+  });
+
+  test("removing the last passkey and the last linked identity at once: one is refused", async () => {
+    const issuer = "https://id.example.com";
+    const s = defaultAuthSettings();
+    AuthSettings.save({
+      ...s,
+      passwordScope: "local",
+      oidc: { ...s.oidc, enabled: true, issuer, clientId: "c", verified: { issuer, clientId: "c", at: Date.now() } },
+    });
+    const [pk] = await db.insert(passkeys).values({ userId, credentialId: `race-${username}`, publicKey: "x", counter: 0, rpId: PUBLIC }).returning();
+    const [link] = await db.insert(oidcLinks).values({ userId, issuer, subject: `race-${username}` }).returning();
+    const held = holdNextRead(PasskeyStore, "findByUserId", PasskeyStore.findByUserId.bind(PasskeyStore));
+    try {
+      // From a public address, where only the passkey and the identity work. The unlink has
+      // counted the passkey, and waits before unlinking.
+      const unlink = call("DELETE", `/api/auth/oidc/links/${link!.id}`, { host: PUBLIC });
+      await held.paused;
+      const remove = call("DELETE", `/api/auth/passkey/credentials/${pk!.id}`, { host: PUBLIC });
+      await Bun.sleep(50);
+      held.release();
+      const [unlinked, removed] = await Promise.all([unlink, remove]);
+      expect(unlinked.status).toBe(200);
+      expect(removed.status).toBe(409);
+      expect(await db.select().from(passkeys).where(eq(passkeys.userId, userId))).toHaveLength(1);
+    } finally {
+      held.restore();
+      await db.delete(passkeys).where(eq(passkeys.userId, userId));
+      await db.delete(oidcLinks).where(eq(oidcLinks.userId, userId));
+    }
   });
 });

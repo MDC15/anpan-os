@@ -4,6 +4,7 @@ import { jwt } from "@elysiajs/jwt";
 import { originGuard } from "./originGuard";
 import { bearerCredential } from "../lib/api-key-auth";
 import { AuthSettings, oidcConfigured, waysIn } from "../lib/auth-settings";
+import { withAuthStateLock } from "../lib/auth-state-lock";
 import { OidcError, oidcClient, randomToken } from "../lib/oidc";
 import { FLOW_COOKIE, FLOW_COOKIE_PATH, callbackPage, hashBinding, oidcFlows } from "../lib/oidc-flows";
 import type { OidcFlow, OidcIntent } from "../lib/oidc-flows";
@@ -220,16 +221,19 @@ export function oidcPlugin(jwtSecret: string) {
       const link = Number.isInteger(id) ? OidcLinkStore.findOwn(id, session.user.id) : null;
       if (!link) return status(404, { error: "Linked identity not found" });
 
-      // Not the last way in from where the person is now.
-      const settings = AuthSettings.get();
-      const ctx = await guardContextFor(session.user.id, request, server);
-      const without = { ...ctx, oidcLinksAt: (issuer: string) => ctx.oidcLinksAt(issuer) - (issuer === link.issuer ? 1 : 0) };
-      if (waysIn(settings, ctx).length > 0 && waysIn(settings, without).length === 0) {
-        return status(409, { error: "This is your only way to sign in from here: password sign-in works only on the local network, and you have no passkey for this address. Add one first, or unlink it from the local network." });
-      }
-      if (!OidcLinkStore.unlink(id, session.user.id)) return status(404, { error: "Linked identity not found" });
-      console.log(`[auth] ${session.user.username} unlinked an identity at ${link.issuer}`);
-      return { ok: true };
+      // Not the last way in from where the person is now. Under the lock a passkey removal
+      // also takes, so the two cannot each count on the other and remove both.
+      return withAuthStateLock(async () => {
+        const settings = AuthSettings.get();
+        const ctx = await guardContextFor(session.user.id, request, server);
+        const without = { ...ctx, oidcLinksAt: (issuer: string) => ctx.oidcLinksAt(issuer) - (issuer === link.issuer ? 1 : 0) };
+        if (waysIn(settings, ctx).length > 0 && waysIn(settings, without).length === 0) {
+          return status(409, { error: "This is your only way to sign in from here: password sign-in works only on the local network, and you have no passkey for this address. Add one first, or unlink it from the local network." });
+        }
+        if (!OidcLinkStore.unlink(id, session.user.id)) return status(404, { error: "Linked identity not found" });
+        console.log(`[auth] ${session.user.username} unlinked an identity at ${link.issuer}`);
+        return { ok: true };
+      });
     }, { params: t.Object({ id: t.String({ maxLength: 16 }) }) });
 }
 

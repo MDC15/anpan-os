@@ -9,6 +9,7 @@ import { TwoFactorStore, type Outcome } from "../stores/two-factor-store";
 import { originGuard } from "./originGuard";
 import { twoFactorSignIns } from "../lib/two-factor-signin";
 import { AuthSettings } from "../lib/auth-settings";
+import { withAuthStateLock } from "../lib/auth-state-lock";
 
 const cookieSchema = t.Cookie({ anpan_session: t.Optional(t.String()) });
 
@@ -54,6 +55,9 @@ export function withCode(
 
 /** The session, and the password version it was verified at; see TwoFactorStore's Asker. */
 const askerOf = (session: ActiveSession) => ({ sid: session.sid, tokenVersion: session.user.tokenVersion ?? 0 });
+
+const REQUIRED_BY_SERVER =
+  "This server requires two-factor sign-in with the password. Turn that off in Server settings → Authentication first.";
 
 const passwordField = t.Optional(t.String({ maxLength: 1024 }));
 const codeField = t.String({ minLength: 1, maxLength: 64 });
@@ -125,17 +129,19 @@ export function twoFactorPlugin(jwtSecret: string) {
 
     .post("/disable", async ({ session, body, set }) => {
       // Refused before the password is asked for: no answer would change it.
-      if (AuthSettings.get().requireTwoFactor) {
-        return status(409, {
-          error: "This server requires two-factor sign-in with the password. Turn that off in Server settings → Authentication first.",
-        });
-      }
+      if (AuthSettings.get().requireTwoFactor) return status(409, { error: REQUIRED_BY_SERVER });
       const who = await reauthenticate(session.user, session.sid, body.password);
       if (!who.ok) {
         if (who.retryAfterS) set.headers["retry-after"] = String(who.retryAfterS);
         return status(who.status, { error: who.error, passwordRequired: true });
       }
-      const refused = withCode(session.user.id, set, () => TwoFactorStore.disableWithCode(session.user.id, body.code, askerOf(session)));
+      // Checked again, and turned off, under the lock a settings save holds: the requirement
+      // may have been saved while the password was checked, and a save that is requiring it
+      // now must not see two-factor still on and then have it go.
+      const refused = await withAuthStateLock(async () => {
+        if (AuthSettings.get().requireTwoFactor) return status(409, { error: REQUIRED_BY_SERVER });
+        return withCode(session.user.id, set, () => TwoFactorStore.disableWithCode(session.user.id, body.code, askerOf(session)));
+      });
       if (refused) return refused;
       console.log(`[auth] two-factor sign-in turned off for ${session.user.username}`);
       return { ok: true };

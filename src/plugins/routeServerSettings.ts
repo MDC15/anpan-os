@@ -7,6 +7,7 @@ import {
   applyInput, oidcConfigured, oidcUsable, oidcVerified, settingsProblem, waysIn,
 } from "../lib/auth-settings";
 import type { GuardContext, StoredAuthSettings } from "../lib/auth-settings";
+import { withAuthStateLock } from "../lib/auth-state-lock";
 import { oidcClient } from "../lib/oidc";
 import { reauthenticate } from "../lib/reauth";
 import { verifySession } from "../lib/session-auth";
@@ -83,20 +84,24 @@ export function serverSettingsPlugin(jwtSecret: string) {
         if (who.retryAfterS) set.headers["retry-after"] = String(who.retryAfterS);
         return status(who.status, { error: who.error, passwordRequired: true });
       }
-      const ctx = await guardContextFor(session.user.id, request, server);
-      const current = AuthSettings.get();
-      const next = applyInput(current, body, ctx.locks);
-      const problem = settingsProblem(current, next, ctx);
-      if (problem) return status(422, { error: problem });
+      // Checked and saved under the lock that removing a way in also takes: what the guard
+      // counts on (a passkey, a link, two-factor sign-in) cannot go while this is decided.
+      return withAuthStateLock(async () => {
+        const ctx = await guardContextFor(session.user.id, request, server);
+        const current = AuthSettings.get();
+        const next = applyInput(current, body, ctx.locks);
+        const problem = settingsProblem(current, next, ctx);
+        if (problem) return status(422, { error: problem });
 
-      AuthSettings.save(next);
-      // A new issuer is read afresh, not from what was discovered for the old one.
-      if (next.oidc.issuer !== current.oidc.issuer) oidcClient.forget();
-      console.log(`[auth] ${session.user.username} changed the authentication settings: `
-        + `password ${next.passwordScope}, passkeys ${next.passkeys ? "on" : "off"}, `
-        + `two-factor ${next.requireTwoFactor ? "required" : "optional"}, `
-        + `identity provider ${next.oidc.enabled ? "on" : "off"}`);
-      return view(AuthSettings.get(), ctx);
+        AuthSettings.save(next);
+        // A new issuer is read afresh, not from what was discovered for the old one.
+        if (next.oidc.issuer !== current.oidc.issuer) oidcClient.forget();
+        console.log(`[auth] ${session.user.username} changed the authentication settings: `
+          + `password ${next.passwordScope}, passkeys ${next.passkeys ? "on" : "off"}, `
+          + `two-factor ${next.requireTwoFactor ? "required" : "optional"}, `
+          + `identity provider ${next.oidc.enabled ? "on" : "off"}`);
+        return view(AuthSettings.get(), ctx);
+      });
     }, {
       body: t.Object({
         password: t.Optional(t.String({ maxLength: 1024 })),
