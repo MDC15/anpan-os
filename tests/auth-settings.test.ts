@@ -320,7 +320,10 @@ describe("password only on the local network", () => {
     expect((await login(lanHost, { "x-real-ip": "192.168.1.31" })).status).toBe(403);
     // A public name without proxy headers is still not the LAN.
     expect((await login(PUBLIC)).status).toBe(403);
-    expect((await call("POST", "/api/auth/setup", { body: { username: "someone", password }, host: PUBLIC, cookie: null })).status).toBe(403);
+    // Setup too, as after --reset-user: and the refusal says where it can be finished.
+    const setup = await call("POST", "/api/auth/setup", { body: { username: "someone", password }, host: PUBLIC, cookie: null });
+    expect(setup.status).toBe(403);
+    expect(String((await json(setup)).error)).toContain("Open anpan-os by its IP address");
 
     expect(await json(await call("GET", "/api/auth/methods", { host: PUBLIC }))).toMatchObject({ form: false, formLocalOnly: true });
     expect(await json(await call("GET", "/api/auth/methods"))).toMatchObject({ form: true, formLocalOnly: false });

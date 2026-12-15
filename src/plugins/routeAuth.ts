@@ -145,13 +145,23 @@ function tooManyAttempts(
 function passwordRefusal(
   request: Request,
   server: { requestIP(request: Request): { address: string } | null } | null,
+  forSetup = false,
 ): string | null {
   if (AuthSettings.locks().password) return "Form login is disabled";
   if (!AuthSettings.passwordAllowed(requestIsLocal(request, server))) {
-    return "Password sign-in works only on the local network here. Sign in another way, or from the local network.";
+    // Setup has no other way in to point to: after --reset-user there is no account, and the
+    // scope is kept on purpose (opened up, setup through the proxy is a race anyone can win).
+    return forSetup
+      ? SETUP_LOCAL_ONLY
+      : "Password sign-in works only on the local network here. Sign in another way, or from the local network.";
   }
   return null;
 }
+
+/** Why setup is refused through the reverse proxy, and how to finish it. */
+const SETUP_LOCAL_ONLY = "This server accepts the password, and so setup, only on the local network. "
+  + "Open anpan-os by its IP address, localhost or a .local name, straight from this network "
+  + "(not through a reverse proxy or a domain name), and set up the account there.";
 
 /** Returns a 422 JSON response with an `error` field, or null if valid. */
 function checkCredentials(
@@ -237,7 +247,7 @@ export function authPlugin(jwtSecret: string) {
     .post(
       "/setup",
       async ({ body, jwt: jwtCtx, cookie: { anpan_session }, set, request, server }) => {
-        const refused = passwordRefusal(request, server);
+        const refused = passwordRefusal(request, server, true);
         if (refused) { set.status = 403; return { error: refused }; }
 
         const invalid = checkCredentials(body.username, body.password, true);

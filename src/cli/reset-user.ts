@@ -21,5 +21,11 @@ export async function runResetUser(): Promise<never> {
   // The only place users are deleted, so the only place their avatar files must go too.
   await removeAllAvatars();
   console.log("✅ Users table wiped. Restart to create a new admin.");
+  // Kept rather than opened up: through the proxy, setup would go to whoever got there first.
+  if (AuthSettings.get().passwordScope === "local") {
+    console.log("   Password sign-in is limited to the local network, and so is setup: open anpan-os by its\n"
+      + "   IP address, localhost or a .local name from this network (not through a reverse proxy or a\n"
+      + "   domain name) to create the admin.");
+  }
   process.exit(0);
 }

@@ -303,7 +303,7 @@ Running `anpan-os` with no arguments starts the server. These flags run a single
 | `--doctor` | Check required system binaries and report what is missing |
 | `--compose-doctor [--all]` | Report which compose file each stack's containers were created from. Exits non-zero when any stack needs repair, so it can gate a deploy script. `--all` lists healthy stacks too |
 | `--compose-repair <stack…>`<br>`--compose-repair --all` | Re-anchor stacks onto the managed compose folder. Containers are recreated; named volumes and networks are kept |
-| `--reset-user` | Wipe the users table, so the setup wizard runs again on next start |
+| `--reset-user` | Wipe the users table, so the setup wizard runs again on next start. With password sign-in limited to the local network, finish setup from the LAN address |
 | `-v, --version` | Print version |
 | `-h, --help` | Show help |
 
