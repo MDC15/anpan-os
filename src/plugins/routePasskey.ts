@@ -11,6 +11,9 @@ import type {
   AuthenticationResponseJSON,
 } from "@simplewebauthn/server";
 import { config } from "../config";
+import { AuthSettings } from "../lib/auth-settings";
+import { requestIsLocal } from "../lib/request-locality";
+import { OidcLinkStore } from "../stores/oidc-link-store";
 import { avatarUrlOf } from "../lib/avatar";
 import { authGuard } from "./authGuard";
 import { originGuard } from "./originGuard";
@@ -79,7 +82,8 @@ const cookieSchema = t.Cookie({ anpan_session: t.Optional(t.String()) });
  *   GET  /credentials         → list user's passkeys (session required)
  *   PATCH  /credentials/:id   → rename a passkey (session required)
  *   DELETE /credentials/:id   → remove a passkey (session required); not the last one where
- *                               password sign-in is turned off, which would lock the user out
+ *                               neither the password nor a linked identity provider works
+ *                               from here, which would lock the user out
  */
 export function passkeyPlugin(jwtSecret: string) {
   const guard = authGuard(jwtSecret);
@@ -91,7 +95,7 @@ export function passkeyPlugin(jwtSecret: string) {
 
     // ── Login options (public) ────────────────────────────────────────────────
     .post("/login-options", async ({ request, set }) => {
-      if (config.disabledLoginMethods.has("passkey")) {
+      if (!AuthSettings.passkeysOn()) {
         set.status = 403;
         return { error: "Passkey auth is disabled" };
       }
@@ -125,7 +129,7 @@ export function passkeyPlugin(jwtSecret: string) {
     .post(
       "/login-verify",
       async ({ body, jwt: jwtCtx, cookie: { anpan_session }, request, set }) => {
-        if (config.disabledLoginMethods.has("passkey")) {
+        if (!AuthSettings.passkeysOn()) {
           set.status = 403;
           return { error: "Passkey auth is disabled" };
         }
@@ -194,7 +198,7 @@ export function passkeyPlugin(jwtSecret: string) {
 
     // ── Register options ─────────────────────────────────────────────────────
     .post("/register-options", async ({ user, request, set, body, jwt: jwtCtx, cookie: { anpan_session } }) => {
-      if (config.disabledLoginMethods.has("passkey")) {
+      if (!AuthSettings.passkeysOn()) {
         set.status = 403;
         return { error: "Passkey auth is disabled" };
       }
@@ -254,7 +258,7 @@ export function passkeyPlugin(jwtSecret: string) {
     .post(
       "/register-verify",
       async ({ body, request, set }) => {
-        if (config.disabledLoginMethods.has("passkey")) {
+        if (!AuthSettings.passkeysOn()) {
           set.status = 403;
           return { error: "Passkey auth is disabled" };
         }
@@ -353,11 +357,17 @@ export function passkeyPlugin(jwtSecret: string) {
     // ── Delete credential ────────────────────────────────────────────────────
     .delete(
       "/credentials/:id",
-      async ({ user, params, set, request }) => {
+      async ({ user, params, set, request, server }) => {
         const dbUser = await UserStore.findByUsername(user.username);
         if (!dbUser) { set.status = 404; return { error: "User not found" }; }
-        // With password sign-in turned off, passkeys are the only way in.
-        if (config.disabledLoginMethods.has("form")) {
+        // Where the password does not work from here — turned off in config.toml, or limited
+        // to the local network and this is not it — and no linked identity provider does
+        // either, passkeys are the only way in, and the last one for this address must stay.
+        const passwordHere = AuthSettings.passwordAllowed(requestIsLocal(request, server));
+        const settings = AuthSettings.get();
+        const oidcHere = AuthSettings.oidcUsable() && OidcLinkStore.countAt(dbUser.id, settings.oidc.issuer) > 0;
+        if (!passwordHere && !oidcHere) {
+          const why = AuthSettings.locks().password ? "password sign-in is turned off" : "password sign-in works only on the local network";
           // The address of the page that sent it. A request with no Origin is not from a browser
           // page, and nothing else it carries can be trusted for this: Host and X-Forwarded-Host
           // are the client's to set, and the URL is the internal address behind a proxy. Then
@@ -367,11 +377,11 @@ export function passkeyPlugin(jwtSecret: string) {
           const outcome = PasskeyStore.deleteUnlessLast(Number(params.id), dbUser.id, here);
           if (outcome === "last") {
             set.status = 409;
-            return { error: "This is your only way to sign in: password sign-in is turned off. Add another passkey first." };
+            return { error: `This is your only way to sign in from here: ${why}. Add another passkey first.` };
           }
           if (outcome === "last-here") {
             set.status = 409;
-            return { error: "This is the only passkey that works at this address, and password sign-in is turned off. Add another one here first." };
+            return { error: `This is the only passkey that works at this address, and ${why}. Add another one here first.` };
           }
           if (outcome === "missing") { set.status = 404; return { error: "Credential not found" }; }
           return { ok: true };

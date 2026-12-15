@@ -70,6 +70,16 @@ const MATRIX: Row[] = [
   ["PUT",    "/api/auth/password",                       false, false, false],
   ["POST",   "/api/auth/passkey/register-options",       false, false, false],
   ["GET",    "/api/auth/passkey/credentials",            false, false, false],
+  ["GET",    "/api/auth/methods",                        false, false, false],
+  ["POST",   "/api/auth/oidc/login",                     false, false, false],
+  ["POST",   "/api/auth/oidc/link",                      false, false, false],
+  ["POST",   "/api/auth/oidc/test",                      false, false, false],
+  ["GET",    "/api/auth/oidc/links",                     false, false, false],
+  ["DELETE", "/api/auth/oidc/links/3",                   false, false, false],
+  ["GET",    "/api/auth/oidc/callback",                  false, false, false],
+  ["GET",    "/api/settings/auth",                       false, false, false],
+  ["PUT",    "/api/settings/auth",                       false, false, false],
+  ["GET",    "/api/settings",                            false, false, false],
 
   // A prefix nobody has classified yet is full-only.
   ["GET",    "/api/widgets",                             false, false, true ],
@@ -128,6 +138,7 @@ describe("keyMayAccess — path tricks", () => {
     // /api/api-keysx is not key management, so it falls to the full-only catch-all.
     expect(keyMayAccess("full", "GET", "/api/api-keysx")).toBe(true);
     expect(keyMayAccess("full", "GET", "/api/authority")).toBe(true);
+    expect(keyMayAccess("full", "GET", "/api/settingsx")).toBe(true);
   });
 
   test("query, fragment, trailing and doubled slashes do not change the answer", () => {

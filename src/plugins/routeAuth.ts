@@ -1,6 +1,5 @@
 import { Elysia, t } from "elysia";
 import { jwt } from "@elysiajs/jwt";
-import { config } from "../config";
 import { UserStore } from "../stores/user-store";
 import { SettingsStore } from "../stores/settings-store";
 import { commands } from "../lib/commands";
@@ -10,12 +9,14 @@ import { SessionStore } from "../stores/session-store";
 import { KeyedLock } from "../lib/keyed-lock";
 import { forgetApiKeyUse } from "../lib/api-key-auth";
 import { LoginThrottle } from "../lib/login-throttle";
-import { SignInLimiter } from "../lib/sign-in-limiter";
+import { signInLimiter } from "../lib/sign-in-limiter";
 import { terminals } from "../lib/terminals";
 import { twoFactorSignIns } from "../lib/two-factor-signin";
 import { TwoFactorStore } from "../stores/two-factor-store";
 import { originGuard } from "./originGuard";
 import { bearerCredential } from "../lib/api-key-auth";
+import { AuthSettings } from "../lib/auth-settings";
+import { requestIsLocal } from "../lib/request-locality";
 import {
   AVATAR_MAX_BYTES, AVATAR_TYPES, avatarPath, avatarUrlOf, removeAvatar, sniffAvatarType, writeAvatar,
 } from "../lib/avatar";
@@ -97,9 +98,9 @@ const cookieSchema = t.Cookie({
   anpan_session: t.Optional(t.String()),
 });
 
-/**
- * Password sign-in draws on three budgets -- address and username, address alone, and
- * account alone -- so none can be sidestepped through the others. See SignInLimiter.
+/*
+ * Password sign-in draws on three budgets (signInLimiter) -- address and username, address
+ * alone, and account alone -- so none can be sidestepped through the others. See SignInLimiter.
  *
  * Addresses are the connection's own. X-Forwarded-For is written by whoever sends the
  * request, so trusting it would let a guesser present a fresh address on every attempt.
@@ -108,7 +109,6 @@ const cookieSchema = t.Cookie({
  * attacker's repeated failures delay everyone's sign-in through the proxy, up to 30 s an
  * attempt. A sign-in from the LAN keeps its own address.
  */
-const signInLimiter = new SignInLimiter();
 
 /**
  * Wrong current-password guesses on the password-change form, per session -- see the
@@ -136,6 +136,21 @@ function tooManyAttempts(
   set.status = 429;
   set.headers["retry-after"] = String(seconds);
   return { error: `Too many failed attempts — try again in ${seconds} s` };
+}
+
+/**
+ * Why password sign-in (or setup) is refused for this request, or null when it is accepted:
+ * turned off in config.toml, or limited to the local network and this request is not from it.
+ */
+function passwordRefusal(
+  request: Request,
+  server: { requestIP(request: Request): { address: string } | null } | null,
+): string | null {
+  if (AuthSettings.locks().password) return "Form login is disabled";
+  if (!AuthSettings.passwordAllowed(requestIsLocal(request, server))) {
+    return "Password sign-in works only on the local network here. Sign in another way, or from the local network.";
+  }
+  return null;
 }
 
 /** Returns a 422 JSON response with an `error` field, or null if valid. */
@@ -189,11 +204,18 @@ export function authPlugin(jwtSecret: string) {
     .use(jwt({ name: "jwt", secret: jwtSecret, exp: "7d" }))
     .guard({ cookie: cookieSchema })
 
-    .get("/methods", () => {
-      const disabled = config.disabledLoginMethods;
+    // What the sign-in page offers here. `form` depends on where the request comes from:
+    // with password sign-in limited to the local network, it is off for everyone else, and
+    // `formLocalOnly` lets the page say why rather than show no form at all.
+    .get("/methods", ({ request, server }) => {
+      const local = requestIsLocal(request, server);
+      const settings = AuthSettings.get();
+      const form = AuthSettings.passwordAllowed(local);
       return {
-        form:    !disabled.has("form"),
-        passkey: !disabled.has("passkey"),
+        form,
+        formLocalOnly: !form && !AuthSettings.locks().password,
+        passkey: AuthSettings.passkeysOn(),
+        oidc: AuthSettings.oidcUsable() ? { label: settings.oidc.label } : null,
       };
     })
 
@@ -214,11 +236,9 @@ export function authPlugin(jwtSecret: string) {
 
     .post(
       "/setup",
-      async ({ body, jwt: jwtCtx, cookie: { anpan_session }, set, request }) => {
-        if (config.disabledLoginMethods.has("form")) {
-          set.status = 403;
-          return { error: "Form login is disabled" };
-        }
+      async ({ body, jwt: jwtCtx, cookie: { anpan_session }, set, request, server }) => {
+        const refused = passwordRefusal(request, server);
+        if (refused) { set.status = 403; return { error: refused }; }
 
         const invalid = checkCredentials(body.username, body.password, true);
         if (invalid) return invalid;
@@ -243,10 +263,8 @@ export function authPlugin(jwtSecret: string) {
     .post(
       "/login",
       async ({ body, jwt: jwtCtx, cookie: { anpan_session }, set, request, server }) => {
-        if (config.disabledLoginMethods.has("form")) {
-          set.status = 403;
-          return { error: "Form login is disabled" };
-        }
+        const refused = passwordRefusal(request, server);
+        if (refused) { set.status = 403; return { error: refused }; }
 
         // Validate before hitting the DB — usernameField/passwordField use minLength:1
         // so TypeBox already rejects missing fields; this catches empty-string values
