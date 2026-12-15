@@ -54,6 +54,8 @@ Manage Docker Compose stacks, browse files, monitor system resources, and instal
 - **Passkeys** — sign in with a fingerprint, face or security key. Add one per device and a spare; each can be renamed or removed, and the list shows where each works and when it was last used
 - **Two-factor sign-in** — after the password, a 6-digit code from an authenticator app, with 10 one-time recovery codes for a lost phone. Signing in with a passkey does not ask for it. Adding a passkey or changing two-factor sign-in asks for your password again, unless you signed in moments ago. Locked out of both? `sudo anpan-os --reset-user` starts the account over
 - **Auth** — JWT session login; bcrypt password storage; in-app password change
+- **Pocket ID sign-in** — sign in through Pocket ID or another OpenID Connect provider, once your identity there is linked to your account. See [Authentication settings](#authentication-settings)
+- **Server settings** — how people sign in, changed in the browser without a restart: password everywhere or only on the local network, passkeys, requiring two-factor sign-in, Pocket ID. See [Authentication settings](#authentication-settings)
 - **Account page** — avatar, password, two-factor sign-in, passkeys, Docker Hub sign-in and API keys in one place, opened from your name in the top bar
 - **API keys** — scoped Bearer tokens so scripts and AI agents can manage stacks through anpan-os, with an OpenAPI description of every route. See [API access](#api-access)
 - **MCP for AI agents** — Claude Code and other MCP clients manage apps through anpan-os at `/api/mcp`, with tools limited by the API key's scope. See [MCP access](#mcp-access)
@@ -380,6 +382,28 @@ Or in a project's `.mcp.json`, keeping the key in an environment variable:
 
 ---
 
+## Authentication settings
+
+**Server settings → Authentication** (in the menu under your name, next to Account) decides how people sign in. Changes take effect as soon as they are saved, no restart. Saving asks for your password again unless you signed in moments ago. An install that never saved them behaves as before: password everywhere, passkeys on, no Pocket ID.
+
+- **Password sign-in: everywhere, or only on the local network.** "Only on the local network" accepts the password (and first-time setup) only when all of these hold: anpan-os is opened by an IP address, `localhost` or a `.local` name; the connection itself comes from a private or loopback address; and the request did not come through a reverse proxy (it carries no `X-Forwarded-For`, `X-Real-IP`, `Forwarded` or `X-Forwarded-Host`). So `https://192.168.1.10:5000` on your network works, and `https://anpan.example.com` through Nginx Proxy Manager does not, even from inside the house. There is no "off": if Pocket ID or the proxy is down, the password on the local network is how you get back in.
+- **Passkeys** on or off.
+- **Require two-factor sign-in with the password.** Can be turned on once your account has two-factor sign-in on, and while it is on, two-factor sign-in cannot be turned off in Account → Security. Passkeys and Pocket ID do not ask for the code.
+- **No lockout.** Saving refuses a combination that would leave you no way to sign in from where you are now, such as password local-only with no passkey for this address and no linked, tested Pocket ID. Unlinking the last identity, or removing the last passkey for this address, is refused the same way. On the local network the password always works, so nothing can lock you out there.
+- **config.toml wins.** A method turned off with `disable_login_method` under `[auth]` stays off whatever is saved here; the page shows it locked ("turned off in config.toml"), and saving cannot turn it back on. Use it to switch a method off for good, outside the reach of anyone signed in.
+
+### Pocket ID
+
+1. In Pocket ID, create an OIDC client for anpan-os. Add the **callback URL** shown on the settings page (`https://<address>/api/auth/oidc/callback`), once for each address you open anpan-os at: the domain and the LAN IP. Scopes: `openid profile email`. Pocket ID can make it a public client (no secret, PKCE only); anpan-os works either way.
+2. In **Server settings → Authentication**, enter Pocket ID's **issuer URL** (its address, exactly as it names itself, with no slash at the end), the **client ID** and the **client secret**, and save. The secret is never shown again; leave the field blank to keep it.
+3. Press **Test**. You sign in at Pocket ID and come back; nothing changes about who is signed in here. Sign-in with Pocket ID can be turned on only after a test succeeds, and changing the issuer or client ID needs a new one.
+4. Turn on **Show "Sign in with Pocket ID" on the sign-in page** (the label is yours to change) and save.
+5. In **Account → Security**, press **Link Pocket ID**. Only identities linked there can sign in: anpan-os matches the identity's issuer and subject, never an email address or username, so a Pocket ID account you did not link gets a refusal. Linking also counts as a successful test.
+
+Pocket ID runs on this same machine behind the reverse proxy, so it is only as available as they are; keep the password on the local network, or a passkey, as the way back in.
+
+---
+
 ## Terminal
 
 **Menu → Terminal** opens a terminal on the machine, in a new tab. It starts at the system's login prompt: sign in with a Linux or macOS username and password, not the anpan-os ones, and use `sudo` from there. anpan-os runs as root, but the terminal is never root's by itself. An account without a password, such as one that only uses SSH keys, cannot log in.
@@ -418,6 +442,10 @@ root = "/"   # root path the file manager can browse
 [terminal]
 # enabled = true           # false removes the terminal in the browser
 # record_commands = true   # false stops keeping a record of the commands run in it
+
+[auth]
+# disable_login_method = []   # "form" (password) and/or "passkey": off for good, whatever
+#                             # Server settings → Authentication says. Needs a restart.
 ```
 
 All runtime data (config, database, compose files) lives under `/var/lib/anpan-os/` by default — easy to back up or relocate.
