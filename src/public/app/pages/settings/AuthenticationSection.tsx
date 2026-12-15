@@ -169,6 +169,21 @@ export function AuthenticationSection({ hidden, onNavigate }: { hidden: boolean;
     });
   };
 
+  /**
+   * The sign-in page's methods follow the settings; keep the store's copy current. Apart from
+   * the save: it is done by then, so a failure here must not make it look uncertain.
+   */
+  const refreshLoginMethods = async () => {
+    try {
+      const methods = await api.api.auth.methods.get();
+      if (methods.data) {
+        useAuthStore.setState(s => ({ loginMethods: { ...s.loginMethods, ...methods.data } }));
+        return;
+      }
+    } catch { /* told below */ }
+    useToastStore.getState().push("Saved. The sign-in page's options could not be refreshed: reload to see them.", "info");
+  };
+
   const save = async () => {
     setSaving(true);
     setError("");
@@ -199,9 +214,7 @@ export function AuthenticationSection({ hidden, onNavigate }: { hidden: boolean;
         setAskPassword(false);
         setPassword("");
         useToastStore.getState().push("Authentication settings saved", "success");
-        // The sign-in page's methods follow the settings; keep the store's copy current.
-        const methods = await api.api.auth.methods.get();
-        if (methods.data) useAuthStore.setState(s => ({ loginMethods: { ...s.loginMethods, ...methods.data } }));
+        await refreshLoginMethods();
       }
     } catch {
       setError("The request failed part-way, so it may or may not have been saved. Reload to see the settings as they are now.");
