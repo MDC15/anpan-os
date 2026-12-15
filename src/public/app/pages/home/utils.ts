@@ -125,6 +125,16 @@ function safeScheme(raw: string | null | undefined): "http" | "https" {
   return raw?.trim().toLowerCase() === "https" ? "https" : "http";
 }
 
+/** Whether `raw` parses as an absolute http: or https: URL. */
+function isWebUrl(raw: string): boolean {
+  try {
+    const { protocol } = new URL(raw);
+    return protocol === "http:" || protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 /** Keep the first numeric group of a port field (`8080`, `8080:80`, `8080/tcp`). */
 function normalizePort(raw: string | null): string | null {
   if (!raw) return null;
@@ -187,7 +197,9 @@ export function resolveLaunch(input: LaunchInput): LaunchResolution {
   const pageHost = input.pageHost
     ?? (typeof window !== "undefined" ? window.location.hostname : "localhost");
   const linked = matchHostLink(input.hostLinks, pageHost);
-  if (linked) return { url: linked, needsLinkFor: null };
+  // matchHostLink keeps only http(s) URLs already; checked again here, where the value
+  // becomes an href, so a future change there cannot make a javascript: link clickable.
+  if (linked && isWebUrl(linked)) return { url: linked, needsLinkFor: null };
 
   const none = { url: null, needsLinkFor: null };
   const rawAddress = input.address?.trim() || "";

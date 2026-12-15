@@ -1,5 +1,6 @@
-import { test, expect, describe } from "bun:test";
+import { test, expect, describe, spyOn } from "bun:test";
 import { resolveLaunch, resolveLaunchUrl, launchLabel } from "../src/public/app/pages/home/utils";
+import * as hostLinks from "../src/lib/host-links";
 import type { HostLink } from "../src/lib/host-links";
 
 const url = (address: string | null, port: string | null, scheme = "http", indexPath = "/") =>
@@ -238,6 +239,19 @@ describe("host links", () => {
     // With only bad rows it is as if there were none.
     expect(resolveLaunch({ port: "8096", pageHost: "anpan.example.com", hostLinks: bad.slice(0, 7) }))
       .toEqual({ url: null, needsLinkFor: "anpan.example.com" });
+  });
+
+  test("a matched URL that is not http(s) is never the launch URL, whatever matching returns", () => {
+    const spy = spyOn(hostLinks, "matchHostLink");
+    try {
+      for (const url of ["javascript:alert(1)", "data:text/html,x", "not a url"]) {
+        spy.mockReturnValue(url);
+        expect(resolveLaunchUrl({ port: "8096", pageHost: "nas.lan", hostLinks: [{ host: "nas.lan", url }] }))
+          .toBe("http://nas.lan:8096/");
+      }
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   test("IPv6 page hosts match their bracketed form", () => {

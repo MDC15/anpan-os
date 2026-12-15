@@ -57,6 +57,7 @@ export function HostLinksEditor({ rows, onChange, pageHost }: Props) {
     onChange(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)));
 
   const add = () => {
+    if (rows.length >= MAX_HOST_LINKS) return;
     const here = normalizeLinkHost(pageHost);
     const taken = rows.some(r => normalizeLinkHost(r.host) === here);
     onChange([...rows, { host: here && !taken ? here : "", url: "" }]);
@@ -154,12 +155,15 @@ export function HostLinksEditor({ rows, onChange, pageHost }: Props) {
         ref={addButton}
         type="button"
         onClick={add}
-        disabled={full}
-        className="flex items-center gap-1.5 px-3 py-1.5 text-xs bg-gray-800 hover:bg-gray-700 border border-gray-700 text-gray-400 hover:text-white rounded-lg transition-colors disabled:opacity-40 disabled:pointer-events-none focus:outline-none focus-visible:border-amber-500"
+        // aria-disabled, not disabled: a disabled button cannot take focus, and removing the
+        // last row at the limit moves focus here. `add` ignores the click while full.
+        aria-disabled={full || undefined}
+        aria-describedby={full ? "host-links-full" : undefined}
+        className="flex items-center gap-1.5 px-3 py-1.5 text-xs bg-gray-800 hover:bg-gray-700 border border-gray-700 text-gray-400 hover:text-white rounded-lg transition-colors aria-disabled:opacity-40 aria-disabled:cursor-not-allowed aria-disabled:hover:bg-gray-800 aria-disabled:hover:text-gray-400 focus:outline-none focus-visible:border-amber-500"
       >
         <Plus size={12} /> Add link
       </button>
-      {full && <p className="text-[11px] text-gray-500 mt-1">At most {MAX_HOST_LINKS} links.</p>}
+      {full && <p id="host-links-full" className="text-[11px] text-gray-500 mt-1">At most {MAX_HOST_LINKS} links.</p>}
     </div>
   );
 }
