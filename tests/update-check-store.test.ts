@@ -121,6 +121,40 @@ describe("state", () => {
   });
 });
 
+describe("after an update", () => {
+  test("markCurrent clears the update and its age, and returns the stored row", async () => {
+    const run = await UpdateCheckStore.createRun(false, 2);
+    await UpdateCheckStore.putResult(run.id, { stack: "s", image: "a:1", hasUpdate: true, localDigest: "sha256:old", remoteDigest: "sha256:new" });
+    await UpdateCheckStore.putResult(run.id, { stack: "other", image: "a:1", hasUpdate: true, localDigest: "sha256:old", remoteDigest: "sha256:new" });
+
+    const row = await UpdateCheckStore.markCurrent("s", "a:1", "sha256:new");
+    expect(row).toMatchObject({ stack: "s", image: "a:1", hasUpdate: false, localDigest: "sha256:new", remoteDigest: "sha256:new", firstSeenAt: null });
+    // Only that stack's row: the same image in another stack was not updated.
+    expect((await UpdateCheckStore.outdated()).map(r => r.stack)).toEqual(["other"]);
+  });
+
+  test("markCurrent creates nothing for an image that has no row", async () => {
+    expect(await UpdateCheckStore.markCurrent("s", "never-checked:1", "sha256:x")).toBeNull();
+    expect(await UpdateCheckStore.allState()).toEqual([]);
+  });
+
+  test("stateFor returns one stack's rows only", async () => {
+    const run = await UpdateCheckStore.createRun(false, 3);
+    await UpdateCheckStore.putResult(run.id, { stack: "s", image: "b:1" });
+    await UpdateCheckStore.putResult(run.id, { stack: "s", image: "a:1" });
+    await UpdateCheckStore.putResult(run.id, { stack: "t", image: "a:1" });
+    expect((await UpdateCheckStore.stateFor("s")).map(r => r.image)).toEqual(["a:1", "b:1"]);
+  });
+
+  test("updatedSince is true only for checks that began before the update settled", () => {
+    UpdateCheckStore.noteUpdated("settled", 1_000);
+    expect(UpdateCheckStore.updatedSince("settled", 900)).toBe(true);
+    expect(UpdateCheckStore.updatedSince("settled", 1_000)).toBe(true);
+    expect(UpdateCheckStore.updatedSince("settled", 1_100)).toBe(false);
+    expect(UpdateCheckStore.updatedSince("never-updated", 0)).toBe(false);
+  });
+});
+
 describe("purge", () => {
   test("removes runs and results, and reports what it removed", async () => {
     const run = await UpdateCheckStore.createRun(false, 1);

@@ -9,10 +9,11 @@ import { test, expect, describe, afterEach, afterAll, beforeEach, spyOn } from "
 import { join } from "node:path";
 import { rm, stat, readdir } from "node:fs/promises";
 import { JobManager, processRunner, type JobContext, type JobSummary } from "../src/lib/jobs";
-import { runDeploy, checkInstall, checkRedeploy, runUpdateAll, runMigrate, runRepair, stackDir, ownerFor, type DeployRequest } from "../src/lib/stack-ops";
+import { runDeploy, checkInstall, checkRedeploy, runUpdate, runUpdateAll, runMigrate, runRepair, stackDir, ownerFor, type DeployRequest } from "../src/lib/stack-ops";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import * as composeSource from "../src/lib/compose-source";
 import { StackStore } from "../src/stores/stack-store";
+import { UpdateCheckStore } from "../src/stores/update-check-store";
 import { DockerClient } from "../src/lib/docker";
 import { ports as portProvider } from "../src/lib/providers/ports";
 import { config } from "../src/config";
@@ -65,6 +66,8 @@ beforeEach(() => {
   spies.push(spyOn(DockerClient, "hasComposeDrift").mockResolvedValue(false));
   spies.push(spyOn(DockerClient, "listProjectContainers").mockResolvedValue({ ok: true, data: [] }));
   spies.push(spyOn(DockerClient, "listContainers").mockResolvedValue({ ok: true, data: [] }));
+  // An update settles its badge from the digest on disk; no test may ask a real Docker.
+  spies.push(spyOn(DockerClient, "getLocalDigest").mockResolvedValue(null));
   spies.push(spyOn(portProvider, "listeners").mockResolvedValue([]));
 });
 
@@ -354,6 +357,54 @@ describe("update-all", () => {
     expect(job.progress).toEqual({ done: 3, total: 3 });
     expect(ran).toEqual(["ops-u1: compose -p ops-u1 pull", "ops-u2: compose -p ops-u2 pull", "ops-u2: compose -p ops-u2 up -d"]);
     expect(log).toContain("✓ ops-u2 updated");
+  });
+
+  test("clears the update badge of each stack that updated, and only those", async () => {
+    await UpdateCheckStore.purge();
+    const run = await UpdateCheckStore.createRun(false, 2);
+    for (const stack of ["ops-u1", "ops-u2"]) {
+      await UpdateCheckStore.putResult(run.id, { stack, image: "ghcr.io/acme/a:1", hasUpdate: true, localDigest: "sha256:old", remoteDigest: "sha256:new" });
+    }
+    spies.push(spyOn(DockerClient, "getLocalDigest").mockResolvedValue("sha256:new"));
+    // ops-u1's pull fails, ops-u2's succeeds.
+    spies.push(spyOn(processRunner, "run").mockImplementation(async (argv, opts) => {
+      const cmd = record(argv);
+      return cmd.endsWith(" pull") && opts.cwd.endsWith("ops-u1") ? 1 : 0;
+    }));
+
+    const { job } = await runJob(ctx => runUpdateAll(ctx, ["ops-u1", "ops-u2"]));
+
+    expect(job.status).toBe("failed");
+    const outdated = (await UpdateCheckStore.outdated()).map(r => r.stack);
+    expect(outdated).toEqual(["ops-u1"]);
+    await UpdateCheckStore.purge();
+  });
+
+  test("a single stack update clears its badge too", async () => {
+    await UpdateCheckStore.purge();
+    const run = await UpdateCheckStore.createRun(false, 1);
+    await UpdateCheckStore.putResult(run.id, { stack: "ops-u1", image: "ghcr.io/acme/a:1", hasUpdate: true, localDigest: "sha256:old", remoteDigest: "sha256:new" });
+    spies.push(spyOn(DockerClient, "getLocalDigest").mockResolvedValue("sha256:new"));
+
+    const { job } = await runJob(ctx => runUpdate(ctx, "ops-u1", stackDir("ops-u1")));
+
+    expect(job.status).toBe("done");
+    expect(await UpdateCheckStore.outdated()).toEqual([]);
+    await UpdateCheckStore.purge();
+  });
+
+  test("a stack whose up fails keeps its badge even though its pull worked", async () => {
+    await UpdateCheckStore.purge();
+    const run = await UpdateCheckStore.createRun(false, 1);
+    await UpdateCheckStore.putResult(run.id, { stack: "ops-u1", image: "ghcr.io/acme/a:1", hasUpdate: true, localDigest: "sha256:old", remoteDigest: "sha256:new" });
+    spies.push(spyOn(DockerClient, "getLocalDigest").mockResolvedValue("sha256:new"));
+    exitCodes = { "compose -p ops-u1 up": 1 };
+
+    const { job } = await runJob(ctx => runUpdateAll(ctx, ["ops-u1"]));
+
+    expect(job.status).toBe("failed");
+    expect((await UpdateCheckStore.outdated()).map(r => r.stack)).toEqual(["ops-u1"]);
+    await UpdateCheckStore.purge();
   });
 });
 

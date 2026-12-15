@@ -31,6 +31,7 @@ import { COMPOSE_FILE, composeCommand } from "./compose-cmd";
 import { PROJECT_NAME_RE } from "../constants/stack";
 import { invalidateOriginCache } from "../plugins/routeDocker";
 import { buildComposeSourceReport, adoptComposeFile, findOrphanServices } from "./compose-source";
+import { updateChecker } from "./update-checker";
 
 /** Stack metadata a deploy may set: what the home tile and its links show. */
 export interface StackMeta {
@@ -464,12 +465,25 @@ async function holdBindPaths(stack: string, what: string, resolved: unknown): Pr
   return reserved.release;
 }
 
-/** Pull a stack's images and recreate what changed. */
+/**
+ * Pull a stack's images and recreate what changed, then settle its update badge.
+ *
+ * Settling runs only once both steps succeeded, so a stack whose update failed keeps its
+ * badge. It is part of the job rather than left to the page so it happens with the tab
+ * closed too. A failure to settle is logged, not thrown: the update itself worked, and
+ * the next sweep corrects the badge anyway.
+ */
 export async function runUpdate(ctx: JobContext, name: string, dir: string): Promise<void> {
   ctx.step(`Pulling images for ${name}`);
   await ctx.exec([...compose(name, dir), "pull"], dir, "docker compose pull");
   ctx.step(`Restarting ${name} on the new images`);
   await composeUp(ctx, name, dir);
+  try {
+    const { kept } = await updateChecker.settleAfterUpdate(name);
+    for (const image of kept) ctx.log(`${image}: still shown as having an update (the image on disk did not change, or Docker could not be asked)`);
+  } catch (err) {
+    ctx.log(`Could not refresh the update status of ${name}: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 /**

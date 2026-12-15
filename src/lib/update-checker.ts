@@ -253,12 +253,20 @@ class UpdateChecker {
         const target = targets[index];
         if (!target) return;
 
+        const checkStartedAt = Date.now();
         const outcome = await this.checkOne(target, tokenCache, signal, credentials);
         if (signal.aborted) return;
 
+        // The stack was updated while this image was being checked: the local digest read
+        // may predate the pull, and writing it would bring back the badge the update just
+        // settled (see settleAfterUpdate). The settled row is the newer truth; keep it.
+        const superseded = UpdateCheckStore.updatedSince(target.stack, checkStartedAt);
+
         // Publishing the stored row rather than the raw outcome means subscribers and a
         // page reload see byte-identical data. Null means the stack was deleted mid-sweep.
-        const row = await UpdateCheckStore.putResult(runId, { ...target, ...outcome }, opts.sweepStartedAt);
+        const row = superseded
+          ? null
+          : await UpdateCheckStore.putResult(runId, { ...target, ...outcome }, opts.sweepStartedAt);
         if (row && outcome.hasUpdate) updatesFound++;
         if (outcome.usedGetFallback)  getFallbacks++;
         completed++;
@@ -307,6 +315,44 @@ class UpdateChecker {
       const finalRun = await UpdateCheckStore.findRun(runId);
       if (finalRun) this.bus.publish({ type: "finished", run: finalRun });
     }
+  }
+
+  /**
+   * Bring a stack's stored state in line with its images after an update pulled them and
+   * recreated its containers, and tell connected clients.
+   *
+   * Nothing re-checked a stack after it was updated, so its badge, the update count and the
+   * report kept offering updates that had already been installed until the next sweep.
+   *
+   * Settled from Docker alone, without asking any registry: for each image still marked
+   * as having an update, the digest now on disk is read again. When the pull changed it,
+   * the image is up to date as of the pull and the row is marked so. When it did not (the
+   * compose file now names another tag, the service is never pulled, Docker could not be
+   * asked), the row keeps its badge: an image that was not pulled has not been updated.
+   *
+   * Call only after a successful pull and `up`; a stack whose update failed keeps its
+   * badge by never getting here.
+   */
+  async settleAfterUpdate(stack: string): Promise<{ cleared: string[]; kept: string[] }> {
+    // Before reading anything, so a sweep check that began earlier is dropped rather than
+    // written over what this settles.
+    UpdateCheckStore.noteUpdated(stack);
+
+    const cleared: string[] = [];
+    const kept: string[] = [];
+    for (const row of await UpdateCheckStore.stateFor(stack)) {
+      if (!row.hasUpdate) continue;
+      const digest = await DockerClient.getLocalDigest(row.image);
+      if (!digest || digest === row.localDigest) { kept.push(row.image); continue; }
+
+      const updated = await UpdateCheckStore.markCurrent(stack, row.image, digest);
+      if (!updated) continue;
+      cleared.push(row.image);
+      // The same event a sweep publishes for a re-checked image, so every client already
+      // knows how to apply it: the badge, the count and the report change in place.
+      this.bus.publish({ type: "result", result: updated });
+    }
+    return { cleared, kept };
   }
 
   /** Resolve one image: local digest from Docker, remote digest from its registry. */
