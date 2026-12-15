@@ -111,8 +111,8 @@ export function UpdatesDialog({ open, onClose, onUpdated }: {
             {allSelected ? "Deselect all" : "Select all"}
           </button>
 
-          {/* Stack list */}
-          <div className="space-y-2">
+          {/* Stack list: two columns where the dialog is wide enough */}
+          <div className="grid gap-2 lg:grid-cols-2 items-start">
             {stacksWithUpdates.map(name => {
               const images = imagesForStack(name);
               const isSelected = selected.has(name);
@@ -132,13 +132,18 @@ export function UpdatesDialog({ open, onClose, onUpdated }: {
                       : <Square size={15} className="text-gray-500" />
                     }
                   </span>
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-gray-100">{name}</p>
-                    <p className="text-[10px] text-gray-500 truncate mt-0.5">
-                      {images.length === 1 ? "1 image" : `${images.length} images`}:{" "}
-                      {images.map(img => img.split("/").pop()?.split(":")[0] ?? img).join(", ")}
-                    </p>
-                  </div>
+                  {/* Spans, not a list: a button may only hold phrasing content. Full image
+                      references, wrapped rather than cut, so two tags of one image or the
+                      same name from two registries can be told apart. */}
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-sm font-medium text-gray-100 break-words">{name}</span>
+                    <span className="block text-[10px] text-gray-500 mt-0.5">
+                      {images.length === 1 ? "1 image" : `${images.length} images`}
+                    </span>
+                    {images.map(img => (
+                      <span key={img} className="block text-[11px] text-gray-400 font-mono break-all mt-0.5">{img}</span>
+                    ))}
+                  </span>
                 </button>
               );
             })}
@@ -179,14 +184,15 @@ export function UpdatesDialog({ open, onClose, onUpdated }: {
       open={open}
       title={jobId ? "Updating Stacks" : "Available Image Updates"}
       onClose={handleClose}
-      size="md"
+      size="xl"
+      height="fill"
       notification={error ? (
         <p className="text-red-400 text-sm bg-red-500/10 border border-red-500/20 rounded-lg px-3 py-2">{error}</p>
       ) : undefined}
       footer={jobId ? jobFooter : selectFooter}
     >
       {jobId
-        ? <JobView jobId={jobId} logHeight="h-72" onFinished={() => onUpdated()} />
+        ? <JobView jobId={jobId} fill onFinished={() => onUpdated()} />
         : selectContent}
     </Dialog>
   );

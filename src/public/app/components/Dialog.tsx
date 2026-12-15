@@ -13,6 +13,13 @@ interface DialogProps {
   /** Optional minimum height for the dialog panel, e.g. "600px" */
   minHeight?: string;
   /**
+   * "auto" (default): as tall as the content, up to 90% of the viewport.
+   * "fill": always 90% of the viewport, with the body a flex column, so a child given
+   * `flex-1 min-h-0` takes the height left over and scrolls inside it (a long list or a
+   * job log) rather than the whole body scrolling.
+   */
+  height?: "auto" | "fill";
+  /**
    * When true, clicking the backdrop does not close the dialog. Set it on every dialog with a
    * form or anything typed or chosen in it: a click that misses the panel loses all of that.
    */
@@ -35,7 +42,7 @@ const SIZE_CLASS: Record<NonNullable<DialogProps["size"]>, string> = {
   "2xl": "max-w-7xl",
 };
 
-export function Dialog({ open, title, children, footer, notification, onClose, size = "md", minHeight, disableBackdropClose = false, trapFocus = false }: DialogProps) {
+export function Dialog({ open, title, children, footer, notification, onClose, size = "md", minHeight, height = "auto", disableBackdropClose = false, trapFocus = false }: DialogProps) {
   const titleId = useId();
   // Whether the current press started on the backdrop itself. A click is dispatched to the
   // nearest common ancestor of press and release, so selecting text in a field and letting
@@ -123,7 +130,7 @@ export function Dialog({ open, title, children, footer, notification, onClose, s
         aria-modal={trapFocus || undefined}
         onKeyDown={wrapTab}
         tabIndex={-1}
-        className={`w-full min-w-0 ${SIZE_CLASS[size]} bg-gray-900 border border-gray-700 rounded-xl shadow-2xl flex flex-col max-h-[90vh] outline-none`}
+        className={`w-full min-w-0 ${SIZE_CLASS[size]} bg-gray-900 border border-gray-700 rounded-xl shadow-2xl flex flex-col ${height === "fill" ? "h-[90dvh] max-h-[90dvh]" : "max-h-[90vh]"} outline-none`}
         style={minHeight ? { minHeight } : undefined}
       >
         <div className="flex items-center justify-between px-5 py-4 border-b border-gray-800">
@@ -138,7 +145,9 @@ export function Dialog({ open, title, children, footer, notification, onClose, s
           </button>
         </div>
 
-        <div className="px-5 py-4 overflow-y-auto flex-1">
+        {/* min-h-0 lets the body shrink below its content inside the fixed "fill" height;
+            a body too short for its child's minimum still scrolls as a whole. */}
+        <div className={`px-5 py-4 overflow-y-auto flex-1 ${height === "fill" ? "min-h-0 flex flex-col" : ""}`}>
           {children}
         </div>
 
