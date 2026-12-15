@@ -1,4 +1,4 @@
-import { sqliteTable, integer, text, primaryKey } from "drizzle-orm/sqlite-core";
+import { sqliteTable, integer, text, primaryKey, uniqueIndex } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
 
 export const users = sqliteTable("users", {
@@ -47,6 +47,14 @@ export const stacks = sqliteTable("stacks", {
   mainService: text("main_service"),
   /** Custom host/address for the web UI (e.g. "npm.home.lan"). Blank = use current browser host. */
   address:     text("address"),
+  /**
+   * Where the web UI is, by how anpan-os itself was opened: a JSON array of
+   * `{ host, url }`, where `host` is the hostname the anpan-os page is served from
+   * (e.g. "anpan.example.com") and `url` the full URL to open from there. The first row
+   * whose host matches the page wins; with none, `address` and the published port are
+   * used as before. Null = no rows.
+   */
+  hostLinks:   text("host_links"),
   /** Freeform markdown/text note for this stack. */
   note:        text("note"),
   /** How the web UI is opened: "new-page" (_blank), "here" (_self), "contained" (in-app dialog). */
@@ -153,6 +161,28 @@ export const recoveryCodes = sqliteTable("recovery_codes", {
   usedAt:    integer("used_at", { mode: "timestamp" }),
   createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
 });
+
+/**
+ * An OpenID Connect identity (e.g. a Pocket ID account) linked to a user. Signing in with OIDC
+ * works only for an identity linked here, by a user who was already signed in: the provider's
+ * claims (email, username) are never matched to an account.
+ */
+export const oidcLinks = sqliteTable("oidc_links", {
+  id:        integer("id").primaryKey({ autoIncrement: true }),
+  userId:    integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  /** The provider's `iss`, exactly as its ID tokens carry it. */
+  issuer:    text("issuer").notNull(),
+  /** The provider's `sub` for this person: stable, unlike email or username. */
+  subject:   text("subject").notNull(),
+  /** What to show for the identity (email or preferred username at link time). Display only. */
+  label:     text("label"),
+  /** Last successful sign-in with this identity. */
+  lastUsedAt: integer("last_used_at", { mode: "timestamp" }),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [uniqueIndex("oidc_links_issuer_subject").on(t.issuer, t.subject)]);
+
+export type OidcLink    = typeof oidcLinks.$inferSelect;
+export type NewOidcLink = typeof oidcLinks.$inferInsert;
 
 export type User    = typeof users.$inferSelect;
 export type NewUser = typeof users.$inferInsert;
