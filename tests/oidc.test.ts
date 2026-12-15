@@ -5,7 +5,7 @@ import { db } from "../src/db/index";
 import { oidcLinks, users } from "../src/db/schema";
 import { AuthSettings, defaultAuthSettings } from "../src/lib/auth-settings";
 import { OidcFlows } from "../src/lib/oidc-flows";
-import { oidcClient, pkceChallenge } from "../src/lib/oidc";
+import { endpointUsable, oidcClient, pkceChallenge } from "../src/lib/oidc";
 import { SessionStore } from "../src/stores/session-store";
 import { TwoFactorStore } from "../src/stores/two-factor-store";
 import { UserStore } from "../src/stores/user-store";
@@ -176,6 +176,15 @@ describe("testing the settings", () => {
     const res = await call("POST", "/api/auth/oidc/test", { body: {}, cookie: session });
     expect(res.status).toBe(502);
     expect(String((await json(res)).error)).toContain("calls itself");
+  });
+
+  test("an authorization endpoint with a query of its own works, and keeps the query", async () => {
+    provider.tamper.authorizeQuery = "tenant=home";
+    const { res } = await flow("/api/auth/oidc/test", session);
+    expect(res.status).toBe(200);
+    const q = provider.authorizeRequests.at(-1)!;
+    expect(q.get("tenant")).toBe("home");
+    expect(q.get("response_type")).toBe("code");
   });
 
   test("a token the provider will not give, or one that does not verify, fails the test", async () => {
@@ -425,6 +434,15 @@ describe("OidcFlows", () => {
     expect(flows.size).toBe(3);
     expect(flows.take("c")).toBeNull();
     expect(flows.take("f")).not.toBeNull();
+  });
+
+  test("endpoints: https or loopback http, a query allowed, no fragment or user name", () => {
+    for (const ok of ["https://id.example.com/authorize?tenant=a", "http://127.0.0.1:1411/token", "http://localhost/jwks"]) {
+      expect(endpointUsable(ok)).toBe(true);
+    }
+    for (const bad of [42, "", "/authorize", "http://id.example.com/authorize", "https://id.example.com/a#x", "https://u:p@id.example.com/a", "ftp://id.example.com/"]) {
+      expect(endpointUsable(bad)).toBe(false);
+    }
   });
 
   test("the PKCE challenge is RFC 7636's", () => {

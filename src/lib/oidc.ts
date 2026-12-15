@@ -1,6 +1,6 @@
 import { createRemoteJWKSet, errors as joseErrors, jwtVerify } from "jose";
 import type { JWTPayload, JWTVerifyGetKey } from "jose";
-import { issuerProblem } from "./auth-settings";
+import { isLoopbackHost, issuerProblem } from "./auth-settings";
 
 /**
  * The relying-party half of OpenID Connect's authorization code flow, for sign-in with
@@ -55,6 +55,20 @@ const HTTP_TIMEOUT_MS = 10_000;
 const DISCOVERY_TTL_MS = 10 * 60_000;
 const LABEL_MAX = 128;
 
+/**
+ * Whether a discovered endpoint URL is usable: HTTPS, or plain HTTP to loopback, as for the
+ * issuer — the token endpoint carries the client secret and returns the ID token. Unlike the
+ * issuer it may carry a query (OpenID Connect Discovery allows one; the parameters added to
+ * the authorization endpoint are appended to it), but no fragment or user name.
+ */
+export function endpointUsable(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  let url: URL;
+  try { url = new URL(value); } catch { return false; }
+  if (url.hash || url.username || url.password) return false;
+  return url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHost(url.hostname));
+}
+
 /** Fetch with a timeout, turning network failures into an OidcError that names the place. */
 async function fetchFrom(what: string, url: string, init: RequestInit = {}): Promise<Response> {
   try {
@@ -99,8 +113,7 @@ export class OidcClient {
     }
     const endpoints = ["authorization_endpoint", "token_endpoint", "jwks_uri"] as const;
     for (const key of endpoints) {
-      const value = doc[key];
-      if (typeof value !== "string" || issuerProblem(value) !== null) {
+      if (!endpointUsable(doc[key])) {
         throw new OidcError(`The provider's configuration has no usable ${key}`);
       }
     }

@@ -24,6 +24,10 @@ export interface Tamper {
   tokenError?: string;
   /** What discovery says the issuer is. */
   discoveryIssuer?: string;
+  /** A query discovery puts on the authorization endpoint, as the spec allows. */
+  authorizeQuery?: string;
+  /** Run while a token request waits for its answer: something changing mid-exchange. */
+  duringToken?: () => Promise<void> | void;
 }
 
 export class FakeOidcProvider {
@@ -75,7 +79,7 @@ export class FakeOidcProvider {
       case "/.well-known/openid-configuration":
         return Response.json({
           issuer: this.tamper.discoveryIssuer ?? this.issuer,
-          authorization_endpoint: `${this.issuer}/authorize`,
+          authorization_endpoint: `${this.issuer}/authorize${this.tamper.authorizeQuery ? `?${this.tamper.authorizeQuery}` : ""}`,
           token_endpoint: `${this.issuer}/api/oidc/token`,
           jwks_uri: `${this.issuer}/.well-known/jwks.json`,
           token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post"],
@@ -114,6 +118,7 @@ export class FakeOidcProvider {
 
   private async token(req: Request): Promise<Response> {
     const form = new URLSearchParams(await req.text());
+    await this.tamper.duringToken?.();
     const fail = (error: string, status = 400) => Response.json({ error, error_description: `fake provider: ${error}` }, { status });
     if (this.tamper.tokenError) return fail(this.tamper.tokenError);
 
