@@ -53,9 +53,11 @@ export function normalizeLinkHost(raw: string): string | null {
   if (host.includes(":")) return null;          // host:port
   if (IPV4_RE.test(host)) return host;
 
-  // An internationalised name: compare in punycode, as location.hostname does.
+  // An internationalised name: compare in punycode, as location.hostname does. Punycode is
+  // longer than what was typed, so the length is checked again on what comes out.
   if (/[^\x00-\x7f]/.test(host)) {
     try { host = new URL(`http://${host}/`).hostname; } catch { return null; }
+    if (host.length > 253) return null;
   }
   const labels = host.split(".");
   if (!labels.every(l => LABEL_RE.test(l))) return null;
@@ -70,6 +72,10 @@ export function normalizeLinkHost(raw: string): string | null {
  *
  * Userinfo is refused: "https://good.example@evil.example/" reads as one host and opens
  * another, and the URL ends up as a clickable link on the dashboard.
+ *
+ * The length limit applies to the normalised form, which is what is stored and read back:
+ * percent-encoding and punycode can make it many times longer than what was typed, and a
+ * row saved over the limit would be dropped when read.
  */
 export function normalizeLinkUrl(raw: string): string | null {
   const text = raw.trim();
@@ -78,7 +84,7 @@ export function normalizeLinkUrl(raw: string): string | null {
   try { url = new URL(text); } catch { return null; }
   if (url.protocol !== "http:" && url.protocol !== "https:") return null;
   if (url.username || url.password || !url.hostname) return null;
-  return url.href;
+  return url.href.length > MAX_URL_LENGTH ? null : url.href;
 }
 
 /** What `checkHostLinks` decided: the column value to store, or why the rows were refused. */

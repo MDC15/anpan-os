@@ -32,6 +32,16 @@ describe("normalizeLinkHost", () => {
       expect(normalizeLinkHost(bad)).toBeNull();
     }
   });
+
+  test("measures an internationalised name in the punycode it becomes", () => {
+    // Labels of 24 different CJK characters: 54 characters each in punycode.
+    const label = (k: number) => Array.from({ length: 24 }, (_, i) => String.fromCodePoint(0x4e00 + k * 1000 + i * 37)).join("");
+    const name = (labels: number) => Array.from({ length: labels }, (_, k) => label(k)).join(".");
+    expect(normalizeLinkHost(name(4))?.length).toBe(219);
+    // Five: 124 characters typed, 274 as punycode, past the 253 a hostname may have.
+    expect(name(5).length).toBe(124);
+    expect(normalizeLinkHost(name(5))).toBeNull();
+  });
 });
 
 describe("normalizeLinkUrl", () => {
@@ -45,6 +55,15 @@ describe("normalizeLinkUrl", () => {
       "https://good.example.com@evil.example.com/", "https://u:p@x.example.com/", "http://", `https://x.example.com/${"a".repeat(2100)}`]) {
       expect(normalizeLinkUrl(bad)).toBeNull();
     }
+  });
+
+  test("the length limit is on the normalised URL, which is what is stored", () => {
+    // 258 characters as typed; each 中 is percent-encoded to 9, so 2178 once normalised.
+    const typed = `https://x.example/${"中".repeat(240)}`;
+    expect(typed.length).toBeLessThan(2048);
+    expect(normalizeLinkUrl(typed)).toBeNull();
+    expect(checkHostLinks([{ host: "nas.lan", url: typed }]).ok).toBe(false);
+    expect(normalizeLinkUrl(`https://x.example/${"中".repeat(200)}`)).not.toBeNull();
   });
 });
 
@@ -130,13 +149,15 @@ describe("PATCH /api/docker/stacks/:name", () => {
   });
 
   test("a patch without hostLinks leaves them alone", async () => {
+    await StackStore.updateMeta(STACK, { hostLinks: JSON.stringify([{ host: "anpan.example.com", url: "https://jf.example.com/" }]) });
     const res = await call("PATCH", `/api/docker/stacks/${STACK}`, { note: "hi" });
     expect(res.status).toBe(200);
     expect(res.body?.hostLinks).toEqual([{ host: "anpan.example.com", url: "https://jf.example.com/" }]);
   });
 
   test("a bad row is a 400 naming it, and nothing is saved", async () => {
-    const before = (await StackStore.findById(STACK))?.hostLinks;
+    const before = JSON.stringify([{ host: "nas.lan", url: "http://nas.lan:8096/" }]);
+    await StackStore.updateMeta(STACK, { hostLinks: before, note: "hi" });
     for (const hostLinks of [
       [{ host: "anpan.example.com:443", url: "https://jf.example.com/" }],
       [{ host: "anpan.example.com", url: "jf.example.com" }],
@@ -148,7 +169,7 @@ describe("PATCH /api/docker/stacks/:name", () => {
       expect(String(res.body?.error)).toMatch(/Host link|At most/);
     }
     const row = await StackStore.findById(STACK);
-    expect(row?.hostLinks).toBe(before ?? null);
+    expect(row?.hostLinks).toBe(before);
     expect(row?.note).toBe("hi");
   });
 
