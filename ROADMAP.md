@@ -1,5 +1,28 @@
 # Roadmap
 
+## v0.17.0 — 2026-12-15
+
+Server settings, sign-in with OpenID Connect, and app links that follow the address you open anpan-os at.
+
+### New features
+- **Server settings → Authentication.** A new page, in the menu under your name next to Account, decides how people sign in. Changes take effect when saved, with no restart. Saving asks for your password again unless you signed in moments ago
+- **Password sign-in everywhere, or only on the local network.** "Only on the local network" accepts the password when anpan-os is opened by IP address, `localhost` or a `.local` name, directly on your network. A request that came through a reverse proxy never counts as local. There is deliberately no "off": if the identity provider or the proxy is down, the password at home is the way back in
+- **Passkeys can be turned off** from the same page
+- **Require two-factor sign-in with the password.** It can be turned on once your account has two-factor sign-in, and two-factor sign-in cannot be turned off while it is required
+- **Sign in with OpenID Connect.** Works with any OpenID Connect (OIDC) provider, such as Pocket ID, Authelia, Authentik or Keycloak. Enter the issuer, client ID and secret, press **Test**, then link your identity once in Account → Security. Only a linked identity can sign in. An account at the provider that merely has your email address cannot. The button text is yours to choose
+- **No lockout.** A setting, an unlink or a passkey removal that would leave you no way to sign in from where you are is refused
+- **A login method turned off in `config.toml` stays off.** The page shows it as locked
+- **Links by host.** An app can open at a different address depending on how anpan-os was opened, for example `https://jellyfin.example.com` from `anpan.example.com`, and `http://192.168.1.10:8096` at home. Set them under Edit → App Config; a new row starts with the address you are on
+
+### Bug fixes
+- **An app with no address no longer links back to anpan-os.** Opened at a domain behind a reverse proxy, such a tile opened anpan-os itself. It now says there is no link from this address, and where to add one
+- **Updating an app clears its update badge.** The yellow dot and the "N images can be updated" count stayed until the next full check. They now clear as soon as the update succeeds, on every open page, even if the tab was closed while it ran. An app whose update failed keeps its badge
+- **The image report and update dialogs use the screen.** On a desktop they are wider and taller, the job log fills the dialog, and image names are shown in full
+- **Saving an app's settings reports a refusal.** Save showed "Settings saved" even when the server turned the change down
+- **The App Config address row fits a phone**
+
+---
+
 ## v0.16.3 — 2026-12-11
 
 Update now gets its answer at once and shows the download as it happens.
