@@ -97,11 +97,16 @@ export async function sessionIdOf(jwtCtx: JwtCtx, token: string | undefined): Pr
  *   3. No `X-Forwarded-Proto` header → fall back to `config.tlsEnabled` (direct connection)
  */
 function setSessionCookie(c: SessionCookie, token: string, request: Request): void {
-  const forwarded = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
   c.value    = token;
   c.httpOnly = true;
   c.sameSite = config.sessionSameSite;
-  c.secure   = forwarded ? forwarded === "https" : config.tlsEnabled;
+  c.secure   = clientUsesHttps(request);
   c.maxAge   = SESSION_MAX_AGE_S;
   c.path     = "/";
+}
+
+/** Whether the browser reached us over HTTPS, by the rule {@link setSessionCookie} describes. */
+export function clientUsesHttps(request: Request): boolean {
+  const forwarded = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
+  return forwarded ? forwarded === "https" : config.tlsEnabled;
 }

@@ -91,3 +91,9 @@ export class SignInLimiter {
     this.perAccount.release(ticket.accountKey);
   }
 }
+
+/**
+ * The one limiter every sign-in shares — password and identity provider alike — so failures
+ * by one way count against the same address budget as the other.
+ */
+export const signInLimiter = new SignInLimiter();

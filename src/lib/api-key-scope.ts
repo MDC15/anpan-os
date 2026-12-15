@@ -53,6 +53,12 @@ export const API_KEY_RULES: readonly ApiKeyRule[] = [
             "account over; passkey registration in particular sits behind authGuard.",
   },
   {
+    prefix: "/api/settings", methods: "*", minScope: null,
+    reason: "Server settings decide who can sign in and how — password only on the local " +
+            "network, passkeys, the identity provider. A key that could change them could " +
+            "open the way in for someone else. Its plugin refuses keys itself as well.",
+  },
+  {
     prefix: "/api/backups", methods: "*", minScope: null,
     reason: "A system backup holds the password hash and the secret sessions are signed " +
             "with, and restoring one brings back old keys and sessions. A key that could " +
