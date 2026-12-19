@@ -647,11 +647,11 @@ export function filesPlugin(jwtSecret: string) {
         title:    common.title  ?? null,
         artist:   common.artist ?? null,
         album:    common.album  ?? null,
-        albumArtist: common.albumartist ?? null,
-        genre:    common.genre?.[0] ?? null,
+        albumArtist: common.albumArtist ?? null,
+        genre:    common.genres?.[0] ?? null,
         year:     common.year   ?? null,
-        track:    common.track?.no ?? null,
-        trackOf:  common.track?.of ?? null,
+        track:    common.trackNumber ?? null,
+        trackOf:  common.trackTotal ?? null,
         container:  format.container  ?? null,
         codec:      format.codec      ?? null,
         bitrate:    format.bitrate    ? Math.round(format.bitrate) : null,
@@ -726,7 +726,7 @@ export function filesPlugin(jwtSecret: string) {
       if (common.title)  tags.title  = common.title;
       if (common.artist) tags.artist = common.artist;
       if (common.album)  tags.album  = common.album;
-      if (common.genre?.[0]) tags.genre = common.genre[0];
+      if (common.genres?.[0]) tags.genre = common.genres[0];
       if (common.year)   tags.year   = String(common.year);
 
       const pic = common.picture?.[0];
