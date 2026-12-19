@@ -158,7 +158,8 @@ interface FileState {
   initialized: boolean;
 
   // ── Actions (setters) ─────────────────────────────────────────────────────
-  initialize:       () => void;
+  /** Load the first folder: `startPath` when given, else the configured or home folder. */
+  initialize:       (startPath?: string) => void;
   loadDirContent:   (path: string) => Promise<boolean>;
   navigateTo:       (path: string) => Promise<void>;
   goBack:           () => void;
@@ -311,8 +312,14 @@ export const useFileStore = create<FileState>((set, get) => ({
 
   // ── Init ─────────────────────────────────────────────────────────────────
 
-  initialize: () => {
-    if (get().initialized) return;
+  initialize: (startPath) => {
+    // A folder asked for by another page is the one shown, whether or not Files has been
+    // opened before. Passed in rather than navigated to after this returns: the first load
+    // below ends later, and its own navigation would land last and replace it.
+    if (get().initialized) {
+      if (startPath) void get().navigateTo(startPath);
+      return;
+    }
     set({ initialized: true });
 
     const store = get();
@@ -323,6 +330,7 @@ export const useFileStore = create<FileState>((set, get) => ({
         set({ homePath });
 
         await store.loadFileBrowserConfig();
+        if (startPath) return get().navigateTo(startPath);
         const cfg = get().fileBrowserConfig;
 
         // Validate configured paths before navigating: attempt to list the
@@ -342,7 +350,7 @@ export const useFileStore = create<FileState>((set, get) => ({
         }
         return get().navigateTo(homePath);
       })
-      .catch(() => get().navigateTo("/"));
+      .catch(() => get().navigateTo(startPath ?? "/"));
 
     void get().loadShares();
     void get().checkSambaSetup();

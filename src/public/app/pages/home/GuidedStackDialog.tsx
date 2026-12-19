@@ -206,6 +206,9 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
   const [error,                setError]                = useState("");
   // Track whether anything beyond App Config has been modified (yaml, services, env, stack config)
   const [nonAppConfigTouched,  setNonAppConfigTouched]  = useState(false);
+  // App Config edits, which the flag above leaves out. Only Open in Files asks about them:
+  // the Save button still picks a settings-only save from that flag alone.
+  const [appConfigTouched,     setAppConfigTouched]     = useState(false);
 
   const jobRunning = useJobsStore(s => (jobId ? s.jobs[jobId]?.status === "running" : false));
   /** The job this dialog's own request started; other jobs it shows are someone else's. */
@@ -213,10 +216,14 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
 
   // The draft as it stands, and as it was when the own job was started. Editing stays open
   // while a job runs, so a draft changed since then holds work the job did not apply, and
-  // the job's end must not close the dialog over it. A ref, so `takeAnswer` (run from the
-  // render that started the request) reads the draft as it was sent, syncYaml included.
+  // the job's end must not close the dialog over it. The sent draft is taken when the
+  // request is made, from the YAML it sends: read once the answer is back, it would count
+  // an edit made while the request was under way as sent.
+  const draftOf = (yaml: string) =>
+    JSON.stringify([yaml, envContent, touchedEnvFiles(extraEnv), serviceNames, serviceForms, stackConfig, appConfig]);
   const draft = useMemo(
-    () => JSON.stringify([yamlContent, envContent, touchedEnvFiles(extraEnv), serviceNames, serviceForms, stackConfig, appConfig]),
+    () => draftOf(yamlContent),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [yamlContent, envContent, extraEnv, serviceNames, serviceForms, stackConfig, appConfig],
   );
   const draftRef = useRef(draft);
@@ -256,7 +263,7 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
   const [confirmFiles, setConfirmFiles] = useState(false);
   const openInFiles = () => {
     if (starting || !envFolder) return;
-    if (unsent || nonAppConfigTouched) setConfirmFiles(true);
+    if (unsent || nonAppConfigTouched || appConfigTouched) setConfirmFiles(true);
     else goToFiles();
   };
   const goToFiles = () => {
@@ -504,6 +511,7 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
 
   const handleAppConfigChange = (v: AppConfigState) => {
     setAppConfig(v);
+    setAppConfigTouched(true);
     if (!isEdit && !stackNameDirty) {
       setStackConfig(prev => ({ ...prev, name: toSlug(v.title) }));
     }
@@ -529,13 +537,14 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
 
   /**
    * Show a started job, or the job already working on this stack, or the refusal.
-   * `envFiles` is what the request sent of the env files other than .env.
+   * `sentDraft` is the draft the request sent, and `envFiles` what it sent of the env files
+   * other than .env.
    */
-  const takeAnswer = (data: unknown, err: unknown, envFiles: Record<string, string> | undefined) => {
+  const takeAnswer = (data: unknown, err: unknown, sentDraft: string, envFiles: Record<string, string> | undefined) => {
     const answer = readStartAnswer(data, err);
     if (answer.job) {
       ownJobRef.current = answer.started ? answer.job.id : null;
-      sentDraftRef.current = answer.started ? draftRef.current : null;
+      sentDraftRef.current = answer.started ? sentDraft : null;
       sentEnvFilesRef.current = answer.started ? envFiles ?? {} : null;
       setJobId(answer.job.id);
       setActiveTab("action-log");
@@ -622,6 +631,7 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
     try {
       // One request: the server writes the compose file, .env and tile settings, then deploys.
       const envFiles = touchedEnvFiles(extraEnv);
+      const sentDraft = draftOf(yaml);
       const { data, error: err } = await api.api.compose.stacks.post({
         name,
         content: yaml,
@@ -629,7 +639,7 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
         envFiles,
         meta:    appMeta(),
       });
-      takeAnswer(data, err, envFiles);
+      takeAnswer(data, err, sentDraft, envFiles);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -672,6 +682,7 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
     try {
       // Only the files edited here; the others stay as they are on the server.
       const envFiles = touchedEnvFiles(extraEnv);
+      const sentDraft = draftOf(yaml);
       const { data, error: err } = await api.api.compose.stacks({ name: target! }).file.put({
         content: yaml,
         // Omitted keeps the stack's current .env on the server.
@@ -679,7 +690,7 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
         envFiles,
         meta:    appMeta(),
       });
-      takeAnswer(data, err, envFiles);
+      takeAnswer(data, err, sentDraft, envFiles);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {

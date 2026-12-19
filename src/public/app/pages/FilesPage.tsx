@@ -100,11 +100,8 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
   useEffect(() => {
     const store = useFileStore.getState();
     const pending = store.pendingNavigatePath;
-    store.initialize();
-    if (pending) {
-      store.setPendingPath(null);
-      void store.navigateTo(pending);
-    }
+    if (pending) store.setPendingPath(null);
+    store.initialize(pending ?? undefined);
     useStacksStore.getState().initialize();
   }, []);
 
