@@ -899,8 +899,14 @@ async function extractOpened(
 
     ctx.step("Moving into place");
     const target = await publishDir(source, destDir, finalName, { log: line => ctx.log(line) });
-    if (source === staging) stagingOurs = false;
-    else if (await rmdir(staging).then(() => true, () => false)) stagingOurs = false;
+    // Published: whatever the staging name holds from here on is not to be removed whole.
+    // When only its folder was moved out it should be empty, and rmdir removes nothing else;
+    // when that fails (something was put in it, or it was swapped for something else), it is
+    // left where it is rather than taken away with everything in it.
+    stagingOurs = false;
+    if (source !== staging && !(await rmdir(staging).then(() => true, () => false))) {
+      ctx.log(`Left ${basename(staging)} in place: it is no longer the empty folder this extracted into`);
+    }
     ctx.log(`Extracted ${plural(result.files, "file", "files")} and ${plural(result.dirs, "folder", "folders")} into ${basename(target)}`);
     return target;
   } finally {

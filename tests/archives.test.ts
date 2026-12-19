@@ -2,7 +2,7 @@ import { test, expect, describe, beforeEach, afterEach, spyOn } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, chmodSync, writeFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   DEFAULT_ARCHIVE_LIMITS, archiveKind, archiveStem, compressToZip, extractArchive, listTar, listZip,
   diskSpace, openWithin, publishDir, publishFile, reserveUniquePath, sanitizeExtracted, unsafeEntryName, type ArchiveLimits,
@@ -369,6 +369,23 @@ describe("after publishing, the staging name is not ours", () => {
     const { reporter, occupied } = reoccupying();
     expect(await extractArchive(reporter, path, dest)).toBe(join(dest, "app"));
     expect(readFileSync(join(occupied(), "keep.txt"), "utf8")).toBe("someone else's");
+  });
+
+  test("an archive holding one folder, its staging folder no longer empty, leaves it in place", async () => {
+    const path = await put("one.tar", makeTar([{ name: "app", type: "5" }, { name: "app/f", data: "f" }]));
+    let staging = "";
+    const reporter = {
+      ...ctx,
+      // Just before publishing, something else puts a file beside the folder to be moved out,
+      // so the staging folder is not empty once it has gone and rmdir fails.
+      commit: () => {
+        staging = join(dest, readdirSync(dest).find(n => n.startsWith(".anpan-extract-"))!);
+        writeFileSync(join(staging, "keep.txt"), "someone else's");
+      },
+    };
+    expect(await extractArchive(reporter, path, dest)).toBe(join(dest, "app"));
+    expect(readFileSync(join(staging, "keep.txt"), "utf8")).toBe("someone else's");
+    expect(lines.some(l => l.startsWith(`Left ${basename(staging)} in place`))).toBe(true);
   });
 
   test("a zip published by rename leaves a file put at its staged name since alone", async () => {
