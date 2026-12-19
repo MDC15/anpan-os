@@ -11,6 +11,16 @@ export function selectionWithContextEntry(selected: Set<string>, path: string): 
   return new Set(selected).add(path);
 }
 
+/**
+ * What a context menu opened on `clicked` acts on with its multi-entry actions: the checked
+ * entries in listing order, which include `clicked` once selectionWithContextEntry has run.
+ * Never empty: should `clicked` not be among them, it is still what the menu was opened on.
+ */
+export function contextTargets(entries: readonly FileEntry[], selected: ReadonlySet<string>, clicked: FileEntry): FileEntry[] {
+  const targets = entries.filter(e => selected.has(e.path));
+  return targets.some(e => e.path === clicked.path) ? targets : [...targets, clicked];
+}
+
 /** "1 item", "4 items". */
 export function itemCount(n: number): string {
   return `${n} item${n === 1 ? "" : "s"}`;

@@ -1,5 +1,6 @@
 import { test, expect, describe } from "bun:test";
-import { itemCount, selectionWithContextEntry, summarizeNames } from "../src/public/app/pages/files/helpers";
+import { contextTargets, itemCount, selectionWithContextEntry, summarizeNames } from "../src/public/app/pages/files/helpers";
+import type { FileEntry } from "../src/public/app/pages/files/types";
 
 /**
  * Opening the context menu on an entry adds it to the checked entries: the menu's
@@ -22,6 +23,22 @@ describe("context menu selection", () => {
   test("an already checked entry leaves the selection as it is, the same set", () => {
     const before = new Set(["/d/a", "/d/b"]);
     expect(selectionWithContextEntry(before, "/d/b")).toBe(before);
+  });
+});
+
+describe("what the menu acts on", () => {
+  const entry = (name: string): FileEntry => ({
+    name, path: `/d/${name}`, isDir: false, size: 1, modified: 0, ext: "txt", mode: "644", uid: 0, gid: 0,
+  });
+  const entries = ["a", "b", "c", "d"].map(entry);
+
+  test("the checked entries in listing order, taken when the menu opens", () => {
+    const selected = selectionWithContextEntry(new Set(["/d/c", "/d/a"]), "/d/d");
+    expect(contextTargets(entries, selected, entries[3]!).map(e => e.name)).toEqual(["a", "c", "d"]);
+  });
+
+  test("never empty: the clicked entry is there even if the selection lost it", () => {
+    expect(contextTargets(entries, new Set(), entries[1]!).map(e => e.name)).toEqual(["b"]);
   });
 });
 

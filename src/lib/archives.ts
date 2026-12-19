@@ -152,11 +152,6 @@ export async function reserveUniquePath(
   throw new JobError(`Could not find a free name for ${name} in ${dir}`);
 }
 
-/** Reserve a file by creating it empty; it is replaced by the real one later. */
-async function createFileExclusive(path: string): Promise<void> {
-  await (await open(path, "wx")).close();
-}
-
 /**
  * Reserve a folder by creating it. The extracted folder is then renamed onto it, and a folder
  * renamed onto a folder replaces it only when that one is empty: if the reservation is
@@ -171,24 +166,55 @@ async function createDirExclusive(path: string): Promise<void> {
 const NO_HARD_LINKS = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EMLINK", "ENOSYS"]);
 
 /**
- * Give the complete file `staged` the name `name` in `dir`, or `name (2)` and so on, without
- * ever replacing a file: link() fails with EEXIST where rename() would overwrite.
+ * Give the complete file `staged` the name `name` in `dir`, or `name (2)` and so on. Never
+ * replaces a file, on any filesystem:
  *
- * Where hard links are not supported, the name is reserved by creating it empty and the file
- * is renamed onto that. Something put there in the instant between would be replaced; the
- * file is still complete whenever its name is visible.
+ *  - With hard links, link() publishes it atomically and fails with EEXIST where rename()
+ *    would overwrite, so the name only ever shows the complete file.
+ *  - Without them (FAT, exFAT, some network mounts), and with no rename-without-replace in
+ *    Bun, the name is created with O_EXCL and the file copied into that open file. Bytes only
+ *    ever go into the file this call created, whatever happens to the name meanwhile; the
+ *    price is that the copy is visible, growing, while it runs.
+ *
+ * `linkFile` is link(); tests pass one that fails, to reach the second path.
  */
-async function publishFile(staged: string, dir: string, name: string, ext: string): Promise<string> {
+export async function publishFile(
+  staged: string, dir: string, name: string, ext: string,
+  linkFile: (from: string, to: string) => Promise<void> = link,
+): Promise<string> {
   try {
-    return await reserveUniquePath(dir, name, path => link(staged, path), ext);
+    return await reserveUniquePath(dir, name, path => linkFile(staged, path), ext);
   } catch (err) {
     if (!NO_HARD_LINKS.has((err as NodeJS.ErrnoException).code ?? "")) throw err;
-    const out = await reserveUniquePath(dir, name, createFileExclusive, ext);
-    await rename(staged, out);
-    return out;
+    return await publishByCopy(staged, dir, name, ext);
   } finally {
     await rm(staged, { force: true }).catch(() => {});
   }
+}
+
+/** The no-hard-link path of {@link publishFile}. */
+async function publishByCopy(staged: string, dir: string, name: string, ext: string): Promise<string> {
+  const created: { handle?: FileHandle } = {};
+  const out = await reserveUniquePath(dir, name, async path => { created.handle = await open(path, "wx"); }, ext);
+  const handle = created.handle!;
+  try {
+    await Bun.write(Bun.file(handle.fd), Bun.file(staged));
+    return out;
+  } catch (err) {
+    await removeIfOurs(out, handle);
+    throw err;
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+/**
+ * Remove `path` if it is still the file open as `handle`: same device and inode. Something
+ * another writer put under the name since is left alone.
+ */
+async function removeIfOurs(path: string, handle: FileHandle): Promise<void> {
+  const [mine, there] = await Promise.all([handle.stat(), lstat(path).catch(() => null)]);
+  if (there && there.dev === mine.dev && there.ino === mine.ino) await rm(path, { force: true });
 }
 
 // ─── Opening files ───────────────────────────────────────────────────────────────
@@ -227,10 +253,15 @@ export async function openWithin(path: string, top: string, noFollow: boolean): 
     if (["ELOOP", "ENOENT", "ENOTDIR", "EMLINK"].includes((err as NodeJS.ErrnoException).code ?? "")) return null;
     throw err;
   }
-  const [info, real] = await Promise.all([handle.stat(), openedPath(handle, path)]);
-  if (info.isFile() && real && isUnder(real, top)) return handle;
-  await handle.close();
-  return null;
+  // The caller owns the handle only once it is returned; until then, any way out closes it.
+  let keep = false;
+  try {
+    const [info, real] = await Promise.all([handle.stat(), openedPath(handle, path)]);
+    keep = info.isFile() && real !== null && isUnder(real, top);
+    return keep ? handle : null;
+  } finally {
+    if (!keep) await handle.close().catch(() => {});
+  }
 }
 
 // ─── Reading an archive's index ──────────────────────────────────────────────────

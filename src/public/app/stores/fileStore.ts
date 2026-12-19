@@ -162,9 +162,10 @@ interface FileState {
   /**
    * List `path` and show it. A navigation by default; `background` refreshes what is on screen
    * without a loading state, and is dropped if the user has moved on by the time it returns.
-   * False when the listing failed or was superseded.
+   * "superseded" when a newer navigation made this one moot: not a failure, so callers must
+   * neither report it nor recover from it.
    */
-  loadDirContent:   (path: string, opts?: { background?: boolean }) => Promise<boolean>;
+  loadDirContent:   (path: string, opts?: { background?: boolean }) => Promise<ListingResult>;
   navigateTo:       (path: string) => Promise<void>;
   goBack:           () => void;
   goForward:        () => void;
@@ -237,6 +238,9 @@ interface FileState {
   setSambaError:        (v: string) => void;
   setPendingPath:       (path: string | null) => void;
 }
+
+/** How a directory listing ended: shown, failed (and reported), or overtaken by a newer one. */
+export type ListingResult = "shown" | "failed" | "superseded";
 
 // ─── Upload state outside the store: an XHR is not state to render ────────────
 
@@ -354,6 +358,10 @@ export const useFileStore = create<FileState>((set, get) => ({
     set({ initialized: true });
 
     const store = get();
+    // Anything the user navigates to while this runs wins: the configured start folder and
+    // the fallback home are only for a page nobody has moved on yet.
+    const startedAt = listings.refresh();
+    const userMoved = () => !listings.current(startedAt);
 
     api.api.files.home.get()
       .then(async ({ data }) => {
@@ -362,15 +370,17 @@ export const useFileStore = create<FileState>((set, get) => ({
 
         await store.loadFileBrowserConfig();
         const cfg = get().fileBrowserConfig;
+        if (userMoved()) return;
 
-        // Validate configured paths before navigating: attempt to list the
-        // directory; on failure fall back to homePath and warn the user.
+        // Validate configured paths before navigating: attempt to list the directory; on
+        // failure fall back to homePath and warn the user. Overtaken by the user's own
+        // navigation, it is neither a failure nor a reason to go home: stop there.
         const tryNavigate = async (path: string, label: string): Promise<boolean> => {
-          const ok = await get().loadDirContent(path);
-          if (!ok) {
+          const result = await get().loadDirContent(path);
+          if (result === "failed") {
             useToastStore.getState().push(`Configured ${label} "${path}" is inaccessible — returning to home`, "error");
           }
-          return ok;
+          return result !== "failed";
         };
 
         if (cfg.persistLastPath && cfg.lastPath) {
@@ -380,7 +390,7 @@ export const useFileStore = create<FileState>((set, get) => ({
         }
         return get().navigateTo(homePath);
       })
-      .catch(() => get().navigateTo("/"));
+      .catch(() => { if (!userMoved()) void get().navigateTo("/"); });
 
     void get().loadShares();
     void get().checkSambaSetup();
@@ -390,7 +400,7 @@ export const useFileStore = create<FileState>((set, get) => ({
 
   loadDirContent: async (path, opts) => {
     const trimmed = normalizePath(path.trim());
-    if (!trimmed) return false;
+    if (!trimmed) return "failed";
     const background = opts?.background === true;
     const token = background ? listings.refresh() : listings.navigate();
     // A refresh is still for the folder on screen when it returns, and no navigation began.
@@ -398,11 +408,11 @@ export const useFileStore = create<FileState>((set, get) => ({
     if (!background) set({ loadingDir: true });
     try {
       const { data, error } = await api.api.files.list.get({ query: { path: trimmed } });
-      if (!stillWanted()) return false;
+      if (!stillWanted()) return "superseded";
       if (error) {
-        if (background) return false;
+        if (background) return "failed";
         set({ navError: (error.value as { error?: string })?.error ?? `Cannot open "${trimmed}"` });
-        return false;
+        return "failed";
       }
       const data2 = data as unknown as FileEntry[];
       data2.sort((a, b) => {
@@ -413,15 +423,22 @@ export const useFileStore = create<FileState>((set, get) => ({
       // it -- otherwise the next listing arrives silently filtered. Re-reading the *same*
       // directory (after a rename or a delete) keeps it, since the user is still using it.
       const samePath = get().currentPath === trimmed;
+      // A background refresh keeps what is checked, where it is still there: it runs on its
+      // own (a job finished) and may land while a context menu acts on those entries.
+      const listed = new Set(data2.map(e => e.path));
+      const selectedPaths = background
+        ? new Set([...get().selectedPaths].filter(p => listed.has(p)))
+        : new Set<string>();
       set({
         entries: data2, currentPath: trimmed, addressValue: trimmed,
-        selectedPaths: new Set(),
+        selectedPaths,
         ...(samePath ? {} : { filterQuery: "" }),
       });
-      return true;
+      return "shown";
     } catch (e) {
-      if (!background && stillWanted()) set({ navError: String(e) });
-      return false;
+      if (!stillWanted()) return "superseded";
+      if (!background) set({ navError: String(e) });
+      return "failed";
     } finally {
       // Only the latest navigation ends the loading state; an older one finishing late must
       // not clear it while the newer is still on its way.
@@ -431,8 +448,7 @@ export const useFileStore = create<FileState>((set, get) => ({
 
   navigateTo: async (path) => {
     const trimmed = normalizePath(path.trim());
-    const ok = await get().loadDirContent(trimmed);
-    if (!ok) return;
+    if (await get().loadDirContent(trimmed) !== "shown") return;
     set((state) => {
       const { stack, idx } = state.navHistory;
       if (stack[idx] === trimmed) return state;

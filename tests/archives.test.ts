@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   DEFAULT_ARCHIVE_LIMITS, archiveKind, archiveStem, compressToZip, extractArchive, listTar, listZip,
-  openWithin, reserveUniquePath, sanitizeExtracted, unsafeEntryName, type ArchiveLimits,
+  openWithin, publishFile, reserveUniquePath, sanitizeExtracted, unsafeEntryName, type ArchiveLimits,
 } from "../src/lib/archives";
 import { JobError } from "../src/lib/jobs";
 import { makeTar, makeZip, paxRecord, unicodePathExtra } from "./archive-fixtures";
@@ -142,10 +142,15 @@ describe("reading the index", () => {
   });
 
   test("metadata alone cannot keep the scan busy: header bytes have a budget", async () => {
-    // 65 global PAX headers of 1 MB each and no files: under every per-file limit, but more
-    // header data than any archive within them needs. Gzipped, this is about 70 KB.
-    const meta = Array.from({ length: 65 }, () => ({ name: "g", type: "g" as const, data: new Uint8Array(1024 ** 2) }));
-    const path = await put("meta.tar.gz", Bun.gzipSync(makeTar([...meta, { name: "a", data: "x" }])));
+    // 65 PAX headers of almost 1 MB each, every one a well-formed record the parser reads,
+    // and one file: under every per-file limit, but more header data than any archive within
+    // them needs. Gzipped, this is a few hundred KB.
+    const record = paxRecord("comment", "c".repeat(1024 ** 2 - 64));
+    const one = { name: "pax", type: "x" as const, data: record };
+    // One of them alone is fine: the refusal below is the budget, not a malformed record.
+    const single = await put("one.tar", makeTar([one, { name: "a", data: "x" }]));
+    expect((await listTar(Bun.file(single), "one.tar", false, limits({ maxEntries: 10, maxBytes: 1024 }))).map(e => e.name)).toEqual(["a"]);
+    const path = await put("meta.tar.gz", Bun.gzipSync(makeTar([...Array.from({ length: 65 }, () => one), { name: "a", data: "x" }])));
     await expect(listTar(Bun.file(path), "meta.tar.gz", true, limits({ maxEntries: 10, maxBytes: 1024 })))
       .rejects.toThrow("more header data");
   });
@@ -308,6 +313,36 @@ describe("extract against a changing disk", () => {
     const path = await put("c.zip", makeZip([{ name: "a.txt", data: "a" }]));
     await expect(extractArchive(cancelling, path, dest)).rejects.toThrow("Cancelled");
     expect(readdirSync(dest)).toEqual(["c.zip"]);
+  });
+});
+
+describe("publishing a finished zip", () => {
+  /** link() as on a filesystem without hard links. */
+  const noHardLinks = async () => { throw Object.assign(new Error("not supported"), { code: "EPERM" }); };
+
+  test("without hard links: copied into a name it created, never over an existing file", async () => {
+    await Bun.write(join(dest, "a.zip"), "someone else's");
+    const staged = join(dest, ".staged.zip");
+    await Bun.write(staged, "complete zip");
+    const out = await publishFile(staged, dest, "a.zip", ".zip", noHardLinks);
+    expect(out).toBe(join(dest, "a (2).zip"));
+    expect(await Bun.file(out).text()).toBe("complete zip");
+    expect(await Bun.file(join(dest, "a.zip")).text()).toBe("someone else's");
+    expect(readdirSync(dest).sort()).toEqual(["a (2).zip", "a.zip"]);
+  });
+
+  test("a failed copy takes its own reservation away, and nothing else", async () => {
+    await Bun.write(join(dest, "a.zip"), "someone else's");
+    await expect(publishFile(join(dest, "missing"), dest, "a.zip", ".zip", noHardLinks)).rejects.toThrow();
+    expect(readdirSync(dest)).toEqual(["a.zip"]);
+  });
+
+  test("with hard links: the same no-replace naming", async () => {
+    await Bun.write(join(dest, "a.zip"), "someone else's");
+    const staged = join(dest, ".staged.zip");
+    await Bun.write(staged, "complete zip");
+    expect(await publishFile(staged, dest, "a.zip", ".zip")).toBe(join(dest, "a (2).zip"));
+    expect(readdirSync(dest).sort()).toEqual(["a (2).zip", "a.zip"]);
   });
 });
 

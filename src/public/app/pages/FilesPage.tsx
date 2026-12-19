@@ -12,7 +12,7 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Dialog }        from "../components/Dialog";
 import { SidePanel, useSidePanel } from "../components/SidePanel";
 import type { FileEntry } from "./files/types";
-import { formatSize, isExtractable, itemCount, selectionWithContextEntry, summarizeNames } from "./files/helpers";
+import { contextTargets, formatSize, isExtractable, itemCount, selectionWithContextEntry, summarizeNames } from "./files/helpers";
 import { JobView }       from "../components/JobView";
 import { PathPickerDialog } from "../components/PathPickerDialog";
 import { CtxItem, CtxSep } from "./files/ContextMenu";
@@ -95,6 +95,8 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
   // folder, which is what picking a drive there is for, and for an error to read and dismiss.
   const closeInfoDrawer = info.wide ? null : info.setOpen;
   useEffect(() => { closeInfoDrawer?.(false); }, [currentPath, closeInfoDrawer]);
+  // A menu opened in another folder must not act there: it closes when the folder changes.
+  useEffect(() => { setCtxMenu(null); }, [currentPath, setCtxMenu]);
   useEffect(() => { if (navError) closeInfoDrawer?.(false); }, [navError, closeInfoDrawer]);
 
   useEffect(() => {
@@ -145,21 +147,24 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
    */
   function handleRowCtx(e: React.MouseEvent, entry: FileEntry) {
     e.preventDefault(); e.stopPropagation();
-    useFileStore.setState(s => ({ selectedPaths: selectionWithContextEntry(s.selectedPaths, entry.path) }));
+    const state = useFileStore.getState();
+    const selected = selectionWithContextEntry(state.selectedPaths, entry.path);
+    if (selected !== state.selectedPaths) useFileStore.setState({ selectedPaths: selected });
     let { clientX: x, clientY: y } = e;
     if (x === 0 && y === 0) {
       const box = e.currentTarget.getBoundingClientRect();
       x = box.left + 24;
       y = box.bottom;
     }
-    setCtxMenu({ x, y, entry });
+    setCtxMenu({ x, y, entry, targets: contextTargets(state.entries, selected, entry) });
   }
 
   /**
-   * What the menu's multi-entry actions (Copy, Cut, Compress, Delete) apply to: every checked
-   * entry, the right-clicked one included. Single-entry actions use `ctxMenu.entry`.
+   * What the menu's multi-entry actions (Copy, Cut, Compress, Delete) apply to: the entries
+   * checked when it opened, the right-clicked one included. Single-entry actions use
+   * `ctxMenu.entry`.
    */
-  const ctxTargets: FileEntry[] = ctxMenu?.entry ? entries.filter(e => selectedPaths.has(e.path)) : [];
+  const ctxTargets: FileEntry[] = ctxMenu?.entry ? (ctxMenu.targets ?? [ctxMenu.entry]) : [];
   const ctxPaths = ctxTargets.map(e => e.path);
   /** " 4 items" after a multi-entry action's name when it applies to more than one. */
   const ctxCount = ctxTargets.length > 1 ? ` ${itemCount(ctxTargets.length)}` : "";
