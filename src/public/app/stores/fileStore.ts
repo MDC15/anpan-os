@@ -270,11 +270,13 @@ let unwatchArchiveJobs: (() => void) | null = null;
 /** Counts listing starts and job ends together, so either can tell which came first. */
 let listingClock = 0;
 /**
- * Folders a job finished writing into while another folder was on screen, with when it ended.
- * A listing of one of these already on its way may have read the folder before the job's
- * output was there, so when it is shown it is followed by one refresh.
+ * Folders a job finished writing into, with when it last ended. A listing of one of these that
+ * set off before that may have read the folder before the job's output was there -- a
+ * navigation into it, or a refresh that answers after the job's own -- so when it is shown it
+ * is followed by one refresh. Kept, not cleared once used: any number of older listings may
+ * still be on their way. One entry per folder a job wrote into, so it stays small.
  */
-const changedDirs = new Map<string, number>();
+const jobEndedIn = new Map<string, number>();
 
 /**
  * Show a started compress or extract job, and reload its folder when it ends, if that folder
@@ -298,9 +300,8 @@ function showArchiveJob(data: unknown, error: unknown, dest: string): void {
 }
 
 /**
- * Reload the folder of each tracked job that has ended, if it is the one on screen. Otherwise
- * mark it changed: a navigation into it may already be loading, and must not show what it
- * read before the job's output was there.
+ * Mark the folder of each tracked job that has ended, and reload it if it is the one on screen.
+ * The mark is for listings of it already on their way, which must not have the last word.
  */
 function settleArchiveJobs(jobs: ReturnType<typeof useJobsStore.getState>["jobs"]): void {
   for (const [id, dir] of archiveJobDirs) {
@@ -308,8 +309,8 @@ function settleArchiveJobs(jobs: ReturnType<typeof useJobsStore.getState>["jobs"
     if (!status || status === "running") continue;
     archiveJobDirs.delete(id);
     const files = useFileStore.getState();
+    jobEndedIn.set(dir, ++listingClock);
     if (files.currentPath === dir) void files.loadDirContent(dir, { background: true });
-    else changedDirs.set(dir, ++listingClock);
   }
   if (archiveJobDirs.size === 0) { unwatchArchiveJobs?.(); unwatchArchiveJobs = null; }
 }
@@ -460,11 +461,7 @@ export const useFileStore = create<FileState>((set, get) => ({
       });
       // A job that wrote here ended after this listing set off: read the folder once more.
       // The refresh is dropped like any other if the user has moved on by the time it returns.
-      const changedAt = changedDirs.get(trimmed);
-      if (changedAt !== undefined) {
-        changedDirs.delete(trimmed);
-        if (changedAt > startedAt) void get().loadDirContent(trimmed, { background: true });
-      }
+      if ((jobEndedIn.get(trimmed) ?? 0) > startedAt) void get().loadDirContent(trimmed, { background: true });
       return "shown";
     } catch (e) {
       if (!stillWanted()) return "superseded";
