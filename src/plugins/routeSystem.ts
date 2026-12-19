@@ -1,14 +1,13 @@
 import { Elysia } from "elysia";
 import { authGuard } from "./authGuard";
-import { metrics, ports, service, shareProvider } from "../lib/providers";
+import { metrics, service, shareProvider } from "../lib/providers";
 import {
   ARCH, FEATURES, PLATFORM, PLATFORM_LABEL,
   detectSamba,
 } from "../lib/platform";
-import { bins, commands } from "../lib/commands";
+import { commands } from "../lib/commands";
 import { envConfig } from "../env-config";
 import { listDrives } from "../lib/drives";
-import { INSTANCE_ID } from "../lib/instance";
 import { selfRestart } from "../lib/self-restart";
 import { terminalUnavailable } from "../lib/terminals";
 import { hasPowerCommand, runPowerCommand, spawnPower } from "../lib/power";

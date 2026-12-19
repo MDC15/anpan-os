@@ -4,7 +4,7 @@ import { useStacksStore } from "../stores/stacksStore";
 import { useSystemStore } from "../stores/systemStore";
 import { TopBar }        from "./home/TopBar";
 import { ChevronLeft, ChevronRight, FolderUp, House, LayoutGrid, List,
-         FolderOpen, Pencil, Download, Archive, PackageOpen, ShieldCheck, Info,
+         FolderOpen, FolderInput, Pencil, Download, Archive, PackageOpen, ShieldCheck, Info,
          Trash2, FolderPlus, Upload, Network, Share2, FolderMinus,
          Copy, Scissors, ClipboardPaste, PanelRight, FolderSearch, RefreshCw,
          Bookmark, X, Settings, Settings2, Check, Eye, EyeOff, AudioLines, Search } from "lucide-react";
@@ -12,8 +12,9 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Dialog }        from "../components/Dialog";
 import { SidePanel, useSidePanel } from "../components/SidePanel";
 import type { FileEntry } from "./files/types";
-import { ARCHIVE_EXTS }  from "./files/constants";
-import { formatSize }    from "./files/helpers";
+import { contextTargets, formatSize, isExtractable, itemCount, selectionWithContextEntry, summarizeNames } from "./files/helpers";
+import { JobView }       from "../components/JobView";
+import { PathPickerDialog } from "../components/PathPickerDialog";
 import { CtxItem, CtxSep } from "./files/ContextMenu";
 import { FilePreview }   from "./files/FilePreview";
 import { ChmodDialog }   from "./files/ChmodDialog";
@@ -63,10 +64,9 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
     // Info
     infoTarget, setInfoTarget,
     // Archive
-    archiveDialog, archiveName, archivePaths,
-    setArchiveDialog, setArchiveName, setArchivePaths, handleArchive, handleExtract,
+    archiveJob, setArchiveJob, compress, extract,
     // Clipboard
-    clipboard, setClipboard, clearClipboard, pasteClipboard, calculateFolderSize,
+    clipboard, setClipboard, pasteClipboard, calculateFolderSize,
     // Samba
     shares, sambaSetupPresent, setRemoveShareTarget, removeShare,
     // Config / bookmarks
@@ -95,6 +95,8 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
   // folder, which is what picking a drive there is for, and for an error to read and dismiss.
   const closeInfoDrawer = info.wide ? null : info.setOpen;
   useEffect(() => { closeInfoDrawer?.(false); }, [currentPath, closeInfoDrawer]);
+  // A menu opened in another folder must not act there: it closes when the folder changes.
+  useEffect(() => { setCtxMenu(null); }, [currentPath, setCtxMenu]);
   useEffect(() => { if (navError) closeInfoDrawer?.(false); }, [navError, closeInfoDrawer]);
 
   useEffect(() => {
@@ -138,19 +140,37 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
     else void openFile(entry);
   }
 
+  /**
+   * Open the context menu on `entry`, adding it to the checked entries (see
+   * selectionWithContextEntry). Opened from the keyboard (the menu key, or Shift+F10 on a
+   * row's checkbox) the event has no pointer position, so the menu goes under the row.
+   */
   function handleRowCtx(e: React.MouseEvent, entry: FileEntry) {
     e.preventDefault(); e.stopPropagation();
-    setCtxMenu({ x: e.clientX, y: e.clientY, entry });
+    const state = useFileStore.getState();
+    const selected = selectionWithContextEntry(state.selectedPaths, entry.path);
+    if (selected !== state.selectedPaths) useFileStore.setState({ selectedPaths: selected });
+    let { clientX: x, clientY: y } = e;
+    if (x === 0 && y === 0) {
+      const box = e.currentTarget.getBoundingClientRect();
+      x = box.left + 24;
+      y = box.bottom;
+    }
+    setCtxMenu({ x, y, entry, targets: contextTargets(state.entries, selected, entry) });
   }
 
-  function openCtxArchive(entry: FileEntry) {
-    const paths = selectedPaths.size > 1 && selectedPaths.has(entry.path)
-      ? Array.from(selectedPaths)
-      : [entry.path];
-    setArchivePaths(paths);
-    setArchiveName((paths.length === 1 ? entry.name.replace(/\.[^.]+$/, "") : "archive") + ".zip");
-    setArchiveDialog(true);
-  }
+  /**
+   * What the menu's multi-entry actions (Copy, Cut, Compress, Delete) apply to: the entries
+   * checked when it opened, the right-clicked one included. Single-entry actions use
+   * `ctxMenu.entry`.
+   */
+  const ctxTargets: FileEntry[] = ctxMenu?.entry ? (ctxMenu.targets ?? [ctxMenu.entry]) : [];
+  const ctxPaths = ctxTargets.map(e => e.path);
+  /** " 4 items" after a multi-entry action's name when it applies to more than one. */
+  const ctxCount = ctxTargets.length > 1 ? ` ${itemCount(ctxTargets.length)}` : "";
+
+  /** The archive "Extract to…" is choosing a folder for. */
+  const [extractToEntry, setExtractToEntry] = useState<FileEntry | null>(null);
 
   // All shared paths (including external) — used for visual badge on FileIcon
   const allSharedPaths = new Set(shares.map(s => s.path));
@@ -462,11 +482,23 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
       </Dialog>
 
       {/* Delete confirm */}
-      <ConfirmDialog open={deleteTargets.length > 0} title="Delete"
+      {/* Several entries are listed by name: the menu was opened on one of them, and the
+          dialog must not read as if only that one goes. */}
+      <ConfirmDialog open={deleteTargets.length > 0} title={deleteTargets.length === 1 ? "Delete" : `Delete ${itemCount(deleteTargets.length)}`}
         message={deleteTargets.length === 1
           ? `Delete "${deleteTargets[0]?.name}"? This cannot be undone.`
-          : `Delete ${deleteTargets.length} items? This cannot be undone.`}
-        confirmLabel="Delete" danger onConfirm={confirmDelete} onCancel={() => setDeleteTargets([])} />
+          : `Delete these ${itemCount(deleteTargets.length)}? This cannot be undone.`}
+        details={deleteTargets.length > 1 && (() => {
+          const { shown, more } = summarizeNames(deleteTargets.map(t => t.name));
+          return (
+            <ul className="mt-3 max-h-48 overflow-y-auto text-sm text-gray-200 font-mono space-y-0.5 break-all">
+              {shown.map(n => <li key={n}>{n}</li>)}
+              {more > 0 && <li className="text-gray-500 font-sans">and {more} more</li>}
+            </ul>
+          );
+        })()}
+        confirmLabel={deleteTargets.length === 1 ? "Delete" : `Delete ${itemCount(deleteTargets.length)}`}
+        danger onConfirm={confirmDelete} onCancel={() => setDeleteTargets([])} />
 
       {/* Remove share confirm */}
       <ConfirmDialog open={!!pendingRemoveShare} title="Remove Share"
@@ -512,21 +544,24 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
         )}
       </Dialog>
 
-      {/* Archive */}
-      <Dialog open={archiveDialog} title="Create Archive" disableBackdropClose onClose={() => setArchiveDialog(false)}
-        footer={
-          <div className="flex gap-2 justify-end">
-            <button onClick={() => setArchiveDialog(false)} className="px-4 py-2 rounded-lg text-sm text-gray-300 hover:text-white hover:bg-gray-800 transition-colors">Cancel</button>
-            <button onClick={handleArchive} className="px-4 py-2 rounded-lg text-sm font-medium bg-blue-600 hover:bg-blue-700 text-white transition-colors">Create</button>
-          </div>
-        }>
-        <div className="space-y-3">
-          <p className="text-xs text-gray-400">{archivePaths.length} item{archivePaths.length !== 1 ? "s" : ""} → archive name:</p>
-          <input autoFocus value={archiveName} onChange={(e) => setArchiveName(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter") handleArchive(); }}
-            className="w-full bg-gray-800 border border-gray-700 rounded-lg px-3 py-2 text-sm font-mono text-white outline-none focus:border-blue-500" />
-        </div>
+      {/* Compress / extract: a server job, followed here and in the top bar's Jobs menu. */}
+      <Dialog open={!!archiveJob} title={archiveJob?.title ?? ""} onClose={() => setArchiveJob(null)}
+        footer={<button onClick={() => setArchiveJob(null)} className="px-4 py-2 rounded-lg text-sm font-medium bg-gray-700 hover:bg-gray-600 text-white transition-colors min-h-11 sm:min-h-0">Close</button>}>
+        {archiveJob && <JobView jobId={archiveJob.id} logHeight="h-40" />}
       </Dialog>
+
+      {/* Mounted per opening, so nothing of a previous one (its folder above all) carries over. */}
+      {extractToEntry && (
+        <PathPickerDialog
+          key={extractToEntry.path}
+          open
+          title={`Extract ${extractToEntry.name} to…`}
+          initialPath={currentPath}
+          requireListed
+          onSelect={(dest) => { const e = extractToEntry; setExtractToEntry(null); void extract(e, dest); }}
+          onClose={() => setExtractToEntry(null)}
+        />
+      )}
 
       <UploadProgressDialog />
       <OperationProgressDialog />
@@ -545,31 +580,45 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
             onContextMenu={(e) => { e.preventDefault(); setCtxMenu(null); }}
           />
           <div
-            className="fixed z-91 min-w-42 bg-gray-800 border border-gray-700 rounded-lg shadow-2xl py-1 overflow-hidden"
-            style={{ left: Math.min(ctxMenu.x, window.innerWidth - 180), top: Math.min(ctxMenu.y, window.innerHeight - 260) }}
+            className="fixed z-91 min-w-42 bg-gray-800 border border-gray-700 rounded-lg shadow-2xl py-1 overflow-y-auto"
+            // A file's menu is taller than a phone's screen below most rows: it is kept on
+            // screen and scrolls rather than running off the bottom.
+            style={(() => {
+              const top = Math.max(8, Math.min(ctxMenu.y, window.innerHeight - 260));
+              return { left: Math.max(8, Math.min(ctxMenu.x, window.innerWidth - 180)), top, maxHeight: window.innerHeight - top - 8 };
+            })()}
           >
             {ctxMenu.entry ? (
               <>
+                {/* With several checked, say which entry the single-entry actions (Open,
+                    Rename, Info…) act on; the counted ones act on all of them. */}
+                {ctxTargets.length > 1 && (
+                  <>
+                    <p className="px-3 pt-1 pb-1.5 text-[11px] text-gray-400 max-w-56 truncate" title={ctxMenu.entry.name}>
+                      {ctxMenu.entry.name} · {ctxTargets.length} checked
+                    </p>
+                    <CtxSep />
+                  </>
+                )}
                 <CtxItem label="Open"   icon={<FolderOpen   size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); e.isDir ? void navigateTo(e.path) : void openFile(e); }} />
                 <CtxItem label="Rename" icon={<Pencil        size={14} />} onClick={() => { const e = ctxMenu.entry!; setRenamingPath(e.path); setRenameValue(e.name); setCtxMenu(null); }} />
                 <CtxSep />
-                <CtxItem label="Copy" icon={<Copy size={14} />} onClick={() => {
-                  const paths = selectedPaths.size > 1 && selectedPaths.has(ctxMenu.entry!.path)
-                    ? Array.from(selectedPaths) : [ctxMenu.entry!.path];
-                  setClipboard("copy", paths); setCtxMenu(null);
+                <CtxItem label={`Copy${ctxCount}`} icon={<Copy size={14} />} onClick={() => {
+                  setClipboard("copy", ctxPaths); setCtxMenu(null);
                 }} />
-                <CtxItem label="Cut"  icon={<Scissors size={14} />} onClick={() => {
-                  const paths = selectedPaths.size > 1 && selectedPaths.has(ctxMenu.entry!.path)
-                    ? Array.from(selectedPaths) : [ctxMenu.entry!.path];
-                  setClipboard("cut", paths); setCtxMenu(null);
+                <CtxItem label={`Cut${ctxCount}`}  icon={<Scissors size={14} />} onClick={() => {
+                  setClipboard("cut", ctxPaths); setCtxMenu(null);
                 }} />
                 <CtxSep />
                 {!ctxMenu.entry.isDir && (
                   <CtxItem label="Download"    icon={<Download    size={14} />} onClick={() => { window.open(`/api/files/download?path=${encodeURIComponent(ctxMenu.entry!.path)}`); setCtxMenu(null); }} />
                 )}
-                <CtxItem label="Archive…"    icon={<Archive     size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); openCtxArchive(e); }} />
-                {ARCHIVE_EXTS.has(ctxMenu.entry.ext) && (
-                  <CtxItem label="Extract here" icon={<PackageOpen size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); void handleExtract(e); }} />
+                <CtxItem label={ctxCount ? `Compress${ctxCount} to zip` : "Compress to zip"} icon={<Archive size={14} />} onClick={() => { setCtxMenu(null); void compress(ctxPaths); }} />
+                {!ctxMenu.entry.isDir && isExtractable(ctxMenu.entry.name) && (
+                  <>
+                    <CtxItem label="Extract here" icon={<PackageOpen size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); void extract(e); }} />
+                    <CtxItem label="Extract to…"  icon={<FolderInput size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); setExtractToEntry(e); }} />
+                  </>
                 )}
                 {ctxMenu.entry.ext === "flac" && (
                   <CtxItem label="Convert to MP3" icon={<AudioLines size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); void convertFlac(e.path); }} />
@@ -604,11 +653,8 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
                   )
                 )}
                 <CtxSep />
-                <CtxItem label="Delete" danger icon={<Trash2       size={14} />} onClick={() => {
-                  const targets = selectedPaths.size > 1 && selectedPaths.has(ctxMenu.entry!.path)
-                    ? entries.filter(e => selectedPaths.has(e.path))
-                    : [ctxMenu.entry!];
-                  setDeleteTargets(targets);
+                <CtxItem label={`Delete${ctxCount}…`} danger icon={<Trash2       size={14} />} onClick={() => {
+                  setDeleteTargets(ctxTargets);
                   setCtxMenu(null);
                 }} />
               </>

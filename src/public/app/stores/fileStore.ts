@@ -1,9 +1,10 @@
 import { create } from "zustand";
 import { api } from "../lib/api";
 import type { FileEntry, ViewMode, UploadItem, CtxMenu, SambaShare, ShareBackend, FileBrowserConfig } from "../pages/files/types";
-import { normalizePath, parentPath } from "../pages/files/helpers";
+import { ListingGate, normalizePath } from "../pages/files/helpers";
 import { useToastStore } from "./toastStore";
 import { UploadControl, newUploadId, uploadInChunks } from "../lib/chunked-upload";
+import { readStartAnswer, useJobsStore } from "./jobsStore";
 
 function debounce<T extends unknown[]>(fn: (...args: T) => void, ms: number) {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -108,9 +109,8 @@ interface FileState {
   infoTarget: FileEntry | null;
 
   // ── Archive ───────────────────────────────────────────────────────────────
-  archiveDialog: boolean;
-  archiveName:   string;
-  archivePaths:  string[];
+  /** The compress or extract job shown in a dialog; it runs on the server either way. */
+  archiveJob: { id: string; title: string } | null;
 
   // ── Clipboard / copy-move ────────────────────────────────────────────────
   clipboard:        { op: "copy" | "cut"; paths: string[] } | null;
@@ -159,7 +159,13 @@ interface FileState {
 
   // ── Actions (setters) ─────────────────────────────────────────────────────
   initialize:       () => void;
-  loadDirContent:   (path: string) => Promise<boolean>;
+  /**
+   * List `path` and show it. A navigation by default; `background` refreshes what is on screen
+   * without a loading state, and is dropped if the user has moved on by the time it returns.
+   * "superseded" when a newer navigation made this one moot: not a failure, so callers must
+   * neither report it nor recover from it.
+   */
+  loadDirContent:   (path: string, opts?: { background?: boolean }) => Promise<ListingResult>;
   navigateTo:       (path: string) => Promise<void>;
   goBack:           () => void;
   goForward:        () => void;
@@ -175,8 +181,10 @@ interface FileState {
   /** Abort the file in flight and skip the rest of the batch. */
   cancelUpload:     () => void;
   handleChmod:      () => Promise<void>;
-  handleArchive:    () => Promise<void>;
-  handleExtract:    (entry: FileEntry) => Promise<void>;
+  /** Zip `paths` into the current folder, as a server job. */
+  compress:         (paths: string[]) => Promise<void>;
+  /** Extract `entry` into a new folder in `dest` (the current folder by default), as a server job. */
+  extract:          (entry: FileEntry, dest?: string) => Promise<void>;
 
   // Clipboard / copy-move
   setClipboard:          (op: "copy" | "cut", paths: string[]) => void;
@@ -202,6 +210,8 @@ interface FileState {
   // Selection
   toggleSelect:    (path: string) => void;
   toggleSelectAll: () => void;
+  /** Uncheck everything. Not toggleSelectAll, which checks all when only some are checked. */
+  clearSelection:  () => void;
   toggleShowHidden: () => void;
   setFilterQuery: (v: string) => void;
 
@@ -222,9 +232,7 @@ interface FileState {
   setChmodTarget:       (e: FileEntry | null) => void;
   setChmodValue:        (v: string) => void;
   setInfoTarget:        (e: FileEntry | null) => void;
-  setArchiveDialog:     (v: boolean) => void;
-  setArchiveName:       (v: string) => void;
-  setArchivePaths:      (p: string[]) => void;
+  setArchiveJob:        (job: FileState["archiveJob"]) => void;
   setSambaOpen:         (v: boolean) => void;
   setRemoveShareTarget: (s: SambaShare | null) => void;
   setAddShareOpen:      (v: boolean) => void;
@@ -232,6 +240,9 @@ interface FileState {
   setSambaError:        (v: string) => void;
   setPendingPath:       (path: string | null) => void;
 }
+
+/** How a directory listing ended: shown, failed (and reported), or overtaken by a newer one. */
+export type ListingResult = "shown" | "failed" | "superseded";
 
 // ─── Upload state outside the store: an XHR is not state to render ────────────
 
@@ -245,6 +256,78 @@ const upload = new UploadControl();
 function uploadFile(dir: string, file: File, onProgress: (loaded: number) => void): Promise<string | null> {
   const base = `/api/files/upload?path=${encodeURIComponent(dir)}&name=${encodeURIComponent(file.name)}&id=${newUploadId()}`;
   return uploadInChunks(base, file, onProgress, upload);
+}
+
+/** Keeps directory listings that return out of order from undoing a later navigation. */
+const listings = new ListingGate();
+
+// ─── Compress / extract jobs ──────────────────────────────────────────────────
+
+/** Jobs started here that are still running, and the folder each writes into. */
+const archiveJobDirs = new Map<string, string>();
+let unwatchArchiveJobs: (() => void) | null = null;
+
+/** Counts listing starts and job ends together, so either can tell which came first. */
+let listingClock = 0;
+/**
+ * Folders a job finished writing into, with when it last ended. A listing of one of these that
+ * set off before that may have read the folder before the job's output was there -- a
+ * navigation into it, or a refresh that answers after the job's own -- so when it is shown it
+ * is followed by one refresh. Kept, not cleared once used: any number of older listings may
+ * still be on their way. One entry per folder a job wrote into, so it stays small.
+ */
+const jobEndedIn = new Map<string, number>();
+/** The listing on screen: its folder, and when that listing set off (on {@link listingClock}). */
+let displayed = { path: "", startedAt: 0 };
+
+/**
+ * After a navigation that failed, the folder on screen stays. A refresh a job's end started
+ * for it may have been dropped because that navigation began, so if a job wrote here after
+ * the listing on screen set off, read it again. Background, so it yields to any later move.
+ */
+function catchUpOnScreen(): void {
+  const files = useFileStore.getState();
+  const here = files.currentPath;
+  if (displayed.path === here && (jobEndedIn.get(here) ?? 0) > displayed.startedAt) {
+    void files.loadDirContent(here, { background: true });
+  }
+}
+
+/**
+ * Show a started compress or extract job, and reload its folder when it ends, if that folder
+ * is still the one on screen. Watched through the jobs store rather than the dialog, so the
+ * listing catches up even when the dialog was closed while the job ran.
+ */
+function showArchiveJob(data: unknown, error: unknown, dest: string): void {
+  const answer = readStartAnswer(data, error);
+  if (!answer.started || !answer.job) {
+    useToastStore.getState().push(answer.error ?? "The request failed", "error");
+    return;
+  }
+  const job = answer.job;
+  archiveJobDirs.set(job.id, dest);
+  useFileStore.setState({ archiveJob: { id: job.id, title: job.title } });
+  unwatchArchiveJobs ??= useJobsStore.subscribe(({ jobs }) => settleArchiveJobs(jobs));
+  // A subscription hears only later changes. A small job can finish, and its end reach the
+  // jobs store over the live stream, before the request that started it has answered; that
+  // end was the only notification, so the state as it is now is checked once here.
+  settleArchiveJobs(useJobsStore.getState().jobs);
+}
+
+/**
+ * Mark the folder of each tracked job that has ended, and reload it if it is the one on screen.
+ * The mark is for listings of it already on their way, which must not have the last word.
+ */
+function settleArchiveJobs(jobs: ReturnType<typeof useJobsStore.getState>["jobs"]): void {
+  for (const [id, dir] of archiveJobDirs) {
+    const status = jobs[id]?.status;
+    if (!status || status === "running") continue;
+    archiveJobDirs.delete(id);
+    const files = useFileStore.getState();
+    jobEndedIn.set(dir, ++listingClock);
+    if (files.currentPath === dir) void files.loadDirContent(dir, { background: true });
+  }
+  if (archiveJobDirs.size === 0) { unwatchArchiveJobs?.(); unwatchArchiveJobs = null; }
 }
 
 export const useFileStore = create<FileState>((set, get) => ({
@@ -284,9 +367,7 @@ export const useFileStore = create<FileState>((set, get) => ({
 
   infoTarget: null,
 
-  archiveDialog: false,
-  archiveName:   "",
-  archivePaths:  [],
+  archiveJob: null,
 
   clipboard:        null,
   opProgress: null,
@@ -316,6 +397,10 @@ export const useFileStore = create<FileState>((set, get) => ({
     set({ initialized: true });
 
     const store = get();
+    // Anything the user navigates to while this runs wins: the configured start folder and
+    // the fallback home are only for a page nobody has moved on yet.
+    const startedAt = listings.mark();
+    const userMoved = () => !listings.current(startedAt);
 
     api.api.files.home.get()
       .then(async ({ data }) => {
@@ -324,15 +409,17 @@ export const useFileStore = create<FileState>((set, get) => ({
 
         await store.loadFileBrowserConfig();
         const cfg = get().fileBrowserConfig;
+        if (userMoved()) return;
 
-        // Validate configured paths before navigating: attempt to list the
-        // directory; on failure fall back to homePath and warn the user.
+        // Validate configured paths before navigating: attempt to list the directory; on
+        // failure fall back to homePath and warn the user. Overtaken by the user's own
+        // navigation, it is neither a failure nor a reason to go home: stop there.
         const tryNavigate = async (path: string, label: string): Promise<boolean> => {
-          const ok = await get().loadDirContent(path);
-          if (!ok) {
+          const result = await get().loadDirContent(path);
+          if (result === "failed") {
             useToastStore.getState().push(`Configured ${label} "${path}" is inaccessible — returning to home`, "error");
           }
-          return ok;
+          return result !== "failed";
         };
 
         if (cfg.persistLastPath && cfg.lastPath) {
@@ -342,7 +429,7 @@ export const useFileStore = create<FileState>((set, get) => ({
         }
         return get().navigateTo(homePath);
       })
-      .catch(() => get().navigateTo("/"));
+      .catch(() => { if (!userMoved()) void get().navigateTo("/"); });
 
     void get().loadShares();
     void get().checkSambaSetup();
@@ -350,16 +437,27 @@ export const useFileStore = create<FileState>((set, get) => ({
 
   // ── Navigation ───────────────────────────────────────────────────────────
 
-  loadDirContent: async (path) => {
+  loadDirContent: async (path, opts) => {
     const trimmed = normalizePath(path.trim());
-    if (!trimmed) return false;
-    set({ loadingDir: true });
+    if (!trimmed) return "failed";
+    const background = opts?.background === true;
+    const token = background ? listings.refresh() : listings.navigate();
+    const startedAt = ++listingClock;
+    // A refresh is still for the folder on screen when it returns, and no navigation began.
+    const stillWanted = () => listings.current(token) && (!background || get().currentPath === trimmed);
+    if (!background) set({ loadingDir: true });
     try {
       const { data, error } = await api.api.files.list.get({ query: { path: trimmed } });
+      if (!stillWanted()) return "superseded";
       if (error) {
+        if (background) return "failed";
         set({ navError: (error.value as { error?: string })?.error ?? `Cannot open "${trimmed}"` });
-        return false;
+        catchUpOnScreen();
+        return "failed";
       }
+      // A newer listing of this same folder is already on screen (a job's refresh that
+      // answered first): this older answer read the folder earlier and must not replace it.
+      if (displayed.path === trimmed && displayed.startedAt > startedAt) return "shown";
       const data2 = data as unknown as FileEntry[];
       data2.sort((a, b) => {
         if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
@@ -369,24 +467,36 @@ export const useFileStore = create<FileState>((set, get) => ({
       // it -- otherwise the next listing arrives silently filtered. Re-reading the *same*
       // directory (after a rename or a delete) keeps it, since the user is still using it.
       const samePath = get().currentPath === trimmed;
+      // A background refresh keeps what is checked, where it is still there: it runs on its
+      // own (a job finished) and may land while a context menu acts on those entries.
+      const listed = new Set(data2.map(e => e.path));
+      const selectedPaths = background
+        ? new Set([...get().selectedPaths].filter(p => listed.has(p)))
+        : new Set<string>();
       set({
         entries: data2, currentPath: trimmed, addressValue: trimmed,
-        selectedPaths: new Set(),
+        selectedPaths,
         ...(samePath ? {} : { filterQuery: "" }),
       });
-      return true;
+      displayed = { path: trimmed, startedAt };
+      // A job that wrote here ended after this listing set off: read the folder once more.
+      // The refresh is dropped like any other if the user has moved on by the time it returns.
+      if ((jobEndedIn.get(trimmed) ?? 0) > startedAt) void get().loadDirContent(trimmed, { background: true });
+      return "shown";
     } catch (e) {
-      set({ navError: String(e) });
-      return false;
+      if (!stillWanted()) return "superseded";
+      if (!background) { set({ navError: String(e) }); catchUpOnScreen(); }
+      return "failed";
     } finally {
-      set({ loadingDir: false });
+      // Only the latest navigation ends the loading state; an older one finishing late must
+      // not clear it while the newer is still on its way.
+      if (!background && listings.current(token)) set({ loadingDir: false });
     }
   },
 
   navigateTo: async (path) => {
     const trimmed = normalizePath(path.trim());
-    const ok = await get().loadDirContent(trimmed);
-    if (!ok) return;
+    if (await get().loadDirContent(trimmed) !== "shown") return;
     set((state) => {
       const { stack, idx } = state.navHistory;
       if (stack[idx] === trimmed) return state;
@@ -591,23 +701,19 @@ export const useFileStore = create<FileState>((set, get) => ({
     } catch { /* ignore */ }
   },
 
-  handleArchive: async () => {
-    const { archivePaths, currentPath, archiveName, loadDirContent } = get();
-    if (!archivePaths.length) return;
-    const dest = (currentPath.endsWith("/") ? currentPath : currentPath + "/") + archiveName;
-    try {
-      await api.api.files.zip.post({ paths: archivePaths, dest });
-      await loadDirContent(currentPath);
-    } catch { /* ignore */ }
-    set({ archiveDialog: false });
+  compress: async (paths) => {
+    if (!paths.length) return;
+    const dest = get().currentPath;
+    const { data, error } = await api.api.files.compress.post({ paths, dest });
+    showArchiveJob(data, error, dest);
   },
 
-  handleExtract: async (entry) => {
-    const { currentPath, loadDirContent } = get();
-    try {
-      await api.api.files.unzip.post({ path: entry.path, dest: currentPath });
-      await loadDirContent(currentPath);
-    } catch { /* ignore */ }
+  extract: async (entry, dest) => {
+    // Spelled as currentPath is (no trailing slash, no doubled ones), so the refresh when the
+    // job ends recognises "/data/" from the picker as the "/data" on screen.
+    const target = normalizePath(dest ?? get().currentPath);
+    const { data, error } = await api.api.files.extract.post({ path: entry.path, dest: target });
+    showArchiveJob(data, error, target);
   },
 
   // ── Clipboard / copy-move ────────────────────────────────────────────────
@@ -894,6 +1000,8 @@ export const useFileStore = create<FileState>((set, get) => ({
     });
   },
 
+  clearSelection: () => set({ selectedPaths: new Set<string>() }),
+
   toggleSelectAll: () => {
     set((s) => {
       // Scoped to visible entries: selecting a dotfile the user cannot see would leave
@@ -953,9 +1061,7 @@ export const useFileStore = create<FileState>((set, get) => ({
   setChmodTarget:       (chmodTarget)  => set({ chmodTarget }),
   setChmodValue:        (chmodValue)   => set({ chmodValue }),
   setInfoTarget:        (infoTarget)   => set({ infoTarget }),
-  setArchiveDialog:     (archiveDialog) => set({ archiveDialog }),
-  setArchiveName:       (archiveName)   => set({ archiveName }),
-  setArchivePaths:      (archivePaths)  => set({ archivePaths }),
+  setArchiveJob:        (archiveJob)    => set({ archiveJob }),
   setSambaOpen:         (sambaOpen)    => set({ sambaOpen }),
   setRemoveShareTarget: (removeShareTarget) => set({ removeShareTarget }),
   setAddShareOpen:      (addShareOpen) => set({ addShareOpen }),

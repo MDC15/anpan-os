@@ -1,6 +1,5 @@
-import { useEffect, useState } from "react";
-import { X, ClipboardList, FolderSearch } from "lucide-react";
-import { api } from "../../lib/api";
+import { useState } from "react";
+import { X, FolderSearch } from "lucide-react";
 import { useFileStore } from "../../stores/fileStore";
 import { DrivesPanel } from "./DrivesPanel";
 import type { FileEntry } from "./types";
@@ -71,7 +70,7 @@ function SelectionWidget({ entries, selectedPaths }: {
   entries: FileEntry[];
   selectedPaths: Set<string>;
 }) {
-  const { toggleSelectAll } = useFileStore();
+  const clearSelection = useFileStore(s => s.clearSelection);
   if (selectedPaths.size === 0) return null;
 
   const selected = entries.filter(e => selectedPaths.has(e.path));
@@ -92,7 +91,7 @@ function SelectionWidget({ entries, selectedPaths }: {
         </div>
       )}
       <button
-        onClick={toggleSelectAll}
+        onClick={clearSelection}
         className="text-[10px] text-gray-600 hover:text-gray-400 transition-colors"
       >
         Deselect all

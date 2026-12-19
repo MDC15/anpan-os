@@ -26,6 +26,12 @@ export interface CtxMenu {
   x:     number;
   y:     number;
   entry: FileEntry | null;
+  /**
+   * What the menu's multi-entry actions act on, taken when it opened: every checked entry,
+   * the right-clicked one included. A snapshot, so a listing refresh while the menu is open
+   * cannot leave them acting on nothing.
+   */
+  targets?: FileEntry[];
 }
 
 export interface SambaShare {

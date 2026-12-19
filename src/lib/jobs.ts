@@ -21,7 +21,7 @@ import { join } from "node:path";
 import { Broadcast } from "./broadcast";
 import { envConfig } from "../env-config";
 
-export type JobKind = "install" | "redeploy" | "update" | "start" | "update-all" | "migrate" | "repair" | "backup" | "restore" | "backup-import";
+export type JobKind = "install" | "redeploy" | "update" | "start" | "update-all" | "migrate" | "repair" | "backup" | "restore" | "backup-import" | "compress" | "extract";
 export type JobStatus = "running" | "done" | "failed" | "cancelled";
 
 /** What the browser is told about a job. */
@@ -116,8 +116,16 @@ async function readLines(stream: ReadableStream<Uint8Array>, onLine: (line: stri
 
 /** Lines kept per job. Older ones are dropped; the stack's log file keeps them all. */
 const MAX_LOG_LINES = 5000;
-/** Finished jobs kept for late viewers. */
+/** Finished jobs kept for late viewers, per family (see {@link ARCHIVE_KINDS}). */
 const KEEP_FINISHED = 50;
+
+/**
+ * The file manager's compress and extract jobs. Their finished jobs are kept, and pruned,
+ * apart from the rest: a browser that reconnects reads its stack jobs' outcomes from the
+ * finished history, and a run of routine archive work must not push those out, nor a run
+ * of stack jobs the archive results.
+ */
+export const ARCHIVE_KINDS: ReadonlySet<JobKind> = new Set(["compress", "extract"]);
 
 interface Job {
   summary:  JobSummary;
@@ -125,6 +133,8 @@ interface Job {
   /** Sequence number of `log[0]`, which rises once lines are dropped. */
   firstSeq: number;
   abort:    AbortController;
+  /** Past its commit point (see {@link JobContext.commit}): a cancel is refused. */
+  committed: boolean;
 }
 
 /** The path of a stack's persisted operation log, shown as its install log. */
@@ -146,6 +156,17 @@ export class JobContext {
   /** Throws when the job was cancelled, so a body can stop between steps. */
   throwIfCancelled(): void {
     if (this.signal.aborted) throw new JobError("Cancelled");
+  }
+
+  /**
+   * Pass the point of no return: the step about to run makes the job's result visible (an
+   * extracted folder renamed into place, a zip given its name) and cannot be undone. A cancel
+   * that arrived before still stops the job here; any cancel after is refused, so a job is
+   * never reported cancelled with its output in place.
+   */
+  commit(): void {
+    this.throwIfCancelled();
+    this.job.committed = true;
   }
 
   /** Add a line to the job's log, and to the stack log file when one is open. */
@@ -259,6 +280,7 @@ export class JobManager {
       log: [],
       firstSeq: 0,
       abort: new AbortController(),
+      committed: false,
     };
     this.all.set(id, job);
     // Taken outright: activeFor above found no job on it. A quick action's hold (see hold)
@@ -307,12 +329,17 @@ export class JobManager {
     return job && job.summary.status === "running" ? { ...job.summary } : null;
   }
 
-  /** Ask a running job to stop. Its subprocess is killed; the job ends as cancelled. */
-  cancel(id: string): boolean {
+  /**
+   * Ask a running job to stop. Its subprocess is killed; the job ends as cancelled. Refused
+   * with "committed" once the job has passed its commit point, and with "finished" once it
+   * has ended.
+   */
+  cancel(id: string): "cancelling" | "finished" | "committed" {
     const job = this.all.get(id);
-    if (!job || job.summary.status !== "running") return false;
+    if (!job || job.summary.status !== "running") return "finished";
+    if (job.committed) return "committed";
     job.abort.abort();
-    return true;
+    return "cancelling";
   }
 
   /** Subscribe to job events from now on; see {@link Broadcast.attach}. */
@@ -396,11 +423,14 @@ export class JobManager {
     this.events.publish({ type: "job", job: { ...job.summary } });
   }
 
-  /** Drop the oldest finished jobs beyond {@link KEEP_FINISHED}. */
+  /** Drop the oldest finished jobs beyond {@link KEEP_FINISHED}, archive jobs and others counted apart. */
   private prune(): void {
     const finished = [...this.all.values()].filter(j => j.summary.status !== "running");
-    for (const job of finished.slice(0, Math.max(0, finished.length - KEEP_FINISHED))) {
-      this.all.delete(job.summary.id);
+    for (const archive of [true, false]) {
+      const family = finished.filter(j => ARCHIVE_KINDS.has(j.summary.kind) === archive);
+      for (const job of family.slice(0, Math.max(0, family.length - KEEP_FINISHED))) {
+        this.all.delete(job.summary.id);
+      }
     }
   }
 }

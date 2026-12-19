@@ -220,7 +220,7 @@ export const useUpdateCheckStore = create<UpdateCheckState>((set, get) => ({
       ...(opts.stack ? { stack: opts.stack } : {}),
     };
 
-    let outcome: StartOutcome | null = null;
+    let outcome: StartOutcome | null;
     try {
       const { data, error } = await uc().start.post(body);
       // Eden reports a non-2xx as an error value with null data rather than throwing, so

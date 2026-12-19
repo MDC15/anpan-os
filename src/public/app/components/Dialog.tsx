@@ -68,13 +68,14 @@ export function Dialog({ open, title, children, footer, notification, onClose, s
   useEffect(() => {
     if (!open) return;
     const opener = openerRef.current;
+    const panel = panelRef.current;
     // A child with autoFocus has already taken focus by now; only fill the gap if none did.
-    if (panelRef.current && !panelRef.current.contains(document.activeElement)) {
-      panelRef.current.focus({ preventScroll: true });
+    if (panel && !panel.contains(document.activeElement)) {
+      panel.focus({ preventScroll: true });
     }
     return () => {
       const active = document.activeElement;
-      const lost = !active || active === document.body || panelRef.current?.contains(active);
+      const lost = !active || active === document.body || panel?.contains(active);
       if (opener?.isConnected && lost) opener.focus({ preventScroll: true });
     };
   }, [open]);

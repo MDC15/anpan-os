@@ -24,7 +24,7 @@ function AddShareDialogInner({
   const [guestOk,         setGuestOk]        = useState(true);
   const [busy,            setBusy]           = useState(false);
 
-  const nameValid = !name || /^[a-zA-Z0-9_\-]+$/.test(name);
+  const nameValid = !name || /^[a-zA-Z0-9_-]+$/.test(name);
 
   function handleNameChange(value: string) {
     setName(value);

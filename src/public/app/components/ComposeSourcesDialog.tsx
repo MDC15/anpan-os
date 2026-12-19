@@ -205,7 +205,6 @@ export function ComposeSourcesDialog({ open, onClose }: {
 
   useEffect(() => {
     if (open) void load(showAll);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, showAll]);
 
   const broken = reports.filter(r => r.needsRepair);

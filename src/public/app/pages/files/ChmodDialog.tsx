@@ -1,5 +1,4 @@
 import { useState, useEffect } from "react";
-import { ShieldCheck } from "lucide-react";
 import { Dialog } from "../../components/Dialog";
 import { api } from "../../lib/api";
 import { useSystemStore } from "../../stores/systemStore";
@@ -147,6 +146,7 @@ function ChmodDialogInner({ entry, onClose, onApplied }: {
     setGroup(String(entry.gid));
     setRecursive(false);
     setError("");
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reset only for another file: a refreshed listing of the same one must not undo edits in progress
   }, [entry.path]);
 
   const computedMode = buildMode(perm);

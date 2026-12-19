@@ -11,7 +11,7 @@ import { useUpdateCheckStore } from "../../stores/updateCheckStore";
  */
 export function UpdatesMenu() {
   const {
-    running, run, blocked,
+    running, blocked,
     startCheck, cancelCheck, openDialog, dismissBlocked,
     updatesCount, progressLabel,
   } = useUpdateCheckStore();

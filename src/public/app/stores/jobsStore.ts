@@ -14,7 +14,7 @@ import { useStacksStore } from "./stacksStore";
  * (say, after a reconnect) triggers a fresh read instead of a silently incomplete log.
  */
 
-export type JobKind = "install" | "redeploy" | "update" | "start" | "update-all" | "migrate" | "repair" | "backup" | "restore" | "backup-import";
+export type JobKind = "install" | "redeploy" | "update" | "start" | "update-all" | "migrate" | "repair" | "backup" | "restore" | "backup-import" | "compress" | "extract";
 export type JobStatus = "running" | "done" | "failed" | "cancelled";
 
 export interface JobSummary {
@@ -80,13 +80,25 @@ interface JobsState {
 const settled = new Set<string>();
 
 /**
- * A job finished: refresh what it changed. The stacks list for anything that ran
- * Compose; the update badges are left to the update checker, which rechecks a stack
- * when it is redeployed.
+ * Job kinds that never change a stack, so their end does not reload the stacks list.
+ * That reload is not free: every open page asks the server, which queries Docker and
+ * records each stack's metadata. Only kinds known to leave stacks alone are here;
+ * a backup stays out because it stops and restarts the apps it copies, and a new kind
+ * reloads until it is shown not to need it.
+ * - compress, extract: write files under the Files page, nothing else.
+ * - backup-import: unpacks an uploaded archive into the backups folder.
+ */
+const LEAVES_STACKS: ReadonlySet<JobKind> = new Set(["compress", "extract", "backup-import"]);
+
+/**
+ * A job finished: refresh what it changed. The stacks list for anything that may have
+ * touched a stack; the update badges are left to the update checker, which rechecks a
+ * stack when it is redeployed.
  */
 function onSettled(job: JobSummary): void {
   if (settled.has(job.id)) return;
   settled.add(job.id);
+  if (LEAVES_STACKS.has(job.kind)) return;
   void useStacksStore.getState().loadStacks();
 }
 

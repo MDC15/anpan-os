@@ -142,7 +142,7 @@ export function dockerPlugin(jwtSecret: string) {
       } catch (e) { console.error("[stacks] upsert failed:", e); }
 
       // Merge live Docker state with DB metadata + compose origin
-      let allMeta: Awaited<ReturnType<typeof StackStore.findAll>> = [];
+      let allMeta: Awaited<ReturnType<typeof StackStore.findAll>>;
       try {
         allMeta = await StackStore.findAll();
       } catch (e) {

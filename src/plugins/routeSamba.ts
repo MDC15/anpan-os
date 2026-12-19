@@ -128,7 +128,7 @@ export function sambaPlugin(jwtSecret: string) {
 
     // POST /api/samba/shares — add a new share
     .post("/shares", async ({ body, set }) => {
-      if (!/^[a-zA-Z0-9_\-]+$/.test(body.name)) {
+      if (!/^[a-zA-Z0-9_-]+$/.test(body.name)) {
         set.status = 422;
         return { error: "Share name may only contain letters, numbers, hyphens, and underscores" };
       }

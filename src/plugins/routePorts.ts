@@ -65,7 +65,7 @@ export function portsPlugin(jwtSecret: string) {
   return new Elysia({ prefix: "/api/ports" })
     .use(authGuard(jwtSecret))
 
-    .get("/", async ({ set }) => {
+    .get("/", async () => {
       // 1. Listening TCP/UDP sockets — ss on Linux, lsof on macOS
       const allEntries = await portProvider.listeners();
 

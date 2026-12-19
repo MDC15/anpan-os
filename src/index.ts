@@ -1,5 +1,4 @@
 import { ensureToolPath } from "./lib/platform";
-import { envConfig } from "./env-config";
 import { config } from "./config";
 import { MigrationManager } from "./db/migration-manager";
 import { SettingsStore } from "./stores/settings-store";
@@ -82,6 +81,8 @@ const app = createApp(jwtSecret)
     // including SQLite WAL writes, which closes open dialogs unexpectedly.
     // In dev mode (NODE_ENV=development) enable it so React uses the full
     // non-minified build with proper error messages.
+    // Also HTTP/2 when asked for and TLS is on; see config.http2.
+    http2: config.http2,
     development: process.env.NODE_ENV === "development"
       ? { hmr: false, console: true }
       : false,
@@ -89,5 +90,8 @@ const app = createApp(jwtSecret)
 
 const protocol = config.tlsEnabled ? "https" : "http";
 console.log(
-  `anpan-os running at ${protocol}://${config.hostname}:${app.server?.port}`,
+  `anpan-os running at ${protocol}://${config.hostname}:${app.server?.port}${config.http2 ? " (HTTP/2 and HTTP/1.1)" : ""}`,
 );
+if (config.http2WithoutTls) {
+  console.warn("⚠️  http2 = true is ignored: browsers use HTTP/2 only over TLS, and tls_cert / tls_key are not set");
+}

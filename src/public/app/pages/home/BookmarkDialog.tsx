@@ -41,6 +41,7 @@ function BookmarkDialogInner({ bookmark, onClose, onSaved }: Omit<Props, "open">
       const hostname = new URL(url.startsWith("http") ? url : `https://${url}`).hostname;
       setTitle(hostname);
     } catch { /* invalid URL — leave title blank */ }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- fill on URL edits only: a title the user clears stays cleared
   }, [url]);
 
   const normaliseUrl = (raw: string): string => {

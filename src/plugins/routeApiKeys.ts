@@ -52,6 +52,7 @@ function toView(k: ApiKey): ApiKeyView {
 }
 
 /** Control characters would let a key's name forge lines in the `[api-key]` audit log. */
+// eslint-disable-next-line no-control-regex -- matching control characters is the point
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 
 /**

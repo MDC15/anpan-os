@@ -28,6 +28,8 @@ const MATRIX: Row[] = [
   ["GET",    "/api/files/download",                      false, false, true ],
   ["GET",    "/api/files",                               false, false, true ],
   ["PUT",    "/api/files/write",                         false, false, true ],
+  ["POST",   "/api/files/compress",                      false, false, true ],
+  ["POST",   "/api/files/extract",                       false, false, true ],
 
   // Operate: running the apps.
   ["POST",   "/api/docker/containers/abc/restart",       false, true,  true ],
