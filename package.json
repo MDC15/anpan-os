@@ -21,7 +21,7 @@
     "@elysiajs/openapi": "^1.4.17",
     "@fontsource/fira-code": "^5.3.1",
     "@fontsource/inter": "^5.3.2",
-    "@modelcontextprotocol/sdk": "1.32.2",
+    "@modelcontextprotocol/sdk": "1.32.3",
     "@monaco-editor/react": "^4.7.0",
     "@simplewebauthn/browser": "^14.2.0",
     "@simplewebauthn/server": "^14.2.1",
