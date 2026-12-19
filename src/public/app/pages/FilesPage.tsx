@@ -12,7 +12,7 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Dialog }        from "../components/Dialog";
 import { SidePanel, useSidePanel } from "../components/SidePanel";
 import type { FileEntry } from "./files/types";
-import { formatSize, isExtractable } from "./files/helpers";
+import { formatSize, isExtractable, itemCount, selectionWithContextEntry, summarizeNames } from "./files/helpers";
 import { JobView }       from "../components/JobView";
 import { PathPickerDialog } from "../components/PathPickerDialog";
 import { CtxItem, CtxSep } from "./files/ContextMenu";
@@ -138,15 +138,31 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
     else void openFile(entry);
   }
 
+  /**
+   * Open the context menu on `entry`, adding it to the checked entries (see
+   * selectionWithContextEntry). Opened from the keyboard (the menu key, or Shift+F10 on a
+   * row's checkbox) the event has no pointer position, so the menu goes under the row.
+   */
   function handleRowCtx(e: React.MouseEvent, entry: FileEntry) {
     e.preventDefault(); e.stopPropagation();
-    setCtxMenu({ x: e.clientX, y: e.clientY, entry });
+    useFileStore.setState(s => ({ selectedPaths: selectionWithContextEntry(s.selectedPaths, entry.path) }));
+    let { clientX: x, clientY: y } = e;
+    if (x === 0 && y === 0) {
+      const box = e.currentTarget.getBoundingClientRect();
+      x = box.left + 24;
+      y = box.bottom;
+    }
+    setCtxMenu({ x, y, entry });
   }
 
-  /** The items a context-menu action on `entry` applies to: the selection, if it includes it. */
-  function ctxTargets(entry: FileEntry): string[] {
-    return selectedPaths.size > 1 && selectedPaths.has(entry.path) ? Array.from(selectedPaths) : [entry.path];
-  }
+  /**
+   * What the menu's multi-entry actions (Copy, Cut, Compress, Delete) apply to: every checked
+   * entry, the right-clicked one included. Single-entry actions use `ctxMenu.entry`.
+   */
+  const ctxTargets: FileEntry[] = ctxMenu?.entry ? entries.filter(e => selectedPaths.has(e.path)) : [];
+  const ctxPaths = ctxTargets.map(e => e.path);
+  /** " 4 items" after a multi-entry action's name when it applies to more than one. */
+  const ctxCount = ctxTargets.length > 1 ? ` ${itemCount(ctxTargets.length)}` : "";
 
   /** The archive "Extract to…" is choosing a folder for. */
   const [extractToEntry, setExtractToEntry] = useState<FileEntry | null>(null);
@@ -461,11 +477,23 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
       </Dialog>
 
       {/* Delete confirm */}
-      <ConfirmDialog open={deleteTargets.length > 0} title="Delete"
+      {/* Several entries are listed by name: the menu was opened on one of them, and the
+          dialog must not read as if only that one goes. */}
+      <ConfirmDialog open={deleteTargets.length > 0} title={deleteTargets.length === 1 ? "Delete" : `Delete ${itemCount(deleteTargets.length)}`}
         message={deleteTargets.length === 1
           ? `Delete "${deleteTargets[0]?.name}"? This cannot be undone.`
-          : `Delete ${deleteTargets.length} items? This cannot be undone.`}
-        confirmLabel="Delete" danger onConfirm={confirmDelete} onCancel={() => setDeleteTargets([])} />
+          : `Delete these ${itemCount(deleteTargets.length)}? This cannot be undone.`}
+        details={deleteTargets.length > 1 && (() => {
+          const { shown, more } = summarizeNames(deleteTargets.map(t => t.name));
+          return (
+            <ul className="mt-3 max-h-48 overflow-y-auto text-sm text-gray-200 font-mono space-y-0.5 break-all">
+              {shown.map(n => <li key={n}>{n}</li>)}
+              {more > 0 && <li className="text-gray-500 font-sans">and {more} more</li>}
+            </ul>
+          );
+        })()}
+        confirmLabel={deleteTargets.length === 1 ? "Delete" : `Delete ${itemCount(deleteTargets.length)}`}
+        danger onConfirm={confirmDelete} onCancel={() => setDeleteTargets([])} />
 
       {/* Remove share confirm */}
       <ConfirmDialog open={!!pendingRemoveShare} title="Remove Share"
@@ -552,20 +580,30 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
           >
             {ctxMenu.entry ? (
               <>
+                {/* With several checked, say which entry the single-entry actions (Open,
+                    Rename, Info…) act on; the counted ones act on all of them. */}
+                {ctxTargets.length > 1 && (
+                  <>
+                    <p className="px-3 pt-1 pb-1.5 text-[11px] text-gray-400 max-w-56 truncate" title={ctxMenu.entry.name}>
+                      {ctxMenu.entry.name} · {ctxTargets.length} checked
+                    </p>
+                    <CtxSep />
+                  </>
+                )}
                 <CtxItem label="Open"   icon={<FolderOpen   size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); e.isDir ? void navigateTo(e.path) : void openFile(e); }} />
                 <CtxItem label="Rename" icon={<Pencil        size={14} />} onClick={() => { const e = ctxMenu.entry!; setRenamingPath(e.path); setRenameValue(e.name); setCtxMenu(null); }} />
                 <CtxSep />
-                <CtxItem label="Copy" icon={<Copy size={14} />} onClick={() => {
-                  setClipboard("copy", ctxTargets(ctxMenu.entry!)); setCtxMenu(null);
+                <CtxItem label={`Copy${ctxCount}`} icon={<Copy size={14} />} onClick={() => {
+                  setClipboard("copy", ctxPaths); setCtxMenu(null);
                 }} />
-                <CtxItem label="Cut"  icon={<Scissors size={14} />} onClick={() => {
-                  setClipboard("cut", ctxTargets(ctxMenu.entry!)); setCtxMenu(null);
+                <CtxItem label={`Cut${ctxCount}`}  icon={<Scissors size={14} />} onClick={() => {
+                  setClipboard("cut", ctxPaths); setCtxMenu(null);
                 }} />
                 <CtxSep />
                 {!ctxMenu.entry.isDir && (
                   <CtxItem label="Download"    icon={<Download    size={14} />} onClick={() => { window.open(`/api/files/download?path=${encodeURIComponent(ctxMenu.entry!.path)}`); setCtxMenu(null); }} />
                 )}
-                <CtxItem label="Compress to zip" icon={<Archive size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); void compress(ctxTargets(e)); }} />
+                <CtxItem label={ctxCount ? `Compress${ctxCount} to zip` : "Compress to zip"} icon={<Archive size={14} />} onClick={() => { setCtxMenu(null); void compress(ctxPaths); }} />
                 {!ctxMenu.entry.isDir && isExtractable(ctxMenu.entry.name) && (
                   <>
                     <CtxItem label="Extract here" icon={<PackageOpen size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); void extract(e); }} />
@@ -605,11 +643,8 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
                   )
                 )}
                 <CtxSep />
-                <CtxItem label="Delete" danger icon={<Trash2       size={14} />} onClick={() => {
-                  const targets = selectedPaths.size > 1 && selectedPaths.has(ctxMenu.entry!.path)
-                    ? entries.filter(e => selectedPaths.has(e.path))
-                    : [ctxMenu.entry!];
-                  setDeleteTargets(targets);
+                <CtxItem label={`Delete${ctxCount}…`} danger icon={<Trash2       size={14} />} onClick={() => {
+                  setDeleteTargets(ctxTargets);
                   setCtxMenu(null);
                 }} />
               </>

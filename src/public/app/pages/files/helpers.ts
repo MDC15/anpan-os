@@ -2,6 +2,28 @@ import type { FileEntry } from "./types";
 import { IMAGE_EXTS, VIDEO_EXTS, AUDIO_EXTS, ARCHIVE_EXTS } from "./constants";
 
 /**
+ * The checked entries once the context menu opens on `path`: that entry is added to what is
+ * already checked, never swapped for it, and stays checked when the menu closes. The same set
+ * comes back when it was checked already, so nothing re-renders for it.
+ */
+export function selectionWithContextEntry(selected: Set<string>, path: string): Set<string> {
+  if (selected.has(path)) return selected;
+  return new Set(selected).add(path);
+}
+
+/** "1 item", "4 items". */
+export function itemCount(n: number): string {
+  return `${n} item${n === 1 ? "" : "s"}`;
+}
+
+/** Up to `max` names to list in a confirmation, and how many are left out ("and N more"). */
+export function summarizeNames(names: readonly string[], max = 8): { shown: string[]; more: number } {
+  // One over the limit lists them all: "and 1 more" saves no space.
+  if (names.length <= max + 1) return { shown: [...names], more: 0 };
+  return { shown: names.slice(0, max), more: names.length - max };
+}
+
+/**
  * Orders directory listings that arrive out of order.
  *
  * A navigation supersedes every load started before it. A background refresh (after a job
