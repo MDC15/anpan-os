@@ -133,6 +133,24 @@ const stackName = z.string().min(1).max(64).describe("The stack's name (its Comp
 const waitSeconds = z.number().int().min(0).max(MAX_WAIT_SECONDS).default(25)
   .describe(`How long to wait for the job before answering, in seconds (0 to ${MAX_WAIT_SECONDS}).`);
 const path = (s: string) => encodeURIComponent(s);
+const envFilesInput = z.record(z.string(), z.string()).optional()
+  .describe("Other env files to write, by name (e.g. {\"gopeed.env\": \"KEY=value\\n\"}), for services that read them through env_file:. Names are plain and end in .env; .env itself goes in env. Files not named are left as they are.");
+
+/**
+ * The stack's env files other than `.env`, by name, as the env file routes give them; null
+ * when they cannot be listed. A file that cannot be read (a link, say) maps to null.
+ */
+async function otherEnvFiles(call: ApiCall, name: string): Promise<Record<string, string | null> | null> {
+  const list = await call("GET", `/api/compose/stacks/${path(name)}/envfiles`);
+  if (list.status >= 400) return null;
+  const files = ((list.body as { files?: string[] }).files ?? []).filter(f => f !== ".env");
+  const out: Record<string, string | null> = {};
+  for (const file of files) {
+    const res = await call("GET", `/api/compose/stacks/${path(name)}/envfiles/${path(file)}`);
+    out[file] = res.status < 400 ? (res.body as { content?: string }).content ?? null : null;
+  }
+  return out;
+}
 
 /** A tool, and the route that decides which keys may use it. */
 interface ToolSpec {
@@ -166,8 +184,8 @@ const TOOLS: ToolSpec[] = [
     route: { method: "GET", path: "/api/compose/stacks/x/file" },
     register: (server, call) => server.registerTool("get_stack", {
       title: "Get a stack's compose file",
-      description: "A stack's compose file (docker-compose.yml) and its containers. Set include_env to also return its .env, which may hold secrets.",
-      inputSchema: { name: stackName, include_env: z.boolean().default(false).describe("Also return the stack's .env file.") },
+      description: "A stack's compose file (docker-compose.yml) and its containers. Set include_env to also return its .env and its other env files (*.env, read by services through env_file:), which may hold secrets.",
+      inputSchema: { name: stackName, include_env: z.boolean().default(false).describe("Also return the stack's .env and other *.env files.") },
       annotations: { readOnlyHint: true, openWorldHint: false },
     }, async ({ name, include_env }) => {
       const file = await call("GET", `/api/compose/stacks/${path(name)}/file`);
@@ -177,7 +195,10 @@ const TOOLS: ToolSpec[] = [
       return ok({
         compose: file.body,
         containers: containers.status < 400 ? containers.body : null,
-        ...(env ? { env: env.status < 400 ? (env.body as { content?: string }).content ?? null : null } : {}),
+        ...(env ? {
+          env: env.status < 400 ? (env.body as { content?: string }).content ?? null : null,
+          env_files: await otherEnvFiles(call, name),
+        } : {}),
       });
     }),
   },
@@ -286,12 +307,13 @@ const TOOLS: ToolSpec[] = [
         name: stackName,
         compose: z.string().min(1).describe("The docker-compose.yml content."),
         env: z.string().optional().describe("The .env content, if any."),
+        env_files: envFilesInput,
         title: z.string().optional().describe("The app's name on its dashboard tile."),
         wait_seconds: waitSeconds,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    }, ({ name, compose, env, title, wait_seconds }) =>
-      startJob(call, "POST", "/api/compose/stacks", { name, content: compose, env, meta: title ? { title } : undefined }, wait_seconds)),
+    }, ({ name, compose, env, env_files, title, wait_seconds }) =>
+      startJob(call, "POST", "/api/compose/stacks", { name, content: compose, env, envFiles: env_files, meta: title ? { title } : undefined }, wait_seconds)),
   },
   {
     name: "install_app_store_app",
@@ -319,16 +341,17 @@ const TOOLS: ToolSpec[] = [
     route: { method: "PUT", path: "/api/compose/stacks/x/file" },
     register: (server, call) => server.registerTool("update_stack_file", {
       title: "Change a stack's compose file",
-      description: "Replace a stack's compose file (and optionally its .env) and redeploy it, as a job. The new file is checked first; if it is refused, the old files stay.",
+      description: "Replace a stack's compose file (and optionally its .env and other env files) and redeploy it, as a job. The new files are checked first; if they are refused, the old files stay.",
       inputSchema: {
         name: stackName,
         compose: z.string().min(1).describe("The full new docker-compose.yml content."),
         env: z.string().optional().describe("The full new .env content; omit to keep the current one."),
+        env_files: envFilesInput,
         wait_seconds: waitSeconds,
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
-    }, ({ name, compose, env, wait_seconds }) =>
-      startJob(call, "PUT", `/api/compose/stacks/${path(name)}/file`, { content: compose, env }, wait_seconds)),
+    }, ({ name, compose, env, env_files, wait_seconds }) =>
+      startJob(call, "PUT", `/api/compose/stacks/${path(name)}/file`, { content: compose, env, envFiles: env_files }, wait_seconds)),
   },
   {
     name: "update_stack_images",

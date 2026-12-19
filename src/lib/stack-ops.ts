@@ -13,8 +13,8 @@
  * separate requests, so the first start ran without the env file, and a tab closed
  * mid-install left a stack with neither.
  */
-import { join, dirname, resolve } from "node:path";
-import { chown, mkdir, rm, rmdir, stat } from "node:fs/promises";
+import { join, dirname, resolve, sep } from "node:path";
+import { chown, mkdir, readdir, realpath, rm, rmdir, stat } from "node:fs/promises";
 import { parse } from "yaml";
 import { config } from "../config";
 import { bins } from "./commands";
@@ -32,6 +32,8 @@ import { PROJECT_NAME_RE } from "../constants/stack";
 import { invalidateOriginCache } from "../plugins/routeDocker";
 import { buildComposeSourceReport, adoptComposeFile, findOrphanServices } from "./compose-source";
 import { updateChecker } from "./update-checker";
+import { EnvFileError, readEnvFile, removeEnvFile, writeEnvFile } from "./env-files";
+import { DEFAULT_ENV_FILE, isEnvFileName } from "../constants/env-file";
 
 /** Stack metadata a deploy may set: what the home tile and its links show. */
 export interface StackMeta {
@@ -54,8 +56,17 @@ export interface DeployRequest {
   compose: string;
   /** The stack's `.env`. Omitted keeps the current file (redeploy) or none (install). */
   env?:    string;
+  /**
+   * Other env files of the stack (`gopeed.env`), by name, for services that read them
+   * through `env_file:`. Only those named are written; the rest stay as they are. `.env`
+   * is not one of them: it is `env`, as Compose's interpolation file has its own handling.
+   */
+  envFiles?: Record<string, string>;
   meta?:   StackMeta;
 }
+
+/** Most extra env files one deploy may write. */
+export const MAX_ENV_FILES = 50;
 
 /** A refusal for the route to send as it stands. */
 export interface Refusal {
@@ -65,6 +76,31 @@ export interface Refusal {
 
 export function stackDir(name: string): string {
   return join(config.composeFolder, name);
+}
+
+/**
+ * Whether `name` has a folder in the compose folder under exactly that spelling, and one
+ * that stays inside it.
+ *
+ * On a case-insensitive filesystem (macOS) `App` opens the folder `app`, but jobs hold the
+ * stack by name as given: a write or a redeploy through `App` would not see a job running
+ * as `app`. Only an entry listed with the very same name counts, so the two can never part.
+ *
+ * A stack entry that is a link is followed only while it lands inside the compose folder:
+ * one pointing elsewhere would let env files be read and written anywhere it points, so it
+ * counts as no stack at all.
+ */
+export async function hasStackFolder(name: string): Promise<boolean> {
+  const root = config.composeFolder;
+  const names = await readdir(root).catch(() => [] as string[]);
+  if (!names.includes(name)) return false;
+  try {
+    const [realRoot, real] = await Promise.all([realpath(root), realpath(join(root, name))]);
+    const inside = realRoot === sep || real === realRoot || real.startsWith(realRoot + sep);
+    return inside && (await stat(real)).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 function docker(): string {
@@ -79,6 +115,11 @@ function exists(path: string): Promise<boolean> {
 async function readIfExists(path: string): Promise<string | null> {
   const file = Bun.file(path);
   return (await file.exists()) ? file.text() : null;
+}
+
+/** An env file refused for its name or for being a link, as the job's error. */
+function asJobError(err: unknown): never {
+  throw err instanceof EnvFileError ? new JobError(err.message) : err;
 }
 
 /**
@@ -122,7 +163,7 @@ export async function checkInstall(req: DeployRequest): Promise<Refusal | null> 
   if (!PROJECT_NAME_RE.test(req.name)) {
     return { status: 422, error: `"${req.name}" cannot be a stack name: use lowercase letters, digits, "-" and "_", starting with a letter or digit.` };
   }
-  const bad = checkComposeText(req.compose, req.name);
+  const bad = checkComposeText(req.compose, req.name) ?? checkEnvFileNames(req);
   if (bad) return bad;
   if (await exists(stackDir(req.name))) {
     return { status: 409, error: `A stack named "${req.name}" already exists. Choose another name, or edit that stack.` };
@@ -137,11 +178,39 @@ export async function checkInstall(req: DeployRequest): Promise<Refusal | null> 
   return null;
 }
 
+/**
+ * The extra env files a deploy would write must have names anpan-os writes (see
+ * {@link isEnvFileName}), and `.env` must come as `env`, not among them: two values for one
+ * file would leave which one wins to the order they are written in.
+ */
+export function checkEnvFileNames(req: DeployRequest): Refusal | null {
+  const names = Object.keys(req.envFiles ?? {});
+  if (names.length > MAX_ENV_FILES) return { status: 422, error: `At most ${MAX_ENV_FILES} env files can be written at once` };
+  if (names.includes(DEFAULT_ENV_FILE)) return { status: 422, error: "Send .env as env, not among envFiles" };
+  const bad = names.find(name => !isEnvFileName(name));
+  if (bad !== undefined) {
+    return { status: 422, error: `"${bad}" is not an env file name: use a plain name ending in .env (letters, digits, ".", "_", "-")` };
+  }
+  // On a case-insensitive filesystem (macOS) `app.env` and `APP.env` are one file, and
+  // which content it ends up with would again depend on the write order.
+  const seen = new Map<string, string>();
+  for (const name of names) {
+    const other = seen.get(name.toLowerCase());
+    if (other !== undefined) {
+      return { status: 422, error: `"${other}" and "${name}" differ only in case, which some filesystems treat as one file: send one of them` };
+    }
+    seen.set(name.toLowerCase(), name);
+  }
+  return null;
+}
+
 /** Whether `name` can be redeployed: only a stack whose compose file anpan-os holds. */
 export async function checkRedeploy(req: DeployRequest): Promise<Refusal | null> {
-  const bad = checkComposeText(req.compose, req.name);
+  const bad = checkComposeText(req.compose, req.name) ?? checkEnvFileNames(req);
   if (bad) return bad;
-  if (!(await Bun.file(join(stackDir(req.name), COMPOSE_FILE)).exists())) {
+  // Another spelling of the folder, or one that leads out of the compose folder, is not
+  // this stack (see hasStackFolder), whatever a lookup through it would find.
+  if (!(await hasStackFolder(req.name)) || !(await Bun.file(join(stackDir(req.name), COMPOSE_FILE)).exists())) {
     return { status: 404, error: `Stack "${req.name}" is not managed by anpan-os` };
   }
   return null;
@@ -306,6 +375,13 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
   const previous = mode === "redeploy"
     ? { compose: await readIfExists(composePath), env: await readIfExists(envPath) }
     : null;
+  // The extra env files as they are, to put back if the new ones are refused. Read before
+  // anything is written, so a name that is a link is refused with nothing to undo.
+  const extras = Object.entries(req.envFiles ?? {});
+  const previousExtras = new Map<string, string | null>();
+  if (mode === "redeploy") {
+    for (const [name] of extras) previousExtras.set(name, await readEnvFile(dir, name).catch(asJobError));
+  }
   const done: InstallProgress = { folder: false, dataDirs: [], row: { wrote: false, before: null }, up: false };
   // The host folders this deploy mounts, held until it ends: a restore of another app must
   // not replace them meanwhile, nor this deploy start on folders a restore is replacing.
@@ -323,13 +399,30 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
     const { env, added } = withPlatformDefaults(baseEnv, req.compose, req.name);
 
     let resolved: unknown;
+    // What this deploy wrote, so a failure puts back exactly that.
+    let wroteEnv = false;
+    const wroteExtras: string[] = [];
     try {
       // Inside the restore boundary: a redeploy whose .env write fails after the compose
       // write must not leave the new, unchecked compose file beside the old .env.
       await Bun.write(composePath, req.compose);
-      // An install with nothing to put in .env writes none; a redeploy that had one updates it.
-      if (env || (previous && previous.env !== null)) await Bun.write(envPath, env);
+      // An install with nothing to put in .env writes none; a redeploy that had one updates
+      // it, when its content changed. Unchanged, it is left alone: a .env that is a link
+      // keeps working as before, since only a write is refused through one.
+      if ((env || (previous && previous.env !== null)) && env !== previous?.env) {
+        await writeEnvFile(dir, DEFAULT_ENV_FILE, env).catch(asJobError);
+        wroteEnv = true;
+      }
       if (added.length > 0) ctx.log(`Added to .env: ${added.join(", ")}`);
+      // Before the check: Compose reads every env_file: while resolving the configuration,
+      // and refuses a missing one that is required.
+      for (const [name, content] of extras) {
+        if (previousExtras.get(name) === content) continue;
+        // Recorded once written: a refused write changed nothing there to put back.
+        await writeEnvFile(dir, name, content).catch(asJobError);
+        wroteExtras.push(name);
+        ctx.log(`Wrote ${name}`);
+      }
 
       ctx.step("Checking the compose file");
       resolved = await resolveConfig(ctx, req.name, dir);
@@ -341,10 +434,9 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
       releasePaths = await holdBindPaths(req.name, mode, resolved);
     } catch (err) {
       if (previous) {
-        if (previous.compose !== null) await Bun.write(composePath, previous.compose);
-        if (previous.env !== null) await Bun.write(envPath, previous.env);
-        else await rm(envPath, { force: true });
-        ctx.log("Restored the previous compose and .env files");
+        const envBefore = new Map(previousExtras);
+        if (wroteEnv) envBefore.set(DEFAULT_ENV_FILE, previous.env);
+        await restoreFiles(ctx, dir, previous.compose, [...(wroteEnv ? [DEFAULT_ENV_FILE] : []), ...wroteExtras], envBefore);
       }
       throw err;
     }
@@ -368,6 +460,50 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
   } finally {
     releasePaths();
   }
+}
+
+/**
+ * Put a redeploy's files back as they were before it wrote them: `compose` (null: there was
+ * none to put back), and the env files in `wrote`, each to its content in `before` (null:
+ * the deploy created it).
+ *
+ * Every file is attempted whatever happened to the others, as one that cannot be put back
+ * must not leave the rest as the refused deploy wrote them. Files the deploy created go
+ * first: removing them cannot leave a half-restored file, and once gone Compose no longer
+ * reads them. The failures are logged together at the end; the deploy's own error is what
+ * the job fails with.
+ */
+async function restoreFiles(
+  ctx: JobContext,
+  dir: string,
+  compose: string | null,
+  wrote: string[],
+  before: ReadonlyMap<string, string | null>,
+): Promise<void> {
+  const failures: string[] = [];
+  const attempt = async (what: string, fn: () => Promise<unknown>) => {
+    try {
+      await fn();
+    } catch (err) {
+      failures.push(`${what}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+  const created = wrote.filter(name => (before.get(name) ?? null) === null);
+  const replaced = wrote.filter(name => (before.get(name) ?? null) !== null);
+
+  for (const name of created) await attempt(name, () => removeEnvFile(dir, name));
+  if (compose !== null) await attempt(COMPOSE_FILE, () => Bun.write(join(dir, COMPOSE_FILE), compose));
+  for (const name of replaced) await attempt(name, () => writeEnvFile(dir, name, before.get(name)!));
+
+  if (failures.length > 0) {
+    ctx.log(`Could not put back every file as it was; check these by hand:`);
+    for (const failure of failures) ctx.log(`  ${failure}`);
+    return;
+  }
+  const extras = wrote.filter(name => name !== DEFAULT_ENV_FILE);
+  ctx.log(extras.length > 0
+    ? `Restored the previous compose and env files (${wrote.join(", ")})`
+    : "Restored the previous compose and .env files");
 }
 
 /**

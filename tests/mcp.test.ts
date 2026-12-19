@@ -227,6 +227,19 @@ describe("calling tools", () => {
     }
   });
 
+  test("get_stack with include_env returns .env and the other env files, each by its own path", async () => {
+    await rm(stackDir(STACK), { recursive: true, force: true });
+    await mkdir(stackDir(STACK), { recursive: true });
+    await Bun.write(`${stackDir(STACK)}/docker-compose.yml`, "services:\n  web:\n    image: nginx\n");
+    await Bun.write(`${stackDir(STACK)}/.env`, "A=1\n");
+    await Bun.write(`${stackDir(STACK)}/gopeed.env`, "TOKEN=1\n");
+    const result = await callTool(keys.read, "get_stack", { name: STACK, include_env: true });
+    expect(result.isError).toBeFalsy();
+    const body = JSON.parse(result.content[0]!.text) as { env: string | null; env_files: Record<string, string | null> | null };
+    expect(body.env).toBe("A=1\n");
+    expect(body.env_files).toEqual({ "gopeed.env": "TOKEN=1\n" });
+  });
+
   /** The stack's compose file, so a start test does not rely on the install test running first. */
   async function haveStack(): Promise<void> {
     await mkdir(stackDir(STACK), { recursive: true });

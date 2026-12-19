@@ -1,5 +1,5 @@
 import { Elysia, t, sse } from "elysia";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { authGuard } from "./authGuard";
 import { config } from "../config";
 import { bins, commands } from "../lib/commands";
@@ -7,7 +7,7 @@ import { StreamAggregator, drainStream } from "../lib/sse";
 import type { SSEMsg } from "../lib/sse";
 import { jobs, stackLogPath, type JobSummary } from "../lib/jobs";
 import {
-  checkInstall, checkRedeploy, runDeploy, runRepair, runStart, runUpdate, runUpdateAll, updatableDir,
+  checkInstall, checkRedeploy, hasStackFolder, runDeploy, runRepair, runStart, runUpdate, runUpdateAll, updatableDir,
   type DeployRequest, type StackMeta,
 } from "../lib/stack-ops";
 import { buildComposeSourceReport, scanComposeSources } from "../lib/compose-source";
@@ -19,6 +19,10 @@ import { listTags } from "../lib/registry";
 import { loadDockerCredentials } from "../lib/docker-credentials";
 import { HOST_LINKS_BODY } from "./routeDocker";
 import { checkHostLinks } from "../lib/host-links";
+import { isWithinAny } from "../lib/path-guard";
+import { EnvFileError, listEnvFiles, readEnvFile, writeEnvFile } from "../lib/env-files";
+import { DEFAULT_ENV_FILE } from "../constants/env-file";
+import { MAX_ENV_FILES } from "../lib/stack-ops";
 
 const CONTAINER_NAME_RE = /^[a-zA-Z0-9_.-]+$/;
 
@@ -35,6 +39,77 @@ const META_SCHEMA = t.Object({
   hostLinks:   HOST_LINKS_BODY,
   note:        t.Optional(t.Nullable(t.String())),
   openMode:    t.Optional(t.Nullable(t.String())),
+});
+
+/** Extra env files a deploy writes, by name; see DeployRequest.envFiles. */
+const ENV_FILES_SCHEMA = t.Optional(t.Record(t.String(), t.String(), {
+  maxProperties: MAX_ENV_FILES,
+  description: "Other env files to write, by name (`gopeed.env`), for services that read them through env_file:. "
+    + "Names are plain and end in .env; `.env` itself goes in `env`. Files not named are left as they are.",
+}));
+
+/** An env file refusal as a status and body; anything else is rethrown. */
+function envFileRefusal(set: { status?: number | string }, err: unknown): { error: string } {
+  if (!(err instanceof EnvFileError)) throw err;
+  set.status = err.status;
+  return { error: err.message };
+}
+
+/** The env file `file` of `stack`, for the read routes: 404 when there is none. */
+async function readStackEnvFile(set: { status?: number | string }, stack: string, file: string): Promise<{ content: string } | { error: string }> {
+  // Read as written: a stack is named by its folder's exact spelling (see hasStackFolder).
+  if (!(await hasStackFolder(stack))) { set.status = 404; return { error: "not found" }; }
+  try {
+    const content = await readEnvFile(join(config.composeFolder, stack), file);
+    if (content === null) { set.status = 404; return { error: "not found" }; }
+    return { content };
+  } catch (err) {
+    return envFileRefusal(set, err);
+  }
+}
+
+/**
+ * Write the env file `file` of `stack`, for the write routes, outside any job.
+ *
+ * Exclusive with every job on the stack from start to end (see JobManager.holdFiles). A
+ * check only before the write would leave a redeploy free to start meanwhile, snapshot the
+ * old content and, refused, put it back over this acknowledged write; or this write could
+ * land after a deploy's config check, so that Compose starts on contents nobody checked.
+ */
+async function writeStackEnvFile(
+  set: { status?: number | string }, stack: string, file: string, content: string,
+): Promise<{ ok: true } | { error: string; job?: JobSummary }> {
+  const dir = join(config.composeFolder, stack);
+  // Written only into a stack folder that exists, under this exact spelling: creating one
+  // here would make a half-stack whose name an install then refuses as taken, and another
+  // spelling of an existing one would slip past the hold of a job on it (see hasStackFolder).
+  if (!(await hasStackFolder(stack))) {
+    set.status = 404;
+    return { error: `Stack "${stack}" has no folder in the compose folder` };
+  }
+  // After the await, with none between it and the write: a job that took the stack while
+  // the folder was looked up is seen here, and one started from now on waits for release.
+  const held = jobs.holdFiles(stack);
+  if (!held.ok) {
+    set.status = 409;
+    return { error: `"${held.busyWith.title}" is still running for this stack`, job: held.busyWith };
+  }
+  try {
+    await writeEnvFile(dir, file, content);
+    return { ok: true };
+  } catch (err) {
+    if (err instanceof EnvFileError) return envFileRefusal(set, err);
+    set.status = 500;
+    return { error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    held.release();
+  }
+}
+
+/** `:file`, the env file named in the path. */
+const ENV_FILE_PARAMS = t.Object({
+  name: t.String(),
+  file: t.String({ description: "The env file's name in the stack folder: `.env` or a plain name ending in .env (letters, digits, \".\", \"_\", \"-\")" }),
 });
 
 /**
@@ -108,7 +183,9 @@ function answer(
  * GET  /api/compose/stacks/:name/logs        — docker compose logs --tail=100
  * GET  /api/compose/stacks/:name/install-log — the stack's persisted operation log
  * GET  /api/compose/stacks/:name/file        — download the compose file
- * GET/PUT /api/compose/stacks/:name/envfile  — read or write the stack's .env
+ * GET     /api/compose/stacks/:name/envfiles       — list the stack's env files (.env, *.env)
+ * GET/PUT /api/compose/stacks/:name/envfiles/:file — read or write one of them by name
+ * GET/PUT /api/compose/stacks/:name/envfile        — read or write the stack's .env
  */
 /**
  * Compose endpoints that never invoke Docker, by method and path.
@@ -132,9 +209,10 @@ function answer(
 const DOCKER_FREE_ROUTES: { method: string; pattern: RegExp }[] = [
   { method: "GET", pattern: /^\/api\/compose\/tags$/ },
   { method: "GET", pattern: /^\/api\/compose\/compose-sources$/ },
-  { method: "GET", pattern: /^\/api\/compose\/stacks\/[^/]+\/(install-log|file|compose-source|envfile)$/ },
+  { method: "GET", pattern: /^\/api\/compose\/stacks\/[^/]+\/(install-log|file|compose-source|envfile|envfiles)$/ },
+  { method: "GET", pattern: /^\/api\/compose\/stacks\/[^/]+\/envfiles\/[^/]+$/ },
   // Writing an env file touches no container; the compose file's PUT does, so it is absent.
-  { method: "PUT", pattern: /^\/api\/compose\/stacks\/[^/]+\/envfile$/ },
+  { method: "PUT", pattern: /^\/api\/compose\/stacks\/[^/]+\/(envfile|envfiles\/[^/]+)$/ },
 ];
 
 /** True when the request needs a reachable Docker daemon. Exported for tests. */
@@ -217,7 +295,7 @@ export function composePlugin(jwtSecret: string) {
       async ({ body, set }) => {
         const meta = storedMeta(body.meta);
         if (!meta.ok) { set.status = 400; return { error: meta.error }; }
-        const req: DeployRequest = { name: body.name, compose: body.content, env: body.env, meta: meta.meta };
+        const req: DeployRequest = { name: body.name, compose: body.content, env: body.env, envFiles: body.envFiles, meta: meta.meta };
         const holder = busy(set, req.name);
         if (holder) return holder;
         const refused = await checkInstall(req);
@@ -232,6 +310,7 @@ export function composePlugin(jwtSecret: string) {
           name:    t.String({ minLength: 1 }),
           content: t.String({ minLength: 1, description: "The compose file" }),
           env:     t.Optional(t.String({ description: "The stack's .env file" })),
+          envFiles: ENV_FILES_SCHEMA,
           meta:    t.Optional(META_SCHEMA),
         }),
         detail: { summary: "Install a new stack (starts a job)" },
@@ -244,7 +323,7 @@ export function composePlugin(jwtSecret: string) {
       async ({ params, body, set }) => {
         const meta = storedMeta(body.meta);
         if (!meta.ok) { set.status = 400; return { error: meta.error }; }
-        const req: DeployRequest = { name: params.name, compose: body.content, env: body.env, meta: meta.meta };
+        const req: DeployRequest = { name: params.name, compose: body.content, env: body.env, envFiles: body.envFiles, meta: meta.meta };
         const holder = busy(set, req.name);
         if (holder) return holder;
         const refused = await checkRedeploy(req);
@@ -258,6 +337,7 @@ export function composePlugin(jwtSecret: string) {
         body: t.Object({
           content: t.String({ minLength: 1, description: "The compose file" }),
           env:     t.Optional(t.String({ description: "The stack's .env file; omitted keeps the current one" })),
+          envFiles: ENV_FILES_SCHEMA,
           meta:    t.Optional(META_SCHEMA),
         }),
         detail: { summary: "Replace a stack's compose file and redeploy (starts a job)" },
@@ -472,44 +552,58 @@ export function composePlugin(jwtSecret: string) {
       detail: { summary: "Re-anchor a stack on its managed compose file (starts a job)" },
     })
 
-    .get("/stacks/:name/envfile", async ({ params, set }) => {
-      const { name } = params;
-      if (!STACK_NAME_RE.test(name)) {
-        set.status = 422;
-        return { error: "Invalid stack name" };
-      }
-      const envPath = join(config.composeFolder, name, ".env");
-      try {
-        const content = await Bun.file(envPath).text();
-        return { content };
-      } catch {
-        set.status = 404;
-        return { error: "not found" };
-      }
+    /**
+     * The stack's env files: `.env` and any `*.env` beside it, and the ones its compose
+     * file names under `env_file:` (which may not exist yet). Links are not listed. Also
+     * the folder they are in, and whether the file manager may open it.
+     */
+    .get("/stacks/:name/envfiles", async ({ params, set }) => {
+      const dir = resolve(config.composeFolder, params.name);
+      // Listed under the folder's exact spelling only, as read and written (see hasStackFolder).
+      const listing = await hasStackFolder(params.name) ? await listEnvFiles(dir) : null;
+      if (!listing) { set.status = 404; return { error: `Stack "${params.name}" has no folder in the compose folder` }; }
+      return { ...listing, dir, browsable: isWithinAny(dir, [config.filesRoot]) };
+    }, {
+      detail: { summary: "List a stack's env files" },
     })
 
+    /**
+     * One env file of the stack, by name. A path of its own rather than a query on
+     * /envfile: a server that predates named files would ignore an unknown query and
+     * answer with `.env`, where it answers this path with 404.
+     */
+    .get("/stacks/:name/envfiles/:file", ({ params, set }) => readStackEnvFile(set, params.name, params.file), {
+      params: ENV_FILE_PARAMS,
+      detail: { summary: "Read one of a stack's env files" },
+    })
+
+    /**
+     * Write one env file of the stack, by name. Nothing is redeployed: the deploy routes
+     * take env files too, and are what the editor uses.
+     */
+    .put(
+      "/stacks/:name/envfiles/:file",
+      ({ params, body, set }) => writeStackEnvFile(set, params.name, params.file, body.content),
+      {
+        params: ENV_FILE_PARAMS,
+        body: t.Object({ content: t.String() }),
+        detail: { summary: "Write one of a stack's env files (no redeploy)" },
+      },
+    )
+
+    /** The stack's `.env`. */
+    .get("/stacks/:name/envfile", ({ params, set }) => readStackEnvFile(set, params.name, DEFAULT_ENV_FILE), {
+      detail: { summary: "Read a stack's .env" },
+    })
+
+    /** Write the stack's `.env`, as /envfiles/.env does. Nothing is redeployed. */
     .put(
       "/stacks/:name/envfile",
-      async ({ params, body, set }) => {
-        const { name } = params;
-        if (!STACK_NAME_RE.test(name)) {
-          set.status = 422;
-          return { error: "Invalid stack name" };
-        }
-        // A job holding the stack may have checked the current .env (ports, values) and be
-        // about to start it; a write now would change what Compose reads after the check.
-        const holder = busy(set, name);
-        if (holder) return holder;
-        const envPath = join(config.composeFolder, name, ".env");
-        try {
-          await Bun.write(envPath, body.content);
-          return { ok: true };
-        } catch (err) {
-          set.status = 500;
-          return { error: err instanceof Error ? err.message : String(err) };
-        }
+      ({ params, body, set }) => writeStackEnvFile(set, params.name, DEFAULT_ENV_FILE, body.content),
+      {
+        body: t.Object({ content: t.String() }),
+        detail: { summary: "Write a stack's .env (no redeploy)" },
       },
-      { body: t.Object({ content: t.String() }) },
     )
 
     // ── Per-container live logs ────────────────────────────────────────────────

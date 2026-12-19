@@ -29,26 +29,43 @@ function newJob(id: string): JobSummary {
   };
 }
 
+/** Requests the fake has yet to answer. */
+let pending = 0;
+
 beforeAll(() => {
   globalThis.fetch = (async (input: Request | string | URL, init?: RequestInit) => {
-    const req = input instanceof Request ? input : new Request(String(input), init);
-    const url = new URL(req.url);
-    if (url.pathname === "/api/files/extract") return Response.json({ job: nextJob }, { status: 202 });
-    if (url.pathname === "/api/files/list") {
-      const path = url.searchParams.get("path") ?? "/";
-      listCount.set(path, (listCount.get(path) ?? 0) + 1);
-      if (!contents.has(path)) return Response.json({ error: "No such folder" }, { status: 404 });
-      const snapshot = [...(contents.get(path) ?? [])];   // the folder as it is when read
-      const gate = gates.get(path);
-      gates.delete(path);
-      if (gate) await gate;
-      return Response.json(snapshot);
-    }
-    return Response.json({ error: "offline" }, { status: 401 });
+    pending++;
+    try { return await answer(input, init); } finally { pending--; }
   }) as unknown as typeof fetch;
 });
 
-afterAll(() => { globalThis.fetch = realFetch; });
+async function answer(input: Request | string | URL, init?: RequestInit): Promise<Response> {
+  const req = input instanceof Request ? input : new Request(String(input), init);
+  const url = new URL(req.url);
+  if (url.pathname === "/api/files/extract") return Response.json({ job: nextJob }, { status: 202 });
+  if (url.pathname === "/api/files/list") {
+    const path = url.searchParams.get("path") ?? "/";
+    listCount.set(path, (listCount.get(path) ?? 0) + 1);
+    if (!contents.has(path)) return Response.json({ error: "No such folder" }, { status: 404 });
+    const snapshot = [...(contents.get(path) ?? [])];   // the folder as it is when read
+    const gate = gates.get(path);
+    gates.delete(path);
+    if (gate) await gate;
+    return Response.json(snapshot);
+  }
+  return Response.json({ error: "offline" }, { status: 401 });
+}
+
+afterAll(async () => {
+  // Every listing set off here is answered before the fake goes, and the store, shared with
+  // the files run after this one, is handed on as it started (the last test leaves a navError).
+  for (let quiet = 0, end = Date.now() + 3000; quiet < 5 && Date.now() < end; await Bun.sleep(10)) {
+    quiet = pending === 0 ? quiet + 1 : 0;
+  }
+  globalThis.fetch = realFetch;
+  const { useFileStore } = await import("../src/public/app/stores/fileStore");
+  useFileStore.setState(useFileStore.getInitialState(), true);
+});
 
 /** Poll until `cond` holds, or give up after `ms`. */
 async function waitFor(cond: () => boolean, ms: number): Promise<boolean> {
@@ -131,7 +148,7 @@ test("a navigation that fails does not leave the folder on screen without a job'
   const release = holdNext("/d");
   finish();
   expect(await waitFor(() => listCount.get("/d") === before + 1, 1000)).toBe(true);
-  const failed = await useFileStore.getState().loadDirContent("/missing");
+  const failed = await useFileStore.getState().loadDirContent("/missing", { navigation: true });
   expect(failed).toBe("failed");
   release();
 

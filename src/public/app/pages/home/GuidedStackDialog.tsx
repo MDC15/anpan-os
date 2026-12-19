@@ -5,17 +5,21 @@ import { Dialog } from "../../components/Dialog";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { api } from "../../lib/api";
 import { useToastStore } from "../../stores/toastStore";
+import { useFileStore } from "../../stores/fileStore";
+import { useRouter } from "../../router";
 import { useJobsStore, runningJobFor, readStartAnswer, type JobSummary } from "../../stores/jobsStore";
 import type { InstallMeta } from "../../stores/appStoreStore";
 import { JobView } from "../../components/JobView";
 import type { Stack } from "./types";
 import { AppConfigTab }   from "./guided/AppConfigTab";
-import { EnvFileTab }     from "./guided/EnvFileTab";
+import { EnvFilesTab, type EnvFileEntry } from "./guided/EnvFilesTab";
 import { ServiceTab }     from "./guided/ServiceTab";
 import { StackConfigTab } from "./guided/StackConfigTab";
 import { parseComposeDoc, parseService, parseStackConfig } from "./guided/composeUtils";
 import { applyFormChanges, type FormSnapshot } from "./guided/composePatch";
 import type { AppConfigState, OpenMode, ServiceForm, StackConfig } from "./guided/types";
+import { parse as parseYaml } from "yaml";
+import { DEFAULT_ENV_FILE, envFileRefs, sortEnvFiles } from "../../../../constants/env-file";
 
 /** What Docker Compose accepts as a project name; the server applies the same rule. */
 const NAME_RE = /^[a-z0-9][a-z0-9_-]*$/;
@@ -89,6 +93,19 @@ function initAppConfig(stack: Stack | null, initial?: InstallMeta): AppConfigSta
   };
 }
 
+/** `record` without `key`; the same object when it has none. */
+function without<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in record)) return record;
+  const { [key]: _gone, ...rest } = record;
+  return rest;
+}
+
+/** The env files other than .env edited in the dialog, as a deploy sends them; undefined for none. */
+function touchedEnvFiles(files: Record<string, { content: string; touched: boolean }>): Record<string, string> | undefined {
+  const touched = Object.entries(files).filter(([, f]) => f.touched);
+  return touched.length > 0 ? Object.fromEntries(touched.map(([name, f]) => [name, f.content])) : undefined;
+}
+
 type TabId = "app-config" | "stack-config" | "env-file" | "yaml" | "action-log" | "install-log" | string;
 
 // ─── Outer wrapper ────────────────────────────────────────────────────────────
@@ -159,6 +176,24 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
   const [yamlContent,          setYamlContent]          = useState(startYaml);
   const [envContent,           setEnvContent]           = useState("");
   const [envTouched,           setEnvTouched]           = useState(false);
+  // Whether `.env` is known: read, or found missing. Editing a stack, it is not until the
+  // read answers, and while it is not there is no editor for it and a deploy leaves the
+  // file alone: shown empty, it would be saved empty over the real one.
+  const [envLoaded,            setEnvLoaded]            = useState(mode !== "edit");
+  // Why `.env` could not be read, when it could not.
+  const [envLoadError,         setEnvLoadError]         = useState("");
+  // Env files other than .env. `extraEnv` holds those loaded or edited here, `touched`
+  // marking the ones a deploy must write; `serverEnvFiles` those known to exist on the
+  // server (listed, or read); `addedEnv` those added with "New file".
+  const [extraEnv,             setExtraEnv]             = useState<Record<string, { content: string; touched: boolean }>>({});
+  const [extraEnvErrors,       setExtraEnvErrors]       = useState<Record<string, string>>({});
+  const [serverEnvFiles,       setServerEnvFiles]       = useState<string[]>([]);
+  const [addedEnv,             setAddedEnv]             = useState<string[]>([]);
+  // Why the stack folder could not be listed: not the same as a folder with no env files.
+  const [envListError,         setEnvListError]         = useState("");
+  // The stack folder, when the file manager may open it.
+  const [envFolder,            setEnvFolder]            = useState<string | null>(null);
+  const [pickedEnv,            setPickedEnv]            = useState(DEFAULT_ENV_FILE);
   const [serviceNames,         setServiceNames]         = useState<string[]>(init.serviceNames);
   const [serviceForms,         setServiceForms]         = useState<Record<string, ServiceForm>>(init.serviceForms);
   const [stackConfig,          setStackConfig]          = useState<StackConfig>(init.stackConfig);
@@ -177,6 +212,9 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
   const [error,                setError]                = useState("");
   // Track whether anything beyond App Config has been modified (yaml, services, env, stack config)
   const [nonAppConfigTouched,  setNonAppConfigTouched]  = useState(false);
+  // App Config edits, which the flag above leaves out. Only Open in Files asks about them:
+  // the Save button still picks a settings-only save from that flag alone.
+  const [appConfigTouched,     setAppConfigTouched]     = useState(false);
 
   const jobRunning = useJobsStore(s => (jobId ? s.jobs[jobId]?.status === "running" : false));
   /** The job this dialog's own request started; other jobs it shows are someone else's. */
@@ -184,15 +222,23 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
 
   // The draft as it stands, and as it was when the own job was started. Editing stays open
   // while a job runs, so a draft changed since then holds work the job did not apply, and
-  // the job's end must not close the dialog over it. A ref, so `takeAnswer` (run from the
-  // render that started the request) reads the draft as it was sent, syncYaml included.
+  // the job's end must not close the dialog over it. The sent draft is taken when the
+  // request is made, from the YAML it sends: read once the answer is back, it would count
+  // an edit made while the request was under way as sent. `.env` counts only once edited:
+  // read late (a retry after a failed read, while a job sent without it runs), it is no
+  // work of the user's, and must not keep the dialog open as unsent.
+  const draftOf = (yaml: string) =>
+    JSON.stringify([yaml, envTouched ? envContent : null, touchedEnvFiles(extraEnv), serviceNames, serviceForms, stackConfig, appConfig]);
   const draft = useMemo(
-    () => JSON.stringify([yamlContent, envContent, serviceNames, serviceForms, stackConfig, appConfig]),
-    [yamlContent, envContent, serviceNames, serviceForms, stackConfig, appConfig],
+    () => draftOf(yamlContent),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [yamlContent, envContent, envTouched, extraEnv, serviceNames, serviceForms, stackConfig, appConfig],
   );
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const sentDraftRef = useRef<string | null>(null);
+  // The env files other than .env the own job was sent, to tell which edits it applied.
+  const sentEnvFilesRef = useRef<Record<string, string> | null>(null);
   // Set when the own job finished without the edits made meanwhile. From then on the
   // dialog holds work that is on the server only once a job applies all of it, and that
   // job closes the dialog. Until then closing asks first: a later deploy that fails, is
@@ -219,6 +265,71 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
     else onClose();
   }, [starting, unsent, onClose]);
 
+  // Open in Files leaves the dialog too: the same question when edits would be lost, and
+  // also for edits never sent at all, as a button in the tab is easier to press unawares.
+  const { navigate } = useRouter();
+  const [confirmFiles, setConfirmFiles] = useState(false);
+  const openInFiles = () => {
+    if (starting || !envFolder) return;
+    if (unsent || nonAppConfigTouched || appConfigTouched) setConfirmFiles(true);
+    else goToFiles();
+  };
+  const goToFiles = () => {
+    if (!envFolder) return;
+    const files = useFileStore.getState();
+    // `.env` is a dotfile, which Files hides unless asked to show them.
+    if (!files.showHidden) files.toggleShowHidden();
+    files.setPendingPath(envFolder);
+    onClose();
+    navigate("/files");
+  };
+
+  /**
+   * List the stack folder's env files (edit mode). A failure is kept apart from an empty
+   * folder, so the tab says so and offers a retry rather than showing files as missing.
+   */
+  const loadEnvList = useCallback(async () => {
+    if (mode !== "edit" || !stack) return;
+    setEnvListError("");
+    try {
+      const { data, error: err } = await api.api.compose.stacks({ name: stack.name }).envfiles.get();
+      if (err) {
+        setEnvListError((err.value as { error?: string } | null)?.error ?? `HTTP ${err.status}`);
+        return;
+      }
+      const listed = data as { files?: string[]; dir?: string; browsable?: boolean };
+      // Merged: a file read since the dialog opened is known to exist whatever a retry lists.
+      setServerEnvFiles(prev => [...new Set([...(listed.files ?? []), ...prev])]);
+      setEnvFolder(listed.browsable === true && listed.dir ? listed.dir : null);
+    } catch (e) {
+      setEnvListError(e instanceof Error ? e.message : String(e));
+    }
+  }, [mode, stack]);
+
+  /**
+   * Read the stack's `.env` (edit mode). A 404 is a stack with no `.env` yet, offered empty;
+   * any other failure is kept, so the tab shows it with a retry instead of an editor.
+   */
+  const loadDotEnv = useCallback(async () => {
+    if (mode !== "edit" || !stack) return;
+    setEnvLoadError("");
+    try {
+      const { data, error: err } = await api.api.compose.stacks({ name: stack.name }).envfile.get();
+      const content = (data as { content?: string } | null)?.content;
+      // Widened: the route's own type does not list the 404 it sets for a missing file.
+      const status: number | undefined = err?.status;
+      if (content !== undefined || status === 404) {
+        if (content !== undefined) setEnvContent(content);
+        setEnvLoaded(true);
+        return;
+      }
+      setEnvLoadError((err?.value as { error?: string } | null)?.error ?? `Could not read ${DEFAULT_ENV_FILE}`);
+    } catch {
+      // The request or its body failed (network, a reply that is not JSON).
+      setEnvLoadError(`Could not read ${DEFAULT_ENV_FILE}`);
+    }
+  }, [mode, stack]);
+
   // Edit mode: load existing YAML + env file on mount. Not after this dialog's own install:
   // the draft it holds is the point, and loading would replace it.
   useEffect(() => {
@@ -244,9 +355,10 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
           formsBaseRef.current = loaded;
         } catch { /* ignore parse errors on load */ }
 
-        const envRes  = await api.api.compose.stacks({ name: stack.name }).envfile.get();
-        const envData = envRes.data as { content?: string } | null;
-        if (envData?.content !== undefined) setEnvContent(envData.content);
+        await loadDotEnv();
+
+        // The other env files are only listed here; each is read when it is first opened.
+        await loadEnvList();
 
         // Reset dirty flag — nothing has changed yet
         setNonAppConfigTouched(false);
@@ -256,7 +368,122 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
         setLoading(false);
       }
     })();
-  }, [mode, stack]);
+  }, [mode, stack, loadEnvList, loadDotEnv]);
+
+  // ── Env files ─────────────────────────────────────────────────────────────
+
+  /**
+   * The files the Env Files tab offers: `.env`, those on the server, then those named by
+   * `env_file:` in the compose file being edited or added here, which do not exist yet.
+   */
+  const envFileEntries = useMemo((): EnvFileEntry[] => {
+    let refs = new Map<string, string[]>();
+    try { refs = envFileRefs(parseYaml(yamlContent)); } catch { /* YAML mid-edit: nothing named */ }
+    const existing = new Set(serverEnvFiles);
+    const entry = (name: string): EnvFileEntry => ({
+      name,
+      // Unknown when the folder could not be listed and the file has not been read yet.
+      exists: existing.has(name) ? true : envListError && !extraEnv[name] ? null : false,
+      services: refs.get(name) ?? [],
+      dirty: name === DEFAULT_ENV_FILE ? envTouched : extraEnv[name]?.touched ?? false,
+    });
+    const others = [...serverEnvFiles, ...refs.keys(), ...Object.keys(extraEnv), ...addedEnv].filter(n => n !== DEFAULT_ENV_FILE);
+    const sorted = sortEnvFiles(others);
+    return [
+      entry(DEFAULT_ENV_FILE),
+      ...sorted.filter(n => existing.has(n)).map(entry),
+      ...sorted.filter(n => !existing.has(n)).map(entry),
+    ];
+  }, [yamlContent, serverEnvFiles, extraEnv, addedEnv, envTouched, envListError]);
+  // The file picked, while it is still offered: one named only by an `env_file:` line that
+  // has since been deleted from the YAML falls back to .env rather than staying open unlisted.
+  const selectedEnv = envFileEntries.some(e => e.name === pickedEnv) ? pickedEnv : DEFAULT_ENV_FILE;
+
+  // An env file other than .env is read the first time it is opened, whether or not the
+  // listing showed it: the listing is a moment's view (or failed), and a file it did not
+  // show may exist. Until the read answers there is no editor, so an empty one is never
+  // offered, and saved, over a file that exists. Not after this dialog's own install: it
+  // wrote them from what is held here, and any other is new in the folder it made.
+  useEffect(() => {
+    if (mode !== "edit" || !stack) return;
+    const name = selectedEnv;
+    if (name === DEFAULT_ENV_FILE || extraEnv[name] || extraEnvErrors[name]) return;
+    let cancelled = false;
+    void (async () => {
+      let failure: string;
+      try {
+        const { data, error: err } = await api.api.compose.stacks({ name: stack.name }).envfiles({ file: name }).get();
+        if (cancelled) return;
+        const content = (data as { content?: string } | null)?.content;
+        if (content !== undefined) {
+          setServerEnvFiles(prev => (prev.includes(name) ? prev : [...prev, name]));
+          // An edit made while it loaded is kept: the file is set only if still unseen.
+          setExtraEnv(prev => (prev[name] ? prev : { ...prev, [name]: { content, touched: false } }));
+          setExtraEnvErrors(prev => without(prev, name));
+          return;
+        }
+        // Widened: the route's own type does not list the 404 it sets for a missing file.
+        const status: number | undefined = err?.status;
+        if (status === 404) {
+          // Known not to exist: an empty new file, written by a deploy once edited, or at
+          // once if it was added with "New file" (as in create mode).
+          const added = addedEnv.includes(name);
+          setExtraEnv(prev => (prev[name] ? prev : { ...prev, [name]: { content: "", touched: added } }));
+          if (added) setNonAppConfigTouched(true);
+          return;
+        }
+        failure = (err?.value as { error?: string } | null)?.error ?? `Could not read ${name}`;
+      } catch {
+        // The request or its body failed (network, a reply that is not JSON).
+        if (cancelled) return;
+        failure = `Could not read ${name}`;
+      }
+      setExtraEnvErrors(prev => ({ ...prev, [name]: failure }));
+    })();
+    return () => { cancelled = true; };
+  }, [mode, stack, selectedEnv, extraEnv, extraEnvErrors, addedEnv]);
+
+  /**
+   * Read the selected file again after a failure. For a file other than .env, clearing the
+   * error is what starts it.
+   */
+  const retryEnvRead = () => {
+    if (selectedEnv === DEFAULT_ENV_FILE) void loadDotEnv();
+    else setExtraEnvErrors(prev => without(prev, selectedEnv));
+  };
+
+  /** An edit in the Env Files tab, to whichever file is selected. */
+  const handleEnvChange = (v: string) => {
+    if (selectedEnv === DEFAULT_ENV_FILE) {
+      // No editor is shown for an unread .env; this only makes sure.
+      if (!envLoaded) return;
+      setEnvContent(v);
+      setEnvTouched(true);
+    } else {
+      const name = selectedEnv;
+      setExtraEnv(prev => ({ ...prev, [name]: { content: v, touched: true } }));
+    }
+    if (isEdit) setNonAppConfigTouched(true);
+  };
+
+  /**
+   * A file added with "New file": created empty by the next install or deploy. Editing a
+   * stack, it is read first all the same (see above), as it may exist unlisted: then it
+   * opens with its content rather than an empty file that would replace it.
+   */
+  const handleEnvAdd = (name: string) => {
+    setAddedEnv(prev => (prev.includes(name) ? prev : [...prev, name]));
+    if (mode !== "edit") {
+      setExtraEnv(prev => ({ ...prev, [name]: { content: "", touched: true } }));
+      if (isEdit) setNonAppConfigTouched(true);
+    }
+    setPickedEnv(name);
+  };
+
+  /** What the selected file's editor shows: null until a file of the stack being edited is read. */
+  const selectedEnvValue = selectedEnv === DEFAULT_ENV_FILE
+    ? (envLoaded ? envContent : null)
+    : extraEnv[selectedEnv]?.content ?? (mode === "edit" ? null : "");
 
   // ── Sync helpers ──────────────────────────────────────────────────────────
 
@@ -322,6 +549,7 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
 
   const handleAppConfigChange = (v: AppConfigState) => {
     setAppConfig(v);
+    setAppConfigTouched(true);
     if (!isEdit && !stackNameDirty) {
       setStackConfig(prev => ({ ...prev, name: toSlug(v.title) }));
     }
@@ -345,12 +573,17 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
     openMode:  appConfig.openMode  || undefined,
   });
 
-  /** Show a started job, or the job already working on this stack, or the refusal. */
-  const takeAnswer = (data: unknown, err: unknown) => {
+  /**
+   * Show a started job, or the job already working on this stack, or the refusal.
+   * `sentDraft` is the draft the request sent, and `envFiles` what it sent of the env files
+   * other than .env.
+   */
+  const takeAnswer = (data: unknown, err: unknown, sentDraft: string, envFiles: Record<string, string> | undefined) => {
     const answer = readStartAnswer(data, err);
     if (answer.job) {
       ownJobRef.current = answer.started ? answer.job.id : null;
-      sentDraftRef.current = answer.started ? draftRef.current : null;
+      sentDraftRef.current = answer.started ? sentDraft : null;
+      sentEnvFilesRef.current = answer.started ? envFiles ?? {} : null;
       setJobId(answer.job.id);
       setActiveTab("action-log");
     }
@@ -368,6 +601,20 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
       return;
     }
     if (job.status !== "done") return;
+    // The env files it wrote are on the server now. Their marks are cleared where the file
+    // still holds what was sent; one edited again while the job ran keeps its mark.
+    const sentEnv = sentEnvFilesRef.current;
+    if (sentEnv) {
+      setExtraEnv(prev => {
+        const next = { ...prev };
+        for (const [name, content] of Object.entries(sentEnv)) {
+          const f = next[name];
+          if (f?.touched && f.content === content) next[name] = { content, touched: false };
+        }
+        return next;
+      });
+      setServerEnvFiles(prev => [...new Set([...prev, ...Object.keys(sentEnv)])]);
+    }
     useToastStore.getState().push(isEdit ? "Stack updated and deployed" : "Stack installed", "success");
     onDone();
     if (draftRef.current !== sentDraftRef.current) {
@@ -421,13 +668,16 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
     setStarting(true);
     try {
       // One request: the server writes the compose file, .env and tile settings, then deploys.
+      const envFiles = touchedEnvFiles(extraEnv);
+      const sentDraft = draftOf(yaml);
       const { data, error: err } = await api.api.compose.stacks.post({
         name,
         content: yaml,
         env:     envContent.trim() ? envContent : undefined,
+        envFiles,
         meta:    appMeta(),
       });
-      takeAnswer(data, err);
+      takeAnswer(data, err, sentDraft, envFiles);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -468,13 +718,18 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
     if (yaml === null) return;
     setStarting(true);
     try {
+      // Only the files edited here; the others stay as they are on the server.
+      const envFiles = touchedEnvFiles(extraEnv);
+      const sentDraft = draftOf(yaml);
       const { data, error: err } = await api.api.compose.stacks({ name: target! }).file.put({
         content: yaml,
-        // Omitted keeps the stack's current .env on the server.
-        env:     envTouched ? envContent : undefined,
+        // Omitted keeps the stack's current .env on the server, as it must when it was
+        // never read here.
+        env:     envTouched && envLoaded ? envContent : undefined,
+        envFiles,
         meta:    appMeta(),
       });
-      takeAnswer(data, err);
+      takeAnswer(data, err, sentDraft, envFiles);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -491,7 +746,7 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
   const staticTabs: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
     { id: "app-config",   label: "App Config",   icon: <Wand2 size={12} /> },
     { id: "stack-config", label: "Stack Config", icon: <FileCode size={12} /> },
-    { id: "env-file",     label: "Env File",     icon: <FileText size={12} /> },
+    { id: "env-file",     label: "Env Files",    icon: <FileText size={12} /> },
     { id: "yaml",         label: "YAML",         icon: <FileCode size={12} /> },
   ];
 
@@ -668,9 +923,18 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
           {/* Env File */}
           {activeTab === "env-file" && (
             <div className="flex flex-col h-full">
-              <EnvFileTab
-                value={envContent}
-                onChange={v => { setEnvContent(v); setEnvTouched(true); if (isEdit) setNonAppConfigTouched(true); }}
+              <EnvFilesTab
+                files={envFileEntries}
+                selected={selectedEnv}
+                onSelect={setPickedEnv}
+                value={selectedEnvValue}
+                error={selectedEnv === DEFAULT_ENV_FILE ? envLoadError || undefined : extraEnvErrors[selectedEnv]}
+                onRetry={retryEnvRead}
+                listError={envListError || undefined}
+                onRetryList={() => void loadEnvList()}
+                onChange={handleEnvChange}
+                onAdd={handleEnvAdd}
+                onOpenFolder={mode === "edit" && envFolder ? openInFiles : undefined}
               />
             </div>
           )}
@@ -735,6 +999,16 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
       danger
       onConfirm={() => { setConfirmClose(false); onClose(); }}
       onCancel={() => setConfirmClose(false)}
+    />
+    <ConfirmDialog
+      open={confirmFiles}
+      title="Discard edits and open Files?"
+      message="Opening the stack folder in Files closes this editor. Its edits are not applied to the stack yet and are kept nowhere else, so they are discarded."
+      confirmLabel="Discard and open"
+      cancelLabel="Keep editing"
+      danger
+      onConfirm={() => { setConfirmFiles(false); goToFiles(); }}
+      onCancel={() => setConfirmFiles(false)}
     />
     </>
   );

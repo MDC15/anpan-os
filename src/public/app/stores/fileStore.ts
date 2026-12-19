@@ -16,6 +16,28 @@ function debounce<T extends unknown[]>(fn: (...args: T) => void, ms: number) {
 
 const SHOW_HIDDEN_KEY = "anpan.files.showHidden";
 
+/**
+ * The first load of Files while it runs (see `initialize`), with the folder last asked
+ * for that it has yet to show. Held here, not in the store: nothing renders from it.
+ */
+let firstLoad: { requested?: string } | null = null;
+
+/**
+ * The folder the user last went to whose listing has yet to answer, or null when none is
+ * on its way. Only a navigation sets it: a refresh after an upload, a rename and the like
+ * re-reads the folder it began in, and must never take over from a folder opened since.
+ * A listing is shown only when it is for this folder, or, with none on its way, for the
+ * folder already shown; any other answer is stale and dropped.
+ */
+let wantedPath: string | null = null;
+
+/**
+ * Listings still running, counted by folder. `loadingDir` stays on while the wanted (or
+ * shown) folder is still being listed, so a stale answer landing first cannot clear it,
+ * and the last answer always does, so it can never stay on.
+ */
+const dirRequestsInFlight = new Map<string, number>();
+
 /** Persisted dotfile preference. Defaults to hiding them, as every file manager does. */
 function readShowHidden(): boolean {
   try {
@@ -158,14 +180,17 @@ interface FileState {
   initialized: boolean;
 
   // ── Actions (setters) ─────────────────────────────────────────────────────
-  initialize:       () => void;
+  /** Load the first folder: `startPath` when given, else the configured or home folder. */
+  initialize:       (startPath?: string) => void;
   /**
-   * List `path` and show it. A navigation by default; `background` refreshes what is on screen
-   * without a loading state, and is dropped if the user has moved on by the time it returns.
+   * List a folder and show it. With `navigation`, the folder becomes the one the user is
+   * going to; without, it is a refresh, shown only while that folder is still the current
+   * one and no other is being opened. `background` makes a refresh quiet: no loading state,
+   * no error shown, and what is checked stays checked (a job finished; the user did nothing).
    * "superseded" when a newer navigation made this one moot: not a failure, so callers must
    * neither report it nor recover from it.
    */
-  loadDirContent:   (path: string, opts?: { background?: boolean }) => Promise<ListingResult>;
+  loadDirContent:   (path: string, opts?: { navigation?: boolean; background?: boolean }) => Promise<ListingResult>;
   navigateTo:       (path: string) => Promise<void>;
   goBack:           () => void;
   goForward:        () => void;
@@ -241,7 +266,12 @@ interface FileState {
   setPendingPath:       (path: string | null) => void;
 }
 
-/** How a directory listing ended: shown, failed (and reported), or overtaken by a newer one. */
+/**
+ * How a folder listing ended: shown, refused (the reason is in `navError`, unless it was a
+ * background refresh), or overtaken by a folder opened since and dropped. Overtaken is no
+ * failure: the folder opened later is the one shown, and nothing must fall back or warn on
+ * its behalf.
+ */
 export type ListingResult = "shown" | "failed" | "superseded";
 
 // ─── Upload state outside the store: an XHR is not state to render ────────────
@@ -258,7 +288,10 @@ function uploadFile(dir: string, file: File, onProgress: (loaded: number) => voi
   return uploadInChunks(base, file, onProgress, upload);
 }
 
-/** Keeps directory listings that return out of order from undoing a later navigation. */
+/**
+ * Counts navigations, so the first load can tell whether the user has gone somewhere since
+ * it began. Which answer is shown is `wantedPath`'s and `displayed`'s business.
+ */
 const listings = new ListingGate();
 
 // ─── Compress / extract jobs ──────────────────────────────────────────────────
@@ -392,10 +425,28 @@ export const useFileStore = create<FileState>((set, get) => ({
 
   // ── Init ─────────────────────────────────────────────────────────────────
 
-  initialize: () => {
-    if (get().initialized) return;
+  initialize: (startPath) => {
+    // A folder asked for by another page is the one shown, whether or not Files has been
+    // opened before. Passed in rather than navigated to after this returns: the first load
+    // below ends later, and its own navigation would land last and replace it.
+    if (get().initialized) {
+      if (!startPath) return;
+      // Asked for again while that first load still runs: going there now would be undone
+      // by it, so it is told instead, and goes there in place of (or after) its own choice.
+      if (firstLoad) firstLoad.requested = startPath;
+      else void get().navigateTo(startPath);
+      return;
+    }
     set({ initialized: true });
 
+    const load: { requested?: string } = { requested: startPath };
+    firstLoad = load;
+    /** The folder asked for and not yet shown, if any; taking it marks it shown. */
+    const takeRequested = (): string | undefined => {
+      const path = load.requested;
+      load.requested = undefined;
+      return path;
+    };
     const store = get();
     // Anything the user navigates to while this runs wins: the configured start folder and
     // the fallback home are only for a page nobody has moved on yet.
@@ -408,14 +459,16 @@ export const useFileStore = create<FileState>((set, get) => ({
         set({ homePath });
 
         await store.loadFileBrowserConfig();
+        const asked = takeRequested();
+        if (asked) return get().navigateTo(asked);
         const cfg = get().fileBrowserConfig;
         if (userMoved()) return;
 
         // Validate configured paths before navigating: attempt to list the directory; on
-        // failure fall back to homePath and warn the user. Overtaken by the user's own
-        // navigation, it is neither a failure nor a reason to go home: stop there.
+        // failure fall back to homePath and warn the user. Overtaken by a folder opened
+        // meanwhile, it is neither a failure nor a reason to go home: that folder stays.
         const tryNavigate = async (path: string, label: string): Promise<boolean> => {
-          const result = await get().loadDirContent(path);
+          const result = await get().loadDirContent(path, { navigation: true });
           if (result === "failed") {
             useToastStore.getState().push(`Configured ${label} "${path}" is inaccessible — returning to home`, "error");
           }
@@ -429,7 +482,17 @@ export const useFileStore = create<FileState>((set, get) => ({
         }
         return get().navigateTo(homePath);
       })
-      .catch(() => { if (!userMoved()) void get().navigateTo("/"); });
+      .catch(() => {
+        const asked = takeRequested();
+        if (asked) return get().navigateTo(asked);
+        if (!userMoved()) return get().navigateTo("/");
+      })
+      .finally(() => {
+        if (firstLoad === load) firstLoad = null;
+        // Asked for once this load had chosen where to go: shown after it, so it lands last.
+        const late = takeRequested();
+        if (late) void get().navigateTo(late);
+      });
 
     void get().loadShares();
     void get().checkSambaSetup();
@@ -440,15 +503,32 @@ export const useFileStore = create<FileState>((set, get) => ({
   loadDirContent: async (path, opts) => {
     const trimmed = normalizePath(path.trim());
     if (!trimmed) return "failed";
-    const background = opts?.background === true;
-    const token = background ? listings.refresh() : listings.navigate();
+    const navigation = opts?.navigation === true;
+    const background = !navigation && opts?.background === true;
+    if (navigation) {
+      wantedPath = trimmed;
+      listings.navigate();
+    }
+    /** The folder whose answer is shown now: the one being opened, else the one shown. */
+    const target = () => wantedPath ?? get().currentPath;
+    /**
+     * Whether this answer, success or error, is the one to show. Shown, it settles the
+     * navigation it answers, so later refreshes of that folder show again.
+     */
+    const owns = (): boolean => {
+      if (trimmed !== target()) return false;
+      if (wantedPath === trimmed) wantedPath = null;
+      return true;
+    };
     const startedAt = ++listingClock;
-    // A refresh is still for the folder on screen when it returns, and no navigation began.
-    const stillWanted = () => listings.current(token) && (!background || get().currentPath === trimmed);
-    if (!background) set({ loadingDir: true });
+    // A background refresh has no loading state, so it neither sets nor holds one.
+    if (!background) {
+      dirRequestsInFlight.set(trimmed, (dirRequestsInFlight.get(trimmed) ?? 0) + 1);
+      set({ loadingDir: true });
+    }
     try {
       const { data, error } = await api.api.files.list.get({ query: { path: trimmed } });
-      if (!stillWanted()) return "superseded";
+      if (!owns()) return "superseded";
       if (error) {
         if (background) return "failed";
         set({ navError: (error.value as { error?: string })?.error ?? `Cannot open "${trimmed}"` });
@@ -484,19 +564,24 @@ export const useFileStore = create<FileState>((set, get) => ({
       if ((jobEndedIn.get(trimmed) ?? 0) > startedAt) void get().loadDirContent(trimmed, { background: true });
       return "shown";
     } catch (e) {
-      if (!stillWanted()) return "superseded";
+      if (!owns()) return "superseded";
       if (!background) { set({ navError: String(e) }); catchUpOnScreen(); }
       return "failed";
     } finally {
-      // Only the latest navigation ends the loading state; an older one finishing late must
-      // not clear it while the newer is still on its way.
-      if (!background && listings.current(token)) set({ loadingDir: false });
+      if (!background) {
+        const left = (dirRequestsInFlight.get(trimmed) ?? 1) - 1;
+        if (left > 0) dirRequestsInFlight.set(trimmed, left);
+        else dirRequestsInFlight.delete(trimmed);
+        // The folder to show is still being listed: its own answer clears this.
+        if (!dirRequestsInFlight.has(target())) set({ loadingDir: false });
+      }
     }
   },
 
   navigateTo: async (path) => {
     const trimmed = normalizePath(path.trim());
-    if (await get().loadDirContent(trimmed) !== "shown") return;
+    // Overtaken, it is not where the user is: kept out of the history and the last path.
+    if (await get().loadDirContent(trimmed, { navigation: true }) !== "shown") return;
     set((state) => {
       const { stack, idx } = state.navHistory;
       if (stack[idx] === trimmed) return state;
@@ -511,7 +596,7 @@ export const useFileStore = create<FileState>((set, get) => ({
     if (navHistory.idx <= 0) return;
     const newIdx = navHistory.idx - 1;
     const target = navHistory.stack[newIdx];
-    if (target !== undefined) void loadDirContent(target);
+    if (target !== undefined) void loadDirContent(target, { navigation: true });
     set({ navHistory: { ...navHistory, idx: newIdx } });
   },
 
@@ -520,7 +605,7 @@ export const useFileStore = create<FileState>((set, get) => ({
     if (navHistory.idx >= navHistory.stack.length - 1) return;
     const newIdx = navHistory.idx + 1;
     const target = navHistory.stack[newIdx];
-    if (target !== undefined) void loadDirContent(target);
+    if (target !== undefined) void loadDirContent(target, { navigation: true });
     set({ navHistory: { ...navHistory, idx: newIdx } });
   },
 

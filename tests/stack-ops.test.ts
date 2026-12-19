@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { rm, stat, readdir } from "node:fs/promises";
 import { JobManager, processRunner, type JobContext, type JobSummary } from "../src/lib/jobs";
 import { runDeploy, checkInstall, checkRedeploy, runUpdate, runUpdateAll, runMigrate, runRepair, stackDir, ownerFor, type DeployRequest } from "../src/lib/stack-ops";
-import { mkdir, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, symlink, writeFile } from "node:fs/promises";
 import * as composeSource from "../src/lib/compose-source";
 import { StackStore } from "../src/stores/stack-store";
 import { UpdateCheckStore } from "../src/stores/update-check-store";
@@ -115,6 +115,17 @@ describe("install", () => {
     expect(ran).toEqual([`compose -p ${name} config --format json`, `compose -p ${name} up -d`]);
     // Every command names the stack's own file, so Compose cannot pick a compose.yaml beside it.
     expect(files).toEqual([join(stackDir(name), "docker-compose.yml"), join(stackDir(name), "docker-compose.yml")]);
+  });
+
+  test("other env files are written 0600 before docker compose up", async () => {
+    let atUp: { content: string; mode: number } | null = null;
+    onUp = async cwd => {
+      const path = join(cwd, "gopeed.env");
+      atUp = { content: await Bun.file(path).text(), mode: (await stat(path)).mode & 0o777 };
+    };
+    const { job } = await runJob(ctx => runDeploy(ctx, "install", { name, compose: COMPOSE, envFiles: { "gopeed.env": "TOKEN=1\n" } }));
+    expect(job.status).toBe("done");
+    expect(atUp!).toEqual({ content: "TOKEN=1\n", mode: 0o600 });
   });
 
   test("a port conflict stops before up and removes what the install wrote", async () => {
@@ -328,6 +339,105 @@ describe("redeploy", () => {
     const { job } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: "services:\n  web:\n    image: nginx\n" }));
     expect(job.status).toBe("done");
     expect(await Bun.file(join(stackDir(name), ".env")).text()).toBe("OLD=1\n");
+  });
+
+  test("other env files are written before Compose checks the file, and kept on success", async () => {
+    await Bun.write(join(stackDir(name), "oidc.env"), "OLD=1\n");
+    await chmod(join(stackDir(name), "oidc.env"), 0o640);
+    let atCheck: Record<string, string> = {};
+    spies.push(spyOn(processRunner, "capture").mockImplementation(async (argv, opts) => {
+      ran.push(record(argv));
+      atCheck = {
+        gopeed: await Bun.file(join(opts.cwd, "gopeed.env")).text(),
+        oidc: await Bun.file(join(opts.cwd, "oidc.env")).text(),
+      };
+      return { code: 0, stdout: JSON.stringify(resolved), stderr: "" };
+    }));
+    const envFiles = { "gopeed.env": "TOKEN=1\n", "oidc.env": "NEW=1\n" };
+    const { job, log } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: COMPOSE, envFiles }));
+    expect(job.status).toBe("done");
+    expect(atCheck).toEqual({ gopeed: "TOKEN=1\n", oidc: "NEW=1\n" });
+    expect(log).toContain("Wrote gopeed.env");
+    expect((await stat(join(stackDir(name), "gopeed.env"))).mode & 0o777).toBe(0o600);
+    expect((await stat(join(stackDir(name), "oidc.env"))).mode & 0o777).toBe(0o640);
+    // .env was not sent, so it is as it was.
+    expect(await Bun.file(join(stackDir(name), ".env")).text()).toStartWith("OLD=1\n");
+  });
+
+  test("when Compose rejects the file, other env files are put back, and new ones removed", async () => {
+    await Bun.write(join(stackDir(name), "oidc.env"), "OLD=1\n");
+    spies.push(spyOn(processRunner, "capture").mockResolvedValue({ code: 1, stdout: "", stderr: "env file missing" }));
+    const envFiles = { "gopeed.env": "TOKEN=1\n", "oidc.env": "NEW=1\n" };
+    const { job, log } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: COMPOSE, env: "NEW=1\n", envFiles }));
+    expect(job.status).toBe("failed");
+    expect(await Bun.file(join(stackDir(name), "oidc.env")).text()).toBe("OLD=1\n");
+    expect(await exists(join(stackDir(name), "gopeed.env"))).toBe(false);
+    expect(await Bun.file(join(stackDir(name), ".env")).text()).toBe("OLD=1\n");
+    expect(log.some(l => l.startsWith("Restored the previous compose and env files"))).toBe(true);
+  });
+
+  test("a file that cannot be put back does not stop the others being restored", async () => {
+    await Bun.write(join(stackDir(name), "oidc.env"), "OLD=1\n");
+    await Bun.write(join(stackDir(name), "admin.env"), "OLD=1\n");
+    // While Compose checks, oidc.env becomes a folder, which a restore refuses to write over.
+    spies.push(spyOn(processRunner, "capture").mockImplementation(async (_argv, opts) => {
+      await rm(join(opts.cwd, "oidc.env"));
+      await mkdir(join(opts.cwd, "oidc.env"));
+      return { code: 1, stdout: "", stderr: "env file missing" };
+    }));
+    const envFiles = { "gopeed.env": "TOKEN=1\n", "oidc.env": "NEW=1\n", "admin.env": "NEW=1\n" };
+    const { job, log } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: COMPOSE, env: "NEW=1\n", envFiles }));
+
+    expect(job.status).toBe("failed");
+    expect(job.error).toContain("Docker Compose rejected the file");
+    // Everything else is as it was: the new file removed, the rest put back.
+    expect(await exists(join(stackDir(name), "gopeed.env"))).toBe(false);
+    expect(await Bun.file(join(stackDir(name), "docker-compose.yml")).text()).toBe("services:\n  old:\n    image: old\n");
+    expect(await Bun.file(join(stackDir(name), ".env")).text()).toBe("OLD=1\n");
+    expect(await Bun.file(join(stackDir(name), "admin.env")).text()).toBe("OLD=1\n");
+    // And the one that could not be is named in the log.
+    expect(log).toContain("Could not put back every file as it was; check these by hand:");
+    expect(log.some(l => l.includes("oidc.env:") && l.includes("not a regular file"))).toBe(true);
+    expect(log.some(l => l.startsWith("Restored the previous"))).toBe(false);
+  });
+
+  test("an env file that is a link is refused, and nothing is written through it", async () => {
+    const target = join(stackDir(name), "..", "ops-redeploy-target.env");
+    await Bun.write(target, "KEEP=1\n");
+    await symlink(target, join(stackDir(name), "linked.env"));
+    try {
+      const { job } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: COMPOSE, envFiles: { "linked.env": "PWNED=1\n" } }));
+      expect(job.status).toBe("failed");
+      expect(job.error).toContain("linked.env is a link");
+      expect(await Bun.file(target).text()).toBe("KEEP=1\n");
+      expect(ran.some(c => c.includes(" up"))).toBe(false);
+    } finally {
+      await rm(target, { force: true });
+    }
+  });
+
+  test("a .env that is a link still deploys while unchanged, but is not written through", async () => {
+    const target = join(stackDir(name), "..", "ops-redeploy-dotenv.env");
+    await Bun.write(target, "LINKED=1\n");
+    await rm(join(stackDir(name), ".env"));
+    await symlink(target, join(stackDir(name), ".env"));
+    try {
+      const plain = "services:\n  web:\n    image: nginx\n";
+      expect((await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: plain }))).job.status).toBe("done");
+      const { job } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: plain, env: "PWNED=1\n" }));
+      expect(job.status).toBe("failed");
+      expect(await Bun.file(target).text()).toBe("LINKED=1\n");
+    } finally {
+      await rm(target, { force: true });
+    }
+  });
+
+  test("checkRedeploy refuses env file names that are not plain *.env, and .env among them", async () => {
+    for (const bad of ["../x.env", "a/b.env", "x.txt", ".env"]) {
+      const envFiles: Record<string, string> = { [bad]: "" };
+      expect((await checkRedeploy({ name, compose: COMPOSE, envFiles }))?.status).toBe(422);
+    }
+    expect(await checkRedeploy({ name, compose: COMPOSE, envFiles: { "gopeed.env": "" } })).toBeNull();
   });
 
   test("checkRedeploy refuses a stack anpan-os has no file for", async () => {

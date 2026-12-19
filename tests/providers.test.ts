@@ -448,6 +448,8 @@ describe("needsDocker — which compose routes require the daemon", () => {
       "/api/compose/stacks/plex/file",
       "/api/compose/stacks/plex/compose-source",
       "/api/compose/stacks/plex/envfile",
+      "/api/compose/stacks/plex/envfiles",
+      "/api/compose/stacks/plex/envfiles/gopeed.env",
     ]) {
       expect(needsDocker("GET", path)).toBe(false);
     }
@@ -478,6 +480,11 @@ describe("needsDocker — which compose routes require the daemon", () => {
   test("writing an env file touches no container", () => {
     expect(needsDocker("PUT", "/api/compose/stacks/plex/envfile")).toBe(false);
     expect(needsDocker("GET", "/api/compose/stacks/plex/envfile")).toBe(false);
+    expect(needsDocker("PUT", "/api/compose/stacks/plex/envfiles/gopeed.env")).toBe(false);
+    expect(needsDocker("GET", "/api/compose/stacks/plex/envfiles/gopeed.env")).toBe(false);
+    // Only one name below envfiles, and only GET and PUT.
+    expect(needsDocker("GET", "/api/compose/stacks/plex/envfiles/a/b.env")).toBe(true);
+    expect(needsDocker("DELETE", "/api/compose/stacks/plex/envfiles/gopeed.env")).toBe(true);
   });
 
   test("a stack named after an exempt endpoint does not slip past the guard", () => {
