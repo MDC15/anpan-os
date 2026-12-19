@@ -281,16 +281,23 @@ function showArchiveJob(data: unknown, error: unknown, dest: string): void {
   const job = answer.job;
   archiveJobDirs.set(job.id, dest);
   useFileStore.setState({ archiveJob: { id: job.id, title: job.title } });
-  unwatchArchiveJobs ??= useJobsStore.subscribe(({ jobs }) => {
-    for (const [id, dir] of archiveJobDirs) {
-      const status = jobs[id]?.status;
-      if (!status || status === "running") continue;
-      archiveJobDirs.delete(id);
-      const files = useFileStore.getState();
-      if (files.currentPath === dir) void files.loadDirContent(dir, { background: true });
-    }
-    if (archiveJobDirs.size === 0) { unwatchArchiveJobs?.(); unwatchArchiveJobs = null; }
-  });
+  unwatchArchiveJobs ??= useJobsStore.subscribe(({ jobs }) => settleArchiveJobs(jobs));
+  // A subscription hears only later changes. A small job can finish, and its end reach the
+  // jobs store over the live stream, before the request that started it has answered; that
+  // end was the only notification, so the state as it is now is checked once here.
+  settleArchiveJobs(useJobsStore.getState().jobs);
+}
+
+/** Reload the folder of each tracked job that has ended, if it is still the one on screen. */
+function settleArchiveJobs(jobs: ReturnType<typeof useJobsStore.getState>["jobs"]): void {
+  for (const [id, dir] of archiveJobDirs) {
+    const status = jobs[id]?.status;
+    if (!status || status === "running") continue;
+    archiveJobDirs.delete(id);
+    const files = useFileStore.getState();
+    if (files.currentPath === dir) void files.loadDirContent(dir, { background: true });
+  }
+  if (archiveJobDirs.size === 0) { unwatchArchiveJobs?.(); unwatchArchiveJobs = null; }
 }
 
 export const useFileStore = create<FileState>((set, get) => ({
