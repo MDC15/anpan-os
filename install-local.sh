@@ -311,16 +311,16 @@ if [ "$SKIP_BUILD" -eq 1 ]; then
 else
   command -v bun >/dev/null || die "bun not found in PATH."
 
+  # build.ts compiles ahead of time and trims, both Bun 1.5 build options. An older Bun
+  # ignores options it does not know, so it would not fail: it would quietly build the old,
+  # larger, slower binary. Checked for the whole build, not just the type check.
+  MIN_BUN="1.5.0"
+  BUN_VERSION="$(bun --version 2>/dev/null)"
+  BUN_VERSION="${BUN_VERSION%%[-+]*}"   # 1.5.0-canary.1+abc -> 1.5.0
+  version_ge "$BUN_VERSION" "$MIN_BUN" \
+    || die "Building anpan-os needs Bun >= ${MIN_BUN} (found ${BUN_VERSION:-unknown}). Run \`bun upgrade\`."
+
   if [ "$TYPECHECK" -eq 1 ]; then
-    # `bun run typecheck` is `bun check`, which first shipped in Bun 1.4.3. An older Bun
-    # fails it with `Script not found "check"`, which the die() below would report as
-    # "Type check failed. Fix errors" -- sending the user after type errors that do not
-    # exist. Checked here rather than for the whole build: --no-typecheck needs no `check`.
-    MIN_BUN_FOR_CHECK="1.4.3"
-    BUN_VERSION="$(bun --version 2>/dev/null)"
-    BUN_VERSION="${BUN_VERSION%%[-+]*}"   # 1.4.3-canary.1+abc -> 1.4.3
-    version_ge "$BUN_VERSION" "$MIN_BUN_FOR_CHECK" \
-      || die "The type check needs Bun >= ${MIN_BUN_FOR_CHECK} (found ${BUN_VERSION:-unknown}). Run \`bun upgrade\`, or rerun with --no-typecheck."
 
     info "Type checking..."
     ( cd "$REPO_DIR" && bun run typecheck ) || die "Type check failed. Fix errors or rerun with --no-typecheck."
