@@ -448,6 +448,7 @@ describe("needsDocker — which compose routes require the daemon", () => {
       "/api/compose/stacks/plex/file",
       "/api/compose/stacks/plex/compose-source",
       "/api/compose/stacks/plex/envfile",
+      "/api/compose/stacks/plex/envfiles",
     ]) {
       expect(needsDocker("GET", path)).toBe(false);
     }
