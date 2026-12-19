@@ -409,4 +409,32 @@ describe("routes", () => {
     }
     expect(await readdir(dir)).toEqual(["docker-compose.yml"]);
   });
+
+  test("a deploy with env file names that differ only in case is refused before any job", async () => {
+    await writeFile(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
+    const available = spyOn(commands, "isAvailable").mockResolvedValue(true);
+    try {
+      const envFiles = { "app.env": "A=1\n", "APP.env": "A=2\n" };
+      const res = await call("PUT", `${base}/file`, { content: "services:\n  web:\n    image: nginx\n", envFiles });
+      expect(res.status).toBe(422);
+      expect(res.body.error).toContain("differ only in case");
+      expect(res.body.job).toBeUndefined();
+    } finally {
+      available.mockRestore();
+    }
+    expect(await readdir(dir)).toEqual(["docker-compose.yml"]);
+  });
+
+  test("a stack named in another case than its folder is 404, for reading and writing", async () => {
+    // A job holds the stack by name as given, so `ENVF-STACK` must not reach the folder
+    // `envf-stack`, as it would on a case-insensitive filesystem.
+    await writeFile(join(dir, DEFAULT_ENV_FILE), "A=1\n");
+    const other = `/api/compose/stacks/${STACK.toUpperCase()}`;
+    expect((await call("GET", `${other}/envfile`)).status).toBe(404);
+    expect((await call("GET", `${other}/envfiles/.env`)).status).toBe(404);
+    expect((await call("PUT", `${other}/envfile`, { content: "A=2\n" })).status).toBe(404);
+    expect((await call("PUT", `${other}/envfiles/x.env`, { content: "X=1\n" })).status).toBe(404);
+    expect(await readdir(dir)).toEqual([DEFAULT_ENV_FILE]);
+    expect(await Bun.file(join(dir, DEFAULT_ENV_FILE)).text()).toBe("A=1\n");
+  });
 });

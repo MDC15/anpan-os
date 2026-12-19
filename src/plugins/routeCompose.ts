@@ -1,6 +1,6 @@
 import { Elysia, t, sse } from "elysia";
 import { join, resolve } from "node:path";
-import { stat } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import { authGuard } from "./authGuard";
 import { config } from "../config";
 import { bins, commands } from "../lib/commands";
@@ -58,8 +58,23 @@ function envFileRefusal(set: { status?: number | string }, err: unknown): { erro
   return { error: err.message };
 }
 
+/**
+ * Whether `stack` has a folder in the compose folder under exactly that spelling.
+ *
+ * On a case-insensitive filesystem (macOS) `App` opens the folder `app`, but jobs hold the
+ * stack by name as given: a write through `App` would not see a deploy running as `app`.
+ * Only an entry listed with the very same name counts, so the two can never part.
+ */
+async function hasStackFolder(stack: string): Promise<boolean> {
+  const names = await readdir(config.composeFolder).catch(() => [] as string[]);
+  if (!names.includes(stack)) return false;
+  return stat(join(config.composeFolder, stack)).then(s => s.isDirectory(), () => false);
+}
+
 /** The env file `file` of `stack`, for the read routes: 404 when there is none. */
 async function readStackEnvFile(set: { status?: number | string }, stack: string, file: string): Promise<{ content: string } | { error: string }> {
+  // Read as written: a stack is named by its folder's exact spelling (see hasStackFolder).
+  if (!(await hasStackFolder(stack))) { set.status = 404; return { error: "not found" }; }
   try {
     const content = await readEnvFile(join(config.composeFolder, stack), file);
     if (content === null) { set.status = 404; return { error: "not found" }; }
@@ -81,9 +96,10 @@ async function writeStackEnvFile(
   set: { status?: number | string }, stack: string, file: string, content: string,
 ): Promise<{ ok: true } | { error: string; job?: JobSummary }> {
   const dir = join(config.composeFolder, stack);
-  // Written only into a stack folder that exists: creating one here would make a
-  // half-stack whose name an install then refuses as taken.
-  if (!(await stat(dir).then(s => s.isDirectory(), () => false))) {
+  // Written only into a stack folder that exists, under this exact spelling: creating one
+  // here would make a half-stack whose name an install then refuses as taken, and another
+  // spelling of an existing one would slip past the hold of a job on it (see hasStackFolder).
+  if (!(await hasStackFolder(stack))) {
     set.status = 404;
     return { error: `Stack "${stack}" has no folder in the compose folder` };
   }

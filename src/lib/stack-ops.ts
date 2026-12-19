@@ -166,6 +166,16 @@ export function checkEnvFileNames(req: DeployRequest): Refusal | null {
   if (bad !== undefined) {
     return { status: 422, error: `"${bad}" is not an env file name: use a plain name ending in .env (letters, digits, ".", "_", "-")` };
   }
+  // On a case-insensitive filesystem (macOS) `app.env` and `APP.env` are one file, and
+  // which content it ends up with would again depend on the write order.
+  const seen = new Map<string, string>();
+  for (const name of names) {
+    const other = seen.get(name.toLowerCase());
+    if (other !== undefined) {
+      return { status: 422, error: `"${other}" and "${name}" differ only in case, which some filesystems treat as one file: send one of them` };
+    }
+    seen.set(name.toLowerCase(), name);
+  }
   return null;
 }
 

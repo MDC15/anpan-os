@@ -224,13 +224,15 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
   // while a job runs, so a draft changed since then holds work the job did not apply, and
   // the job's end must not close the dialog over it. The sent draft is taken when the
   // request is made, from the YAML it sends: read once the answer is back, it would count
-  // an edit made while the request was under way as sent.
+  // an edit made while the request was under way as sent. `.env` counts only once edited:
+  // read late (a retry after a failed read, while a job sent without it runs), it is no
+  // work of the user's, and must not keep the dialog open as unsent.
   const draftOf = (yaml: string) =>
-    JSON.stringify([yaml, envContent, touchedEnvFiles(extraEnv), serviceNames, serviceForms, stackConfig, appConfig]);
+    JSON.stringify([yaml, envTouched ? envContent : null, touchedEnvFiles(extraEnv), serviceNames, serviceForms, stackConfig, appConfig]);
   const draft = useMemo(
     () => draftOf(yamlContent),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [yamlContent, envContent, extraEnv, serviceNames, serviceForms, stackConfig, appConfig],
+    [yamlContent, envContent, envTouched, extraEnv, serviceNames, serviceForms, stackConfig, appConfig],
   );
   const draftRef = useRef(draft);
   draftRef.current = draft;

@@ -21,6 +21,19 @@ const SHOW_HIDDEN_KEY = "anpan.files.showHidden";
  */
 let firstLoad: { requested?: string } | null = null;
 
+/**
+ * Numbers each folder listing as it starts. A listing that answers after a later one has
+ * started is stale: shown, it would replace the newer folder, so the latest started wins.
+ */
+let dirRequestSeq = 0;
+
+/**
+ * How a folder listing ended: shown, refused (the reason is in `navError`), or overtaken
+ * by a later listing and dropped. Overtaken is no failure: the folder asked for later is
+ * the one shown, and nothing must fall back or warn on its behalf.
+ */
+export type DirLoadResult = "loaded" | "failed" | "superseded";
+
 /** Persisted dotfile preference. Defaults to hiding them, as every file manager does. */
 function readShowHidden(): boolean {
   try {
@@ -166,7 +179,7 @@ interface FileState {
   // ── Actions (setters) ─────────────────────────────────────────────────────
   /** Load the first folder: `startPath` when given, else the configured or home folder. */
   initialize:       (startPath?: string) => void;
-  loadDirContent:   (path: string) => Promise<boolean>;
+  loadDirContent:   (path: string) => Promise<DirLoadResult>;
   navigateTo:       (path: string) => Promise<void>;
   goBack:           () => void;
   goForward:        () => void;
@@ -354,12 +367,14 @@ export const useFileStore = create<FileState>((set, get) => ({
 
         // Validate configured paths before navigating: attempt to list the
         // directory; on failure fall back to homePath and warn the user.
+        // Overtaken by a folder opened meanwhile counts as done: that folder stays, with
+        // no warning and no fall back to home over it.
         const tryNavigate = async (path: string, label: string): Promise<boolean> => {
-          const ok = await get().loadDirContent(path);
-          if (!ok) {
+          const result = await get().loadDirContent(path);
+          if (result === "failed") {
             useToastStore.getState().push(`Configured ${label} "${path}" is inaccessible — returning to home`, "error");
           }
-          return ok;
+          return result !== "failed";
         };
 
         if (cfg.persistLastPath && cfg.lastPath) {
@@ -385,13 +400,16 @@ export const useFileStore = create<FileState>((set, get) => ({
 
   loadDirContent: async (path) => {
     const trimmed = normalizePath(path.trim());
-    if (!trimmed) return false;
+    if (!trimmed) return "failed";
+    const seq = ++dirRequestSeq;
     set({ loadingDir: true });
     try {
       const { data, error } = await api.api.files.list.get({ query: { path: trimmed } });
+      // A later listing has started: this one's answer, success or error, is not shown.
+      if (seq !== dirRequestSeq) return "superseded";
       if (error) {
         set({ navError: (error.value as { error?: string })?.error ?? `Cannot open "${trimmed}"` });
-        return false;
+        return "failed";
       }
       const data2 = data as unknown as FileEntry[];
       data2.sort((a, b) => {
@@ -407,19 +425,21 @@ export const useFileStore = create<FileState>((set, get) => ({
         selectedPaths: new Set(),
         ...(samePath ? {} : { filterQuery: "" }),
       });
-      return true;
+      return "loaded";
     } catch (e) {
+      if (seq !== dirRequestSeq) return "superseded";
       set({ navError: String(e) });
-      return false;
+      return "failed";
     } finally {
-      set({ loadingDir: false });
+      // The latest listing still runs while a stale one ends: it clears this itself.
+      if (seq === dirRequestSeq) set({ loadingDir: false });
     }
   },
 
   navigateTo: async (path) => {
     const trimmed = normalizePath(path.trim());
-    const ok = await get().loadDirContent(trimmed);
-    if (!ok) return;
+    // Overtaken, it is not where the user is: kept out of the history and the last path.
+    if (await get().loadDirContent(trimmed) !== "loaded") return;
     set((state) => {
       const { stack, idx } = state.navHistory;
       if (stack[idx] === trimmed) return state;
