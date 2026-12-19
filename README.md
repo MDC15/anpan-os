@@ -429,6 +429,7 @@ port = 3000
 bind = "local"   # "local" = 127.0.0.1 | "public" = 0.0.0.0
 # tls_cert = "/path/to/cert.pem"
 # tls_key  = "/path/to/key.pem"
+# http2 = false   # also serve HTTP/2; needs tls_cert / tls_key (see below)
 
 [compose]
 # folder = "/custom/path/composes"   # defaults to /var/lib/anpan-os/composes
@@ -452,6 +453,8 @@ root = "/"   # root path the file manager can browse
 ```
 
 All runtime data (config, database, compose files) lives under `/var/lib/anpan-os/` by default — easy to back up or relocate.
+
+**HTTP/2.** `http2 = true` under `[server]` serves HTTP/2 alongside HTTP/1.1 on the same port, when TLS is on; without TLS it is ignored, with a warning at start. Over HTTP/1.1 a browser opens at most six connections to a site, and the dashboard keeps several live streams open (jobs, update checks, installs), so with a few tabs open other requests can sit waiting; HTTP/2 carries everything on one connection. It is off by default while Bun calls it experimental. Bun serves no WebSockets over HTTP/2, so the terminal relies on the browser opening an HTTP/1.1 connection for it, which Chrome does. Behind a reverse proxy this setting does not matter: turn on HTTP/2 in the proxy instead (in Nginx Proxy Manager, "HTTP/2 Support" in the proxy host's SSL tab), which keeps talking HTTP/1.1 to anpan-os.
 
 ---
 
