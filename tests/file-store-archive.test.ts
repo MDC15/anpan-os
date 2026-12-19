@@ -37,6 +37,7 @@ beforeAll(() => {
     if (url.pathname === "/api/files/list") {
       const path = url.searchParams.get("path") ?? "/";
       listCount.set(path, (listCount.get(path) ?? 0) + 1);
+      if (!contents.has(path)) return Response.json({ error: "No such folder" }, { status: 404 });
       const snapshot = [...(contents.get(path) ?? [])];   // the folder as it is when read
       const gate = gates.get(path);
       gates.delete(path);
@@ -112,8 +113,28 @@ test("a refresh that answers after the job's own refresh does not hide the outpu
   finish();
   expect(await waitFor(() => names().includes("photos-job-2"), 1000)).toBe(true);
 
+  // The late answer must not replace the newer listing, not even for a moment.
   release();
   await refresh;
-  await waitFor(() => false, 200);   // room for any refresh that follows
   expect(names()).toContain("photos-job-2");
+});
+
+test("a navigation that fails does not leave the folder on screen without a job's output", async () => {
+  const { useFileStore, names } = await stores();
+  contents.set("/d", [entry("/d", "old.txt")]);
+  await useFileStore.getState().navigateTo("/d");
+  const finish = await startExtract("job-3", "/d");
+
+  // The job ends and its refresh of /d sets off, held; then the user tries to open a folder
+  // that cannot be opened. That navigation drops the job's refresh, and fails.
+  const before = listCount.get("/d") ?? 0;
+  const release = holdNext("/d");
+  finish();
+  expect(await waitFor(() => listCount.get("/d") === before + 1, 1000)).toBe(true);
+  const failed = await useFileStore.getState().loadDirContent("/missing");
+  expect(failed).toBe("failed");
+  release();
+
+  expect(useFileStore.getState().currentPath).toBe("/d");
+  expect(await waitFor(() => names().includes("photos-job-3"), 1000)).toBe(true);
 });

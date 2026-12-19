@@ -277,6 +277,21 @@ let listingClock = 0;
  * still be on their way. One entry per folder a job wrote into, so it stays small.
  */
 const jobEndedIn = new Map<string, number>();
+/** The listing on screen: its folder, and when that listing set off (on {@link listingClock}). */
+let displayed = { path: "", startedAt: 0 };
+
+/**
+ * After a navigation that failed, the folder on screen stays. A refresh a job's end started
+ * for it may have been dropped because that navigation began, so if a job wrote here after
+ * the listing on screen set off, read it again. Background, so it yields to any later move.
+ */
+function catchUpOnScreen(): void {
+  const files = useFileStore.getState();
+  const here = files.currentPath;
+  if (displayed.path === here && (jobEndedIn.get(here) ?? 0) > displayed.startedAt) {
+    void files.loadDirContent(here, { background: true });
+  }
+}
 
 /**
  * Show a started compress or extract job, and reload its folder when it ends, if that folder
@@ -437,8 +452,12 @@ export const useFileStore = create<FileState>((set, get) => ({
       if (error) {
         if (background) return "failed";
         set({ navError: (error.value as { error?: string })?.error ?? `Cannot open "${trimmed}"` });
+        catchUpOnScreen();
         return "failed";
       }
+      // A newer listing of this same folder is already on screen (a job's refresh that
+      // answered first): this older answer read the folder earlier and must not replace it.
+      if (displayed.path === trimmed && displayed.startedAt > startedAt) return "shown";
       const data2 = data as unknown as FileEntry[];
       data2.sort((a, b) => {
         if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
@@ -459,13 +478,14 @@ export const useFileStore = create<FileState>((set, get) => ({
         selectedPaths,
         ...(samePath ? {} : { filterQuery: "" }),
       });
+      displayed = { path: trimmed, startedAt };
       // A job that wrote here ended after this listing set off: read the folder once more.
       // The refresh is dropped like any other if the user has moved on by the time it returns.
       if ((jobEndedIn.get(trimmed) ?? 0) > startedAt) void get().loadDirContent(trimmed, { background: true });
       return "shown";
     } catch (e) {
       if (!stillWanted()) return "superseded";
-      if (!background) set({ navError: String(e) });
+      if (!background) { set({ navError: String(e) }); catchUpOnScreen(); }
       return "failed";
     } finally {
       // Only the latest navigation ends the loading state; an older one finishing late must
