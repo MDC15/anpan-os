@@ -10,12 +10,14 @@ import type { InstallMeta } from "../../stores/appStoreStore";
 import { JobView } from "../../components/JobView";
 import type { Stack } from "./types";
 import { AppConfigTab }   from "./guided/AppConfigTab";
-import { EnvFileTab }     from "./guided/EnvFileTab";
+import { EnvFilesTab, type EnvFileEntry } from "./guided/EnvFilesTab";
 import { ServiceTab }     from "./guided/ServiceTab";
 import { StackConfigTab } from "./guided/StackConfigTab";
 import { parseComposeDoc, parseService, parseStackConfig } from "./guided/composeUtils";
 import { applyFormChanges, type FormSnapshot } from "./guided/composePatch";
 import type { AppConfigState, OpenMode, ServiceForm, StackConfig } from "./guided/types";
+import { parse as parseYaml } from "yaml";
+import { DEFAULT_ENV_FILE, envFileRefs, sortEnvFiles } from "../../../../constants/env-file";
 
 /** What Docker Compose accepts as a project name; the server applies the same rule. */
 const NAME_RE = /^[a-z0-9][a-z0-9_-]*$/;
@@ -89,6 +91,12 @@ function initAppConfig(stack: Stack | null, initial?: InstallMeta): AppConfigSta
   };
 }
 
+/** The env files other than .env edited in the dialog, as a deploy sends them; undefined for none. */
+function touchedEnvFiles(files: Record<string, { content: string; touched: boolean }>): Record<string, string> | undefined {
+  const touched = Object.entries(files).filter(([, f]) => f.touched);
+  return touched.length > 0 ? Object.fromEntries(touched.map(([name, f]) => [name, f.content])) : undefined;
+}
+
 type TabId = "app-config" | "stack-config" | "env-file" | "yaml" | "action-log" | "install-log" | string;
 
 // ─── Outer wrapper ────────────────────────────────────────────────────────────
@@ -159,6 +167,12 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
   const [yamlContent,          setYamlContent]          = useState(startYaml);
   const [envContent,           setEnvContent]           = useState("");
   const [envTouched,           setEnvTouched]           = useState(false);
+  // Env files other than .env. `extraEnv` holds those loaded or edited here, `touched`
+  // marking the ones a deploy must write; `serverEnvFiles` those that exist on the server.
+  const [extraEnv,             setExtraEnv]             = useState<Record<string, { content: string; touched: boolean }>>({});
+  const [extraEnvErrors,       setExtraEnvErrors]       = useState<Record<string, string>>({});
+  const [serverEnvFiles,       setServerEnvFiles]       = useState<string[]>([]);
+  const [pickedEnv,            setPickedEnv]            = useState(DEFAULT_ENV_FILE);
   const [serviceNames,         setServiceNames]         = useState<string[]>(init.serviceNames);
   const [serviceForms,         setServiceForms]         = useState<Record<string, ServiceForm>>(init.serviceForms);
   const [stackConfig,          setStackConfig]          = useState<StackConfig>(init.stackConfig);
@@ -187,8 +201,8 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
   // the job's end must not close the dialog over it. A ref, so `takeAnswer` (run from the
   // render that started the request) reads the draft as it was sent, syncYaml included.
   const draft = useMemo(
-    () => JSON.stringify([yamlContent, envContent, serviceNames, serviceForms, stackConfig, appConfig]),
-    [yamlContent, envContent, serviceNames, serviceForms, stackConfig, appConfig],
+    () => JSON.stringify([yamlContent, envContent, touchedEnvFiles(extraEnv), serviceNames, serviceForms, stackConfig, appConfig]),
+    [yamlContent, envContent, extraEnv, serviceNames, serviceForms, stackConfig, appConfig],
   );
   const draftRef = useRef(draft);
   draftRef.current = draft;
@@ -248,6 +262,11 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
         const envData = envRes.data as { content?: string } | null;
         if (envData?.content !== undefined) setEnvContent(envData.content);
 
+        // The other env files are only listed here; each is read when it is first opened.
+        const listRes  = await api.api.compose.stacks({ name: stack.name }).envfiles.get();
+        const listData = listRes.data as { files?: string[] } | null;
+        setServerEnvFiles(listData?.files ?? []);
+
         // Reset dirty flag — nothing has changed yet
         setNonAppConfigTouched(false);
       } catch (e) {
@@ -257,6 +276,79 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
       }
     })();
   }, [mode, stack]);
+
+  // ── Env files ─────────────────────────────────────────────────────────────
+
+  /**
+   * The files the Env Files tab offers: `.env`, those on the server, then those named by
+   * `env_file:` in the compose file being edited or added here, which do not exist yet.
+   */
+  const envFileEntries = useMemo((): EnvFileEntry[] => {
+    let refs = new Map<string, string[]>();
+    try { refs = envFileRefs(parseYaml(yamlContent)); } catch { /* YAML mid-edit: nothing named */ }
+    const existing = new Set(serverEnvFiles);
+    const entry = (name: string): EnvFileEntry => ({
+      name,
+      exists: existing.has(name),
+      services: refs.get(name) ?? [],
+      dirty: name === DEFAULT_ENV_FILE ? envTouched : extraEnv[name]?.touched ?? false,
+    });
+    const others = [...serverEnvFiles, ...refs.keys(), ...Object.keys(extraEnv)].filter(n => n !== DEFAULT_ENV_FILE);
+    const sorted = sortEnvFiles(others);
+    return [
+      entry(DEFAULT_ENV_FILE),
+      ...sorted.filter(n => existing.has(n)).map(entry),
+      ...sorted.filter(n => !existing.has(n)).map(entry),
+    ];
+  }, [yamlContent, serverEnvFiles, extraEnv, envTouched]);
+  // The file picked, while it is still offered: one named only by an `env_file:` line that
+  // has since been deleted from the YAML falls back to .env rather than staying open unlisted.
+  const selectedEnv = envFileEntries.some(e => e.name === pickedEnv) ? pickedEnv : DEFAULT_ENV_FILE;
+
+  // An existing env file other than .env is read the first time it is opened. Not after
+  // this dialog's own install: it wrote them from what is held here.
+  useEffect(() => {
+    if (mode !== "edit" || !stack) return;
+    const name = selectedEnv;
+    if (name === DEFAULT_ENV_FILE || extraEnv[name] || extraEnvErrors[name] || !serverEnvFiles.includes(name)) return;
+    let cancelled = false;
+    void (async () => {
+      const { data, error: err } = await api.api.compose.stacks({ name: stack.name }).envfile.get({ query: { file: name } });
+      if (cancelled) return;
+      const content = (data as { content?: string } | null)?.content;
+      if (content !== undefined) {
+        // An edit made while it loaded is kept: the file is set only if still unseen.
+        setExtraEnv(prev => (prev[name] ? prev : { ...prev, [name]: { content, touched: false } }));
+      } else {
+        setExtraEnvErrors(prev => ({ ...prev, [name]: (err?.value as { error?: string } | null)?.error ?? `Could not read ${name}` }));
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [mode, stack, selectedEnv, extraEnv, extraEnvErrors, serverEnvFiles]);
+
+  /** An edit in the Env Files tab, to whichever file is selected. */
+  const handleEnvChange = (v: string) => {
+    if (selectedEnv === DEFAULT_ENV_FILE) {
+      setEnvContent(v);
+      setEnvTouched(true);
+    } else {
+      const name = selectedEnv;
+      setExtraEnv(prev => ({ ...prev, [name]: { content: v, touched: true } }));
+    }
+    if (isEdit) setNonAppConfigTouched(true);
+  };
+
+  /** A file added with "New file": created empty by the next install or deploy. */
+  const handleEnvAdd = (name: string) => {
+    setExtraEnv(prev => ({ ...prev, [name]: { content: "", touched: true } }));
+    setPickedEnv(name);
+    if (isEdit) setNonAppConfigTouched(true);
+  };
+
+  /** What the selected file's editor shows: null while an existing file loads. */
+  const selectedEnvValue = selectedEnv === DEFAULT_ENV_FILE
+    ? envContent
+    : extraEnv[selectedEnv]?.content ?? (mode === "edit" && serverEnvFiles.includes(selectedEnv) ? null : "");
 
   // ── Sync helpers ──────────────────────────────────────────────────────────
 
@@ -425,6 +517,7 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
         name,
         content: yaml,
         env:     envContent.trim() ? envContent : undefined,
+        envFiles: touchedEnvFiles(extraEnv),
         meta:    appMeta(),
       });
       takeAnswer(data, err);
@@ -472,6 +565,8 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
         content: yaml,
         // Omitted keeps the stack's current .env on the server.
         env:     envTouched ? envContent : undefined,
+        // Only the files edited here; the others stay as they are on the server.
+        envFiles: touchedEnvFiles(extraEnv),
         meta:    appMeta(),
       });
       takeAnswer(data, err);
@@ -491,7 +586,7 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
   const staticTabs: Array<{ id: TabId; label: string; icon: React.ReactNode }> = [
     { id: "app-config",   label: "App Config",   icon: <Wand2 size={12} /> },
     { id: "stack-config", label: "Stack Config", icon: <FileCode size={12} /> },
-    { id: "env-file",     label: "Env File",     icon: <FileText size={12} /> },
+    { id: "env-file",     label: "Env Files",    icon: <FileText size={12} /> },
     { id: "yaml",         label: "YAML",         icon: <FileCode size={12} /> },
   ];
 
@@ -668,9 +763,14 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
           {/* Env File */}
           {activeTab === "env-file" && (
             <div className="flex flex-col h-full">
-              <EnvFileTab
-                value={envContent}
-                onChange={v => { setEnvContent(v); setEnvTouched(true); if (isEdit) setNonAppConfigTouched(true); }}
+              <EnvFilesTab
+                files={envFileEntries}
+                selected={selectedEnv}
+                onSelect={setPickedEnv}
+                value={selectedEnvValue}
+                error={selectedEnv === DEFAULT_ENV_FILE ? undefined : extraEnvErrors[selectedEnv]}
+                onChange={handleEnvChange}
+                onAdd={handleEnvAdd}
               />
             </div>
           )}
