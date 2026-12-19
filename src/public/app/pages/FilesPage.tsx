@@ -4,7 +4,7 @@ import { useStacksStore } from "../stores/stacksStore";
 import { useSystemStore } from "../stores/systemStore";
 import { TopBar }        from "./home/TopBar";
 import { ChevronLeft, ChevronRight, FolderUp, House, LayoutGrid, List,
-         FolderOpen, Pencil, Download, Archive, PackageOpen, ShieldCheck, Info,
+         FolderOpen, FolderInput, Pencil, Download, Archive, PackageOpen, ShieldCheck, Info,
          Trash2, FolderPlus, Upload, Network, Share2, FolderMinus,
          Copy, Scissors, ClipboardPaste, PanelRight, FolderSearch, RefreshCw,
          Bookmark, X, Settings, Settings2, Check, Eye, EyeOff, AudioLines, Search } from "lucide-react";
@@ -12,8 +12,9 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Dialog }        from "../components/Dialog";
 import { SidePanel, useSidePanel } from "../components/SidePanel";
 import type { FileEntry } from "./files/types";
-import { ARCHIVE_EXTS }  from "./files/constants";
-import { formatSize }    from "./files/helpers";
+import { formatSize, isExtractable } from "./files/helpers";
+import { JobView }       from "../components/JobView";
+import { PathPickerDialog } from "../components/PathPickerDialog";
 import { CtxItem, CtxSep } from "./files/ContextMenu";
 import { FilePreview }   from "./files/FilePreview";
 import { ChmodDialog }   from "./files/ChmodDialog";
@@ -63,8 +64,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
     // Info
     infoTarget, setInfoTarget,
     // Archive
-    archiveDialog, archiveName, archivePaths,
-    setArchiveDialog, setArchiveName, setArchivePaths, handleArchive, handleExtract,
+    archiveJob, setArchiveJob, compress, extract,
     // Clipboard
     clipboard, setClipboard, clearClipboard, pasteClipboard, calculateFolderSize,
     // Samba
@@ -143,14 +143,13 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
     setCtxMenu({ x: e.clientX, y: e.clientY, entry });
   }
 
-  function openCtxArchive(entry: FileEntry) {
-    const paths = selectedPaths.size > 1 && selectedPaths.has(entry.path)
-      ? Array.from(selectedPaths)
-      : [entry.path];
-    setArchivePaths(paths);
-    setArchiveName((paths.length === 1 ? entry.name.replace(/\.[^.]+$/, "") : "archive") + ".zip");
-    setArchiveDialog(true);
+  /** The items a context-menu action on `entry` applies to: the selection, if it includes it. */
+  function ctxTargets(entry: FileEntry): string[] {
+    return selectedPaths.size > 1 && selectedPaths.has(entry.path) ? Array.from(selectedPaths) : [entry.path];
   }
+
+  /** The archive "Extract to…" is choosing a folder for. */
+  const [extractToEntry, setExtractToEntry] = useState<FileEntry | null>(null);
 
   // All shared paths (including external) — used for visual badge on FileIcon
   const allSharedPaths = new Set(shares.map(s => s.path));
@@ -512,21 +511,19 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
         )}
       </Dialog>
 
-      {/* Archive */}
-      <Dialog open={archiveDialog} title="Create Archive" disableBackdropClose onClose={() => setArchiveDialog(false)}
-        footer={
-          <div className="flex gap-2 justify-end">
-            <button onClick={() => setArchiveDialog(false)} className="px-4 py-2 rounded-lg text-sm text-gray-300 hover:text-white hover:bg-gray-800 transition-colors">Cancel</button>
-            <button onClick={handleArchive} className="px-4 py-2 rounded-lg text-sm font-medium bg-blue-600 hover:bg-blue-700 text-white transition-colors">Create</button>
-          </div>
-        }>
-        <div className="space-y-3">
-          <p className="text-xs text-gray-400">{archivePaths.length} item{archivePaths.length !== 1 ? "s" : ""} → archive name:</p>
-          <input autoFocus value={archiveName} onChange={(e) => setArchiveName(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter") handleArchive(); }}
-            className="w-full bg-gray-800 border border-gray-700 rounded-lg px-3 py-2 text-sm font-mono text-white outline-none focus:border-blue-500" />
-        </div>
+      {/* Compress / extract: a server job, followed here and in the top bar's Jobs menu. */}
+      <Dialog open={!!archiveJob} title={archiveJob?.title ?? ""} onClose={() => setArchiveJob(null)}
+        footer={<button onClick={() => setArchiveJob(null)} className="px-4 py-2 rounded-lg text-sm font-medium bg-gray-700 hover:bg-gray-600 text-white transition-colors min-h-11 sm:min-h-0">Close</button>}>
+        {archiveJob && <JobView jobId={archiveJob.id} logHeight="h-40" />}
       </Dialog>
+
+      <PathPickerDialog
+        open={!!extractToEntry}
+        title={extractToEntry ? `Extract ${extractToEntry.name} to…` : ""}
+        initialPath={currentPath}
+        onSelect={(dest) => { const e = extractToEntry; setExtractToEntry(null); if (e) void extract(e, dest); }}
+        onClose={() => setExtractToEntry(null)}
+      />
 
       <UploadProgressDialog />
       <OperationProgressDialog />
@@ -545,8 +542,13 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
             onContextMenu={(e) => { e.preventDefault(); setCtxMenu(null); }}
           />
           <div
-            className="fixed z-91 min-w-42 bg-gray-800 border border-gray-700 rounded-lg shadow-2xl py-1 overflow-hidden"
-            style={{ left: Math.min(ctxMenu.x, window.innerWidth - 180), top: Math.min(ctxMenu.y, window.innerHeight - 260) }}
+            className="fixed z-91 min-w-42 bg-gray-800 border border-gray-700 rounded-lg shadow-2xl py-1 overflow-y-auto"
+            // A file's menu is taller than a phone's screen below most rows: it is kept on
+            // screen and scrolls rather than running off the bottom.
+            style={(() => {
+              const top = Math.max(8, Math.min(ctxMenu.y, window.innerHeight - 260));
+              return { left: Math.max(8, Math.min(ctxMenu.x, window.innerWidth - 180)), top, maxHeight: window.innerHeight - top - 8 };
+            })()}
           >
             {ctxMenu.entry ? (
               <>
@@ -554,22 +556,21 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
                 <CtxItem label="Rename" icon={<Pencil        size={14} />} onClick={() => { const e = ctxMenu.entry!; setRenamingPath(e.path); setRenameValue(e.name); setCtxMenu(null); }} />
                 <CtxSep />
                 <CtxItem label="Copy" icon={<Copy size={14} />} onClick={() => {
-                  const paths = selectedPaths.size > 1 && selectedPaths.has(ctxMenu.entry!.path)
-                    ? Array.from(selectedPaths) : [ctxMenu.entry!.path];
-                  setClipboard("copy", paths); setCtxMenu(null);
+                  setClipboard("copy", ctxTargets(ctxMenu.entry!)); setCtxMenu(null);
                 }} />
                 <CtxItem label="Cut"  icon={<Scissors size={14} />} onClick={() => {
-                  const paths = selectedPaths.size > 1 && selectedPaths.has(ctxMenu.entry!.path)
-                    ? Array.from(selectedPaths) : [ctxMenu.entry!.path];
-                  setClipboard("cut", paths); setCtxMenu(null);
+                  setClipboard("cut", ctxTargets(ctxMenu.entry!)); setCtxMenu(null);
                 }} />
                 <CtxSep />
                 {!ctxMenu.entry.isDir && (
                   <CtxItem label="Download"    icon={<Download    size={14} />} onClick={() => { window.open(`/api/files/download?path=${encodeURIComponent(ctxMenu.entry!.path)}`); setCtxMenu(null); }} />
                 )}
-                <CtxItem label="Archive…"    icon={<Archive     size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); openCtxArchive(e); }} />
-                {ARCHIVE_EXTS.has(ctxMenu.entry.ext) && (
-                  <CtxItem label="Extract here" icon={<PackageOpen size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); void handleExtract(e); }} />
+                <CtxItem label="Compress to zip" icon={<Archive size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); void compress(ctxTargets(e)); }} />
+                {!ctxMenu.entry.isDir && isExtractable(ctxMenu.entry.name) && (
+                  <>
+                    <CtxItem label="Extract here" icon={<PackageOpen size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); void extract(e); }} />
+                    <CtxItem label="Extract to…"  icon={<FolderInput size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); setExtractToEntry(e); }} />
+                  </>
                 )}
                 {ctxMenu.entry.ext === "flac" && (
                   <CtxItem label="Convert to MP3" icon={<AudioLines size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); void convertFlac(e.path); }} />

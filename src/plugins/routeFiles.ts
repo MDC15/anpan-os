@@ -1,6 +1,6 @@
 import { Elysia, t, sse } from "elysia";
 import { resolve, join, basename, dirname, extname } from "node:path";
-import { readdir, stat, mkdir, rename, rm, chmod, chown } from "node:fs/promises";
+import { readdir, stat, lstat, mkdir, rename, rm, chmod, chown } from "node:fs/promises";
 import { homedir } from "node:os";
 import { authGuard } from "./authGuard";
 import { config } from "../config";
@@ -8,6 +8,8 @@ import { envConfig } from "../env-config";
 import { canonicalDir, canonicalTarget, isProtectedRoot } from "../lib/bind-paths";
 import { resolveEntryWithin, resolveWithin } from "../lib/path-guard";
 import { bins, commands } from "../lib/commands";
+import { jobs, type JobSummary } from "../lib/jobs";
+import { DEFAULT_ARCHIVE_LIMITS, archiveKind, compressToZip, extractArchive } from "../lib/archives";
 import { parseFile } from "music-metadata";
 import NodeID3 from "node-id3";
 import { StreamAggregator, drainStream } from "../lib/sse";
@@ -210,6 +212,16 @@ function forbidden()   { return Response.json({ error: "Access denied" },     { 
 function notFound()    { return Response.json({ error: "Not found" },          { status: 404 }); }
 function tooLarge()    { return Response.json({ error: "File too large" },     { status: 413 }); }
 function serverError() { return Response.json({ error: "Internal server error" }, { status: 500 }); }
+
+/** 202 with the job just started. File jobs hold no stack, so the job manager never refuses one. */
+function startJob(
+  set: { status?: number | string },
+  started: ReturnType<typeof jobs.start>,
+): { job: JobSummary } | { error: string; job: JobSummary } {
+  if (!started.ok) { set.status = 409; return { error: `"${started.busyWith.title}" is still running`, job: started.busyWith }; }
+  set.status = 202;
+  return { job: started.job };
+}
 
 // ─── Upload temp files ────────────────────────────────────────────────────────
 
@@ -575,42 +587,66 @@ export function filesPlugin(jwtSecret: string) {
       }
     }, { body: t.Object({ path: t.String(), owner: t.String(), group: t.String(), recursive: t.Optional(t.Boolean()) }) })
 
-    // POST /api/files/zip
-    .post("/zip", async ({ body, set }) => {
-      let dest: string;
-      let paths: string[];
+    /**
+     * POST /api/files/compress — zip `paths` into a new zip in `dest`, as a job (202).
+     *
+     * A job rather than a request: a large folder takes longer to compress than a reverse
+     * proxy keeps a request open. The zip is named after the item (`Archive.zip` for several)
+     * and never replaces a file; see compressToZip. Paths are guarded as entries, like copy:
+     * the walk does not follow symlinks, so a link is skipped rather than archived.
+     */
+    .post("/compress", async ({ body, set }) => {
+      let sources: string[], dest: string;
       try {
-        dest  = guardPath(body.dest);
-        paths = body.paths.map((p) => guardPath(p));
+        sources = body.paths.map(guardEntry);
+        dest    = guardPath(body.dest);
       } catch { return forbidden(); }
-      // zip ships with macOS and most Linux distros, but "most" is not "all" — a slim
-      // container image has neither, and a raw "command not found" is not an answer.
-      const zip = await commands.which("zip");
-      if (!zip) { set.status = 503; return { error: "zip is not installed — see System Doctor" }; }
-      try {
-        await Bun.$`${zip} -r ${dest} ${paths}`.quiet();
-        return { ok: true };
-      } catch {
-        return serverError();
+      if (!(await stat(dest).catch(() => null))?.isDirectory()) {
+        set.status = 404; return { error: "The destination folder does not exist" };
       }
-    }, { body: t.Object({ paths: t.Array(t.String()), dest: t.String() }) })
+      for (const src of sources) {
+        if (!(await lstat(src).catch(() => null))) { set.status = 404; return { error: `${basename(src)} no longer exists` }; }
+      }
+      const names = sources.map(s => basename(s));
+      if (new Set(names).size !== names.length) {
+        set.status = 422; return { error: "Two of the items have the same name" };
+      }
+      return startJob(set, jobs.start(
+        { kind: "compress", title: names.length === 1 ? `Compress ${names[0]}` : `Compress ${names.length} items` },
+        async ctx => { await compressToZip(ctx, sources, dest, DEFAULT_ARCHIVE_LIMITS); },
+      ));
+    }, {
+      body: t.Object({ paths: t.Array(t.String(), { minItems: 1, maxItems: 10_000 }), dest: t.String() }),
+      detail: { summary: "Compress files and folders to a zip (starts a job)" },
+    })
 
-    // POST /api/files/unzip
-    .post("/unzip", async ({ body, set }) => {
-      let src: string, dest: string;
+    /**
+     * POST /api/files/extract — extract a zip, tar or tar.gz into a new folder in `dest`, as a
+     * job (202). The archive's index is checked before anything is written (names leading out
+     * of the folder, entry count, size, free space); see extractArchive.
+     */
+    .post("/extract", async ({ body, set }) => {
+      let archive: string, dest: string;
       try {
-        src  = guardPath(body.path);
-        dest = guardPath(body.dest);
+        archive = guardPath(body.path);
+        dest    = guardPath(body.dest);
       } catch { return forbidden(); }
-      const unzip = await commands.which("unzip");
-      if (!unzip) { set.status = 503; return { error: "unzip is not installed — see System Doctor" }; }
-      try {
-        await Bun.$`${unzip} -o ${src} -d ${dest}`.quiet();
-        return { ok: true };
-      } catch {
-        return serverError();
+      if (!(await stat(archive).catch(() => null))?.isFile()) return notFound();
+      if (!archiveKind(basename(archive))) {
+        set.status = 422; return { error: "Only zip, tar, tar.gz and tgz archives can be extracted" };
       }
-    }, { body: t.Object({ path: t.String(), dest: t.String() }) })
+      if (!(await stat(dest).catch(() => null))?.isDirectory()) {
+        set.status = 404; return { error: "The destination folder does not exist" };
+      }
+      const limits = { ...DEFAULT_ARCHIVE_LIMITS, maxBytes: config.extractMaxBytes };
+      return startJob(set, jobs.start(
+        { kind: "extract", title: `Extract ${basename(archive)}` },
+        async ctx => { await extractArchive(ctx, archive, dest, limits); },
+      ));
+    }, {
+      body: t.Object({ path: t.String(), dest: t.String() }),
+      detail: { summary: "Extract a zip, tar or tar.gz archive (starts a job)" },
+    })
 
     // GET /api/files/home — return homedir if within filesRoot, else filesRoot
     .get("/home", () => {

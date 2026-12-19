@@ -37,26 +37,6 @@ const TOOLS = {
       darwin: "Install Docker Desktop — https://www.docker.com/products/docker-desktop/",
     },
   },
-  zip: {
-    name:        "zip",
-    description: "File compression",
-    feature:     "file manager — zip archives",
-    binary:      { linux: "zip", darwin: "zip" },
-    installHint: {
-      linux:  "apt install zip  /  yum install zip",
-      darwin: "brew install zip",
-    },
-  },
-  unzip: {
-    name:        "unzip",
-    description: "File extraction",
-    feature:     "file manager — unzip archives",
-    binary:      { linux: "unzip", darwin: "unzip" },
-    installHint: {
-      linux:  "apt install unzip  /  yum install unzip",
-      darwin: "brew install unzip  (or: xcode-select --install)",
-    },
-  },
   df: {
     name:        "df",
     description: "Disk-usage reporting",

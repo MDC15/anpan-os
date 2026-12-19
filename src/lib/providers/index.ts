@@ -5,7 +5,7 @@
  * reading system metrics. Each has a different mechanism per platform, not merely a
  * different binary name.
  *
- * Deliberately not here: zip, unzip, rsync, ffmpeg, cp, mv, du and docker. Those are the
+ * Deliberately not here: rsync, ffmpeg, cp, mv, du and docker. Those are the
  * same command with the same flags on both platforms, so wrapping them would add a layer
  * that removes no decision. What they need is a check that they are installed at all, which
  * lib/commands provides.

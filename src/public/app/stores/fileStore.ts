@@ -4,6 +4,7 @@ import type { FileEntry, ViewMode, UploadItem, CtxMenu, SambaShare, ShareBackend
 import { normalizePath, parentPath } from "../pages/files/helpers";
 import { useToastStore } from "./toastStore";
 import { UploadControl, newUploadId, uploadInChunks } from "../lib/chunked-upload";
+import { readStartAnswer, useJobsStore } from "./jobsStore";
 
 function debounce<T extends unknown[]>(fn: (...args: T) => void, ms: number) {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -108,9 +109,8 @@ interface FileState {
   infoTarget: FileEntry | null;
 
   // ── Archive ───────────────────────────────────────────────────────────────
-  archiveDialog: boolean;
-  archiveName:   string;
-  archivePaths:  string[];
+  /** The compress or extract job shown in a dialog; it runs on the server either way. */
+  archiveJob: { id: string; title: string } | null;
 
   // ── Clipboard / copy-move ────────────────────────────────────────────────
   clipboard:        { op: "copy" | "cut"; paths: string[] } | null;
@@ -175,8 +175,10 @@ interface FileState {
   /** Abort the file in flight and skip the rest of the batch. */
   cancelUpload:     () => void;
   handleChmod:      () => Promise<void>;
-  handleArchive:    () => Promise<void>;
-  handleExtract:    (entry: FileEntry) => Promise<void>;
+  /** Zip `paths` into the current folder, as a server job. */
+  compress:         (paths: string[]) => Promise<void>;
+  /** Extract `entry` into a new folder in `dest` (the current folder by default), as a server job. */
+  extract:          (entry: FileEntry, dest?: string) => Promise<void>;
 
   // Clipboard / copy-move
   setClipboard:          (op: "copy" | "cut", paths: string[]) => void;
@@ -222,9 +224,7 @@ interface FileState {
   setChmodTarget:       (e: FileEntry | null) => void;
   setChmodValue:        (v: string) => void;
   setInfoTarget:        (e: FileEntry | null) => void;
-  setArchiveDialog:     (v: boolean) => void;
-  setArchiveName:       (v: string) => void;
-  setArchivePaths:      (p: string[]) => void;
+  setArchiveJob:        (job: FileState["archiveJob"]) => void;
   setSambaOpen:         (v: boolean) => void;
   setRemoveShareTarget: (s: SambaShare | null) => void;
   setAddShareOpen:      (v: boolean) => void;
@@ -245,6 +245,38 @@ const upload = new UploadControl();
 function uploadFile(dir: string, file: File, onProgress: (loaded: number) => void): Promise<string | null> {
   const base = `/api/files/upload?path=${encodeURIComponent(dir)}&name=${encodeURIComponent(file.name)}&id=${newUploadId()}`;
   return uploadInChunks(base, file, onProgress, upload);
+}
+
+// ─── Compress / extract jobs ──────────────────────────────────────────────────
+
+/** Jobs started here that are still running, and the folder each writes into. */
+const archiveJobDirs = new Map<string, string>();
+let unwatchArchiveJobs: (() => void) | null = null;
+
+/**
+ * Show a started compress or extract job, and reload its folder when it ends, if that folder
+ * is still the one on screen. Watched through the jobs store rather than the dialog, so the
+ * listing catches up even when the dialog was closed while the job ran.
+ */
+function showArchiveJob(data: unknown, error: unknown, dest: string): void {
+  const answer = readStartAnswer(data, error);
+  if (!answer.started || !answer.job) {
+    useToastStore.getState().push(answer.error ?? "The request failed", "error");
+    return;
+  }
+  const job = answer.job;
+  archiveJobDirs.set(job.id, dest);
+  useFileStore.setState({ archiveJob: { id: job.id, title: job.title } });
+  unwatchArchiveJobs ??= useJobsStore.subscribe(({ jobs }) => {
+    for (const [id, dir] of archiveJobDirs) {
+      const status = jobs[id]?.status;
+      if (!status || status === "running") continue;
+      archiveJobDirs.delete(id);
+      const files = useFileStore.getState();
+      if (files.currentPath === dir) void files.loadDirContent(dir);
+    }
+    if (archiveJobDirs.size === 0) { unwatchArchiveJobs?.(); unwatchArchiveJobs = null; }
+  });
 }
 
 export const useFileStore = create<FileState>((set, get) => ({
@@ -284,9 +316,7 @@ export const useFileStore = create<FileState>((set, get) => ({
 
   infoTarget: null,
 
-  archiveDialog: false,
-  archiveName:   "",
-  archivePaths:  [],
+  archiveJob: null,
 
   clipboard:        null,
   opProgress: null,
@@ -591,23 +621,17 @@ export const useFileStore = create<FileState>((set, get) => ({
     } catch { /* ignore */ }
   },
 
-  handleArchive: async () => {
-    const { archivePaths, currentPath, archiveName, loadDirContent } = get();
-    if (!archivePaths.length) return;
-    const dest = (currentPath.endsWith("/") ? currentPath : currentPath + "/") + archiveName;
-    try {
-      await api.api.files.zip.post({ paths: archivePaths, dest });
-      await loadDirContent(currentPath);
-    } catch { /* ignore */ }
-    set({ archiveDialog: false });
+  compress: async (paths) => {
+    if (!paths.length) return;
+    const dest = get().currentPath;
+    const { data, error } = await api.api.files.compress.post({ paths, dest });
+    showArchiveJob(data, error, dest);
   },
 
-  handleExtract: async (entry) => {
-    const { currentPath, loadDirContent } = get();
-    try {
-      await api.api.files.unzip.post({ path: entry.path, dest: currentPath });
-      await loadDirContent(currentPath);
-    } catch { /* ignore */ }
+  extract: async (entry, dest) => {
+    const target = dest ?? get().currentPath;
+    const { data, error } = await api.api.files.extract.post({ path: entry.path, dest: target });
+    showArchiveJob(data, error, target);
   },
 
   // ── Clipboard / copy-move ────────────────────────────────────────────────
@@ -953,9 +977,7 @@ export const useFileStore = create<FileState>((set, get) => ({
   setChmodTarget:       (chmodTarget)  => set({ chmodTarget }),
   setChmodValue:        (chmodValue)   => set({ chmodValue }),
   setInfoTarget:        (infoTarget)   => set({ infoTarget }),
-  setArchiveDialog:     (archiveDialog) => set({ archiveDialog }),
-  setArchiveName:       (archiveName)   => set({ archiveName }),
-  setArchivePaths:      (archivePaths)  => set({ archivePaths }),
+  setArchiveJob:        (archiveJob)    => set({ archiveJob }),
   setSambaOpen:         (sambaOpen)    => set({ sambaOpen }),
   setRemoveShareTarget: (removeShareTarget) => set({ removeShareTarget }),
   setAddShareOpen:      (addShareOpen) => set({ addShareOpen }),
