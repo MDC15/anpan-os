@@ -1,5 +1,5 @@
 import { test, expect, describe } from "bun:test";
-import { contextTargets, itemCount, selectionWithContextEntry, summarizeNames } from "../src/public/app/pages/files/helpers";
+import { contextTargets, itemCount, normalizePath, selectionWithContextEntry, summarizeNames } from "../src/public/app/pages/files/helpers";
 import type { FileEntry } from "../src/public/app/pages/files/types";
 
 /**
@@ -53,5 +53,13 @@ describe("naming what an action applies to", () => {
     expect(summarizeNames(names, 8)).toEqual({ shown: names.slice(0, 8), more: 4 });
     expect(summarizeNames(names.slice(0, 9), 8)).toEqual({ shown: names.slice(0, 9), more: 0 });
     expect(summarizeNames(["a", "b"])).toEqual({ shown: ["a", "b"], more: 0 });
+  });
+});
+
+describe("folder keys", () => {
+  test("a picked destination is spelled as the folder on screen", () => {
+    expect(normalizePath("/data/")).toBe("/data");
+    expect(normalizePath("//data//sub/")).toBe("/data/sub");
+    expect(normalizePath("/")).toBe("/");
   });
 });

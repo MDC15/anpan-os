@@ -125,6 +125,8 @@ interface Job {
   /** Sequence number of `log[0]`, which rises once lines are dropped. */
   firstSeq: number;
   abort:    AbortController;
+  /** Past its commit point (see {@link JobContext.commit}): a cancel is refused. */
+  committed: boolean;
 }
 
 /** The path of a stack's persisted operation log, shown as its install log. */
@@ -146,6 +148,17 @@ export class JobContext {
   /** Throws when the job was cancelled, so a body can stop between steps. */
   throwIfCancelled(): void {
     if (this.signal.aborted) throw new JobError("Cancelled");
+  }
+
+  /**
+   * Pass the point of no return: the step about to run makes the job's result visible (an
+   * extracted folder renamed into place, a zip given its name) and cannot be undone. A cancel
+   * that arrived before still stops the job here; any cancel after is refused, so a job is
+   * never reported cancelled with its output in place.
+   */
+  commit(): void {
+    this.throwIfCancelled();
+    this.job.committed = true;
   }
 
   /** Add a line to the job's log, and to the stack log file when one is open. */
@@ -259,6 +272,7 @@ export class JobManager {
       log: [],
       firstSeq: 0,
       abort: new AbortController(),
+      committed: false,
     };
     this.all.set(id, job);
     // Taken outright: activeFor above found no job on it. A quick action's hold (see hold)
@@ -307,12 +321,17 @@ export class JobManager {
     return job && job.summary.status === "running" ? { ...job.summary } : null;
   }
 
-  /** Ask a running job to stop. Its subprocess is killed; the job ends as cancelled. */
-  cancel(id: string): boolean {
+  /**
+   * Ask a running job to stop. Its subprocess is killed; the job ends as cancelled. Refused
+   * with "committed" once the job has passed its commit point, and with "finished" once it
+   * has ended.
+   */
+  cancel(id: string): "cancelling" | "finished" | "committed" {
     const job = this.all.get(id);
-    if (!job || job.summary.status !== "running") return false;
+    if (!job || job.summary.status !== "running") return "finished";
+    if (job.committed) return "committed";
     job.abort.abort();
-    return true;
+    return "cancelling";
   }
 
   /** Subscribe to job events from now on; see {@link Broadcast.attach}. */

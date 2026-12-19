@@ -70,7 +70,7 @@ function SelectionWidget({ entries, selectedPaths }: {
   entries: FileEntry[];
   selectedPaths: Set<string>;
 }) {
-  const { toggleSelectAll } = useFileStore();
+  const clearSelection = useFileStore(s => s.clearSelection);
   if (selectedPaths.size === 0) return null;
 
   const selected = entries.filter(e => selectedPaths.has(e.path));
@@ -91,7 +91,7 @@ function SelectionWidget({ entries, selectedPaths }: {
         </div>
       )}
       <button
-        onClick={toggleSelectAll}
+        onClick={clearSelection}
         className="text-[10px] text-gray-600 hover:text-gray-400 transition-colors"
       >
         Deselect all

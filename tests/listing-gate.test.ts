@@ -34,4 +34,22 @@ describe("ListingGate", () => {
     expect(gate.current(toB)).toBe(true);
     expect(gate.current(refresh)).toBe(true);
   });
+  test("of two refreshes, only the later one may show; neither cancels a navigation", () => {
+    const gate = new ListingGate();
+    const nav = gate.navigate();
+    const first = gate.refresh();            // a job finishes
+    const second = gate.refresh();           // another finishes
+    expect(gate.current(first)).toBe(false); // answering late, it would hide the second's output
+    expect(gate.current(second)).toBe(true);
+    expect(gate.current(nav)).toBe(true);
+  });
+
+  test("a mark goes stale when a navigation starts, and not before", () => {
+    const gate = new ListingGate();
+    const mark = gate.mark();
+    gate.refresh();
+    expect(gate.current(mark)).toBe(true);
+    gate.navigate();
+    expect(gate.current(mark)).toBe(false);
+  });
 });

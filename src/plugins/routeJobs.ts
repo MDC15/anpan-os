@@ -66,7 +66,9 @@ export function jobsPlugin(jwtSecret: string) {
 
     .post("/:id/cancel", ({ params, set }) => {
       if (!jobs.get(params.id)) { set.status = 404; return { error: "No such job" }; }
-      if (!jobs.cancel(params.id)) { set.status = 409; return { error: "The job has already finished" }; }
+      const answer = jobs.cancel(params.id);
+      if (answer === "finished") { set.status = 409; return { error: "The job has already finished" }; }
+      if (answer === "committed") { set.status = 409; return { error: "Too late to cancel: the job is putting its result in place" }; }
       return { ok: true };
     }, {
       detail: { summary: "Cancel a running job" },

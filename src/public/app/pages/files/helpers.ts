@@ -33,24 +33,39 @@ export function summarizeNames(names: readonly string[], max = 8): { shown: stri
   return { shown: names.slice(0, max), more: names.length - max };
 }
 
+/** What a listing started with; see {@link ListingGate}. */
+export interface ListingToken {
+  readonly generation: number;
+  /** The refresh's own number; null for a navigation (or a plain mark). */
+  readonly refresh: number | null;
+}
+
 /**
  * Orders directory listings that arrive out of order.
  *
  * A navigation supersedes every load started before it. A background refresh (after a job
- * finished, say) never supersedes anything: it counts only until the next navigation starts,
- * so a slow refresh of the folder just left cannot pull the user back into it.
+ * finished, say) never supersedes a navigation: it counts only until the next navigation
+ * starts, so a slow refresh of the folder just left cannot pull the user back into it.
+ * Refreshes are ordered among themselves as well: a later one supersedes an earlier one, so
+ * two jobs finishing close together cannot end with the older listing on screen.
  */
 export class ListingGate {
   private generation = 0;
+  private refreshes = 0;
 
-  /** A navigation starts; its token goes stale when the next one starts. */
-  navigate(): number { return ++this.generation; }
+  /** A navigation starts; its token goes stale when the next navigation starts. */
+  navigate(): ListingToken { return { generation: ++this.generation, refresh: null }; }
 
-  /** A background refresh starts; its token goes stale when any navigation starts. */
-  refresh(): number { return this.generation; }
+  /** A background refresh starts; stale when a navigation or a later refresh starts. */
+  refresh(): ListingToken { return { generation: this.generation, refresh: ++this.refreshes }; }
+
+  /** Where things stand, changing nothing: stale once a navigation starts. */
+  mark(): ListingToken { return { generation: this.generation, refresh: null }; }
 
   /** Whether a load started with `token` may still show its result. */
-  current(token: number): boolean { return token === this.generation; }
+  current(token: ListingToken): boolean {
+    return token.generation === this.generation && (token.refresh === null || token.refresh === this.refreshes);
+  }
 }
 
 export function formatSize(bytes: number): string {
