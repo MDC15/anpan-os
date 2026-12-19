@@ -156,6 +156,35 @@ describe("JobManager", () => {
     expect(manager.get(job.id)!.log).toContain("Error: pull access denied");
   });
 
+  test("finished archive jobs are kept apart: a run of them never pushes out a stack job's outcome", async () => {
+    const manager = new JobManager();
+    const install = manager.start({ kind: "install", title: "Install f", stack: "f" }, async () => {});
+    if (!install.ok) throw new Error("not started");
+    await settled(manager, install.job.id);
+
+    const archives: string[] = [];
+    for (let i = 0; i < 60; i++) {
+      const started = manager.start({ kind: i % 2 ? "compress" : "extract", title: `Archive ${i}` }, async () => {});
+      if (!started.ok) throw new Error("not started");
+      await settled(manager, started.job.id);
+      archives.push(started.job.id);
+    }
+    expect(manager.get(install.job.id)?.job.status).toBe("done");
+    // The archive family is capped on its own: the oldest ten are gone, the last fifty kept.
+    expect(archives.filter(id => manager.get(id)).length).toBe(50);
+    expect(manager.get(archives[0]!)).toBeNull();
+    expect(manager.get(archives[59]!)).not.toBeNull();
+
+    // And the other way: stack jobs past the cap leave the archive jobs where they are.
+    for (let i = 0; i < 60; i++) {
+      const started = manager.start({ kind: "redeploy", title: `Redeploy ${i}` }, async () => {});
+      if (!started.ok) throw new Error("not started");
+      await settled(manager, started.job.id);
+    }
+    expect(manager.get(install.job.id)).toBeNull();
+    expect(archives.filter(id => manager.get(id)).length).toBe(50);
+  });
+
   test("withStack skips a stack another job holds", async () => {
     const manager = new JobManager();
     let release!: () => void;

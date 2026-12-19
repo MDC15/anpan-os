@@ -116,8 +116,16 @@ async function readLines(stream: ReadableStream<Uint8Array>, onLine: (line: stri
 
 /** Lines kept per job. Older ones are dropped; the stack's log file keeps them all. */
 const MAX_LOG_LINES = 5000;
-/** Finished jobs kept for late viewers. */
+/** Finished jobs kept for late viewers, per family (see {@link ARCHIVE_KINDS}). */
 const KEEP_FINISHED = 50;
+
+/**
+ * The file manager's compress and extract jobs. Their finished jobs are kept, and pruned,
+ * apart from the rest: a browser that reconnects reads its stack jobs' outcomes from the
+ * finished history, and a run of routine archive work must not push those out, nor a run
+ * of stack jobs the archive results.
+ */
+export const ARCHIVE_KINDS: ReadonlySet<JobKind> = new Set(["compress", "extract"]);
 
 interface Job {
   summary:  JobSummary;
@@ -415,11 +423,14 @@ export class JobManager {
     this.events.publish({ type: "job", job: { ...job.summary } });
   }
 
-  /** Drop the oldest finished jobs beyond {@link KEEP_FINISHED}. */
+  /** Drop the oldest finished jobs beyond {@link KEEP_FINISHED}, archive jobs and others counted apart. */
   private prune(): void {
     const finished = [...this.all.values()].filter(j => j.summary.status !== "running");
-    for (const job of finished.slice(0, Math.max(0, finished.length - KEEP_FINISHED))) {
-      this.all.delete(job.summary.id);
+    for (const archive of [true, false]) {
+      const family = finished.filter(j => ARCHIVE_KINDS.has(j.summary.kind) === archive);
+      for (const job of family.slice(0, Math.max(0, family.length - KEEP_FINISHED))) {
+        this.all.delete(job.summary.id);
+      }
     }
   }
 }
