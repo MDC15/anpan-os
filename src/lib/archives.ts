@@ -108,6 +108,7 @@ export function unsafeEntryName(name: string): string | null {
 
 /** A name safe to put in a message: control characters shown as "?". */
 function printable(name: string): string {
+  // eslint-disable-next-line no-control-regex -- matching control characters is the point
   return name.replace(/[\x00-\x1f\x7f]/g, "?").slice(0, 200);
 }
 
