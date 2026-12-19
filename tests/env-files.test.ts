@@ -7,7 +7,7 @@
  */
 import { test, expect, describe, beforeAll, beforeEach, afterAll, spyOn } from "bun:test";
 import { join } from "node:path";
-import { lstat, mkdir, readdir, rm, stat, symlink, chmod, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, rm, stat, symlink, chmod, writeFile, type FileHandle } from "node:fs/promises";
 import { createApp } from "../src/app";
 import { TEST_JWT, loginAs } from "./helpers";
 import { DEFAULT_ENV_FILE, envFileRefs, isEnvFileName, sortEnvFiles } from "../src/constants/env-file";
@@ -30,6 +30,16 @@ afterAll(async () => {
   await rm(dir, { recursive: true, force: true });
   await rm(outside, { force: true });
 });
+
+/**
+ * FileHandle's prototype, to watch what a save does through its handle. node:fs/promises
+ * does not export the class, so it is taken from a handle.
+ */
+const fileHandleProto: FileHandle = await (async () => {
+  const handle = await open(outside, "a");
+  await handle.close();
+  return Object.getPrototypeOf(handle) as FileHandle;
+})();
 
 const modeOf = async (path: string) => (await stat(path)).mode & 0o777;
 
@@ -155,6 +165,65 @@ describe("writing", () => {
     await writeEnvFile(dir, ".env", "A=1\n");
     await writeEnvFile(dir, ".env", "A=2\n");
     expect(await readdir(dir)).toEqual([".env"]);
+  });
+
+  test("mode and owner go to the file written, even when its entry is swapped for a link", async () => {
+    await writeFile(join(dir, "shared.env"), "OLD=1\n");
+    await chmod(join(dir, "shared.env"), 0o640);
+    await chmod(outside, 0o604);
+    const before = await stat(outside);
+    // Once the content is written, someone with write access to the folder replaces the
+    // temporary file's entry with a link to a file outside it.
+    const realWrite = fileHandleProto.writeFile;
+    const write = spyOn(fileHandleProto, "writeFile").mockImplementation(async function (this: FileHandle, data, options) {
+      await realWrite.call(this, data, options);
+      const tmp = (await readdir(dir)).find(n => n.endsWith(".tmp"))!;
+      await rm(join(dir, tmp));
+      await symlink(outside, join(dir, tmp));
+    });
+    try {
+      await writeEnvFile(dir, "shared.env", "NEW=1\n");
+    } finally {
+      write.mockRestore();
+    }
+    const after = await stat(outside);
+    expect(after.mode & 0o777).toBe(0o604);
+    expect([after.uid, after.gid]).toEqual([before.uid, before.gid]);
+    expect(await Bun.file(outside).text()).toBe("SECRET=outside\n");
+  });
+
+  test("an owner that cannot be kept fails the save, and leaves the file and no temporary one", async () => {
+    await writeFile(join(dir, "theirs.env"), "OLD=1\n");
+    // As if the new file came out with another owner than the old one, which only root may change.
+    const real = fileHandleProto.stat;
+    const statSpy = spyOn(fileHandleProto, "stat").mockImplementation(async function (this: FileHandle) {
+      const s = await real.call(this);
+      return Object.assign(s, { uid: s.uid + 1 });
+    });
+    const chownSpy = spyOn(fileHandleProto, "chown").mockImplementation(async () => {
+      throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+    });
+    try {
+      await expect(writeEnvFile(dir, "theirs.env", "NEW=1\n")).rejects.toThrow(/cannot keep that owner/);
+      expect(chownSpy).toHaveBeenCalled();
+    } finally {
+      statSpy.mockRestore();
+      chownSpy.mockRestore();
+    }
+    expect(await Bun.file(join(dir, "theirs.env")).text()).toBe("OLD=1\n");
+    expect(await readdir(dir)).toEqual(["theirs.env"]);
+  });
+
+  test("a file already owned as a new one would be is saved without a chown", async () => {
+    await writeFile(join(dir, "mine.env"), "OLD=1\n");
+    const chownSpy = spyOn(fileHandleProto, "chown");
+    try {
+      await writeEnvFile(dir, "mine.env", "NEW=1\n");
+      expect(chownSpy).not.toHaveBeenCalled();
+    } finally {
+      chownSpy.mockRestore();
+    }
+    expect(await Bun.file(join(dir, "mine.env")).text()).toBe("NEW=1\n");
   });
 });
 

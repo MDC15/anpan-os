@@ -14,8 +14,8 @@
  *
  * Env files hold secrets, so a save keeps the file's mode and owner, and a new one is 0600.
  */
-import { constants } from "node:fs";
-import { chmod, chown, lstat, open, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { constants, type Stats } from "node:fs";
+import { lstat, open, readdir, rename, rm, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { parse } from "yaml";
 import { COMPOSE_FILE } from "./compose-cmd";
@@ -80,6 +80,16 @@ export async function readEnvFile(dir: string, name: string): Promise<string | n
  * written through, and a reader never sees half a file. An existing file's mode and owner
  * are carried over; without them a save by root would leave the user's 0600 file owned by
  * root, unreadable to the person who made it. A new file is 0600.
+ *
+ * The temporary file is created, written, given its mode and owner all through one open
+ * handle (fchmod, fchown), never by its path. Whoever can write to the stack folder can
+ * swap the temporary entry for a link once it exists; a chmod or chown by path would then
+ * change the link's target, any file on the host, with root's rights. The rename that
+ * follows can still move such a link into place, which grants nothing: that writer could
+ * have put the link there itself.
+ *
+ * When the owner cannot be carried over (anpan-os not running as root, and the file
+ * someone else's), the save is refused: going ahead would hand the file to anpan-os's user.
  */
 export async function writeEnvFile(dir: string, name: string, content: string): Promise<void> {
   assertEnvFileName(name);
@@ -92,22 +102,46 @@ export async function writeEnvFile(dir: string, name: string, content: string): 
 
   // Starts with a dot and does not end in .env, so a listing never offers it as a file.
   const tmp = join(dir, `.${name}.${crypto.randomUUID()}.tmp`);
+  let handle: FileHandle | undefined;
   try {
-    // wx: O_CREAT|O_EXCL, which neither follows nor reuses anything already at that name.
-    await writeFile(tmp, content, { mode: NEW_FILE_MODE, flag: "wx" });
-    // writeFile's mode is masked by the umask; chmod sets it exactly.
-    await chmod(tmp, current ? current.mode & 0o777 : NEW_FILE_MODE);
-    if (current) {
-      // Only root may give a file away. Run as anyone else, the file was writable by this
-      // user to begin with, and keeping it theirs is the best that can be done.
-      await chown(tmp, current.uid, current.gid).catch((err: unknown) => {
-        if (errnoOf(err) !== "EPERM") throw err;
-      });
-    }
+    // O_CREAT|O_EXCL fails on anything already at that name, a link included, so the
+    // handle is on a file this call made. O_NOFOLLOW says the same for systems that would
+    // otherwise follow a dangling link with O_EXCL.
+    handle = await open(tmp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, NEW_FILE_MODE);
+    await handle.writeFile(content, "utf8");
+    // The mode given to open is masked by the umask; this sets it exactly.
+    await handle.chmod(current ? current.mode & 0o777 : NEW_FILE_MODE);
+    if (current) await keepOwner(handle, current, name);
+    await handle.close();
+    handle = undefined;
     await rename(tmp, target);
   } catch (err) {
+    await handle?.close().catch(() => {});
+    // rm acts on the entry, so a link swapped in for the temporary file is removed, not its target.
     await rm(tmp, { force: true });
     throw err;
+  }
+}
+
+/**
+ * Give the new file behind `handle` the owner of the file it replaces, when it differs.
+ *
+ * Compared with the new file, not with this process's ids: a folder with the setgid bit
+ * gives new files its group. Only root may give a file away; run as anyone else, a file of
+ * another user or group cannot be kept theirs, and that is an error rather than a silent
+ * change of owner.
+ */
+async function keepOwner(handle: FileHandle, current: Stats, name: string): Promise<void> {
+  const made = await handle.stat();
+  if (made.uid === current.uid && made.gid === current.gid) return;
+  try {
+    await handle.chown(current.uid, current.gid);
+  } catch (err) {
+    if (errnoOf(err) !== "EPERM") throw err;
+    throw new EnvFileError(
+      `${name} belongs to ${current.uid}:${current.gid}, and anpan-os (running as ${made.uid}:${made.gid}) cannot keep that owner on the saved file; it was not saved`,
+      422,
+    );
   }
 }
 
