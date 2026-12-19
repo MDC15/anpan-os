@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import {
   DEFAULT_ARCHIVE_LIMITS, archiveKind, archiveStem, compressToZip, extractArchive, listTar, listZip,
-  diskSpace, openFiles, openWithin, parseOpenFilesLimit, publishDir, publishFile, reserveUniquePath, sanitizeExtracted, spareDescriptors, unsafeEntryName, type ArchiveLimits,
+  diskSpace, openFiles, workspaceOptions, openWithin, parseOpenFilesLimit, publishDir, publishFile, reserveUniquePath, sanitizeExtracted, spareDescriptors, unsafeEntryName, type ArchiveLimits,
 } from "../src/lib/archives";
 import { JobError } from "../src/lib/jobs";
 import { makeTar, makeZip, paxRecord, unicodePathExtra } from "./archive-fixtures";
@@ -28,6 +28,10 @@ beforeEach(() => {
   dest = join(root, "dest");
   mkdirSync(dest);
   lines.length = 0;
+  // The same route on every system: /proc where there is one, else the name in `dest`. The
+  // service's private folder is tried only by the tests that name one.
+  workspaceOptions.viaProc = true;
+  workspaceOptions.privateDir = () => null;
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
@@ -446,6 +450,7 @@ describe("the staging name taken over by someone else", () => {
   });
 
   test("swapped while it is checked, then cancelled: the work is cleared where it really is, the newcomer untouched", async () => {
+    if (process.platform !== "linux") return;   // the held folder is reached through /proc
     const path = await put("many.zip", makeZip([{ name: "a.txt", data: "a" }, { name: "b.txt", data: "b" }]));
     let staging = "";
     const reporter = {
@@ -464,8 +469,88 @@ describe("the staging name taken over by someone else", () => {
     await expect(extractArchive(reporter, path, dest)).rejects.toThrow("Cancelled");
     expect(readFileSync(join(staging, "out", "keep.txt"), "utf8")).toBe("someone else's");
     expect(existsSync(join(dest, "many"))).toBe(false);
-    // Linux reaches the moved folder through its open handle, and clears what was extracted.
-    if (process.platform === "linux") expect(readdirSync(`${staging}-moved`)).toEqual([]);
+    // The moved folder is reached through its open handle, and what was extracted is cleared.
+    expect(readdirSync(`${staging}-moved`)).toEqual([]);
+  });
+
+  /** A reporter that, at `step`, moves the staging folder away and puts another at its name. */
+  function swapsAt(step: string, inside: Record<string, string>): { reporter: typeof ctx; swapped: () => string } {
+    let staging = "";
+    return {
+      reporter: {
+        ...ctx,
+        step: (s: string) => {
+          lines.push(s);
+          if (s !== step) return;
+          staging = join(dest, readdirSync(dest).find(n => n.startsWith(".anpan-extract-"))!);
+          renameSync(staging, `${staging}-moved`);
+          for (const [rel, data] of Object.entries(inside)) {
+            mkdirSync(join(staging, rel, ".."), { recursive: true });
+            if (!rel.endsWith("/")) writeFileSync(join(staging, rel), data);
+          }
+          mkdirSync(staging, { recursive: true });
+        },
+      },
+      swapped: () => staging,
+    };
+  }
+
+  for (const step of ["Checking the extracted files", "Moving into place"]) {
+    test(`reached by name, swapped at "${step}": refused, nothing published, the newcomer untouched`, async () => {
+      workspaceOptions.viaProc = false;
+      const path = await put("many.zip", makeZip([{ name: "a.txt", data: "a" }, { name: "b.txt", data: "b" }]));
+      const { reporter, swapped } = swapsAt(step, { "out/keep.txt": "someone else's" });
+      await expect(extractArchive(reporter, path, dest)).rejects.toThrow("was replaced by something else");
+      expect(existsSync(join(dest, "many"))).toBe(false);
+      expect(readdirSync(join(swapped(), "out"))).toEqual(["keep.txt"]);
+    });
+  }
+
+  test("reached by name, swapped after publishing: an empty folder in the newcomer is not removed", async () => {
+    workspaceOptions.viaProc = false;
+    const path = await put("one.tar", makeTar([{ name: "app", type: "5" }, { name: "app/f", data: "f" }]));
+    let staging = "";
+    const reporter = {
+      ...ctx,
+      log: (s: string) => {
+        lines.push(s);
+        if (!s.startsWith("Extracted ")) return;
+        staging = join(dest, readdirSync(dest).find(n => n.startsWith(".anpan-extract-"))!);
+        renameSync(staging, `${staging}-moved`);
+        mkdirSync(join(staging, "out"), { recursive: true });
+      },
+    };
+    expect(await extractArchive(reporter, path, dest)).toBe(join(dest, "app"));
+    expect(existsSync(join(staging, "out"))).toBe(true);
+  });
+
+  test("in the service's private folder, nothing is staged where others can write", async () => {
+    workspaceOptions.viaProc = false;
+    const own = join(root, "private");
+    workspaceOptions.privateDir = () => own;
+    const path = await put("many.zip", makeZip([{ name: "a.txt", data: "a" }, { name: "b.txt", data: "b" }]));
+    const seen: string[][] = [];
+    const reporter = { ...ctx, step: (s: string) => { lines.push(s); if (s === "Checking the extracted files") seen.push(readdirSync(dest), readdirSync(own)); } };
+    expect(await extractArchive(reporter, path, dest)).toBe(join(dest, "many"));
+    expect(seen[0]).toEqual(["many.zip"]);
+    expect(seen[1]!.length).toBe(1);
+    expect(statSync(own).mode & 0o777).toBe(0o700);
+    expect(readdirSync(own)).toEqual([]);
+    expect(readdirSync(join(dest, "many")).sort()).toEqual(["a.txt", "b.txt"]);
+  });
+
+  test("a private folder others can enter is not used", async () => {
+    workspaceOptions.viaProc = false;
+    const own = join(root, "private");
+    mkdirSync(own);
+    chmodSync(own, 0o755);
+    workspaceOptions.privateDir = () => own;
+    const path = await put("many.zip", makeZip([{ name: "a.txt", data: "a" }, { name: "b.txt", data: "b" }]));
+    let staged: string[] = [];
+    const reporter = { ...ctx, step: (s: string) => { lines.push(s); if (s === "Checking the extracted files") staged = readdirSync(dest); } };
+    expect(await extractArchive(reporter, path, dest)).toBe(join(dest, "many"));
+    expect(staged.some(n => n.startsWith(".anpan-extract-"))).toBe(true);
+    expect(readdirSync(own)).toEqual([]);
   });
 
   test("swapped while it is checked, then published: the result is what was extracted", async () => {

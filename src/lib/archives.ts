@@ -36,6 +36,7 @@ import { lstat, mkdir, open, readdir, readlink, realpath, rename, rm, rmdir, sta
 import type { Stats } from "node:fs";
 import { totalmem } from "node:os";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { envConfig } from "../env-config";
 import { JobError, type JobContext } from "./jobs";
 import { canonicalOf } from "./path-guard";
 import { renameNoReplace as kernelRenameNoReplace, type RenameNoReplaceResult } from "./rename-noreplace";
@@ -339,6 +340,11 @@ async function publishByCopy(staged: string, dir: string, name: string, ext: str
   const handle = created.handle!;
   try {
     await Bun.write(Bun.file(handle.fd), Bun.file(staged));
+    // The copy went into the open file; its name must still lead to that file, or success
+    // would be reported for something else put there meanwhile.
+    if (!sameFile(await handle.stat(), await lstat(out).catch(() => null))) {
+      throw new JobError(`${basename(out)} was replaced while it was written; it is left as it is`);
+    }
     return out;
   } catch (err) {
     if (sameFile(await handle.stat(), await lstat(out).catch(() => null))) await rm(out, { force: true });
@@ -955,17 +961,12 @@ async function extractOpened(
   }
   ctx.throwIfCancelled();
 
-  const staging = join(destDir, stagingName());
-  // The workspace: open to its owner alone (the service: root) while the archive is extracted
-  // into it and checked. Everything below changes things by path inside it, and a folder the
-  // archive makes may be writable by anyone: shut, no other user can reach in to swap a
-  // checked entry for a link elsewhere before it is changed or removed.
-  await mkdir(staging, { mode: 0o700 });
-  const ws = await pinWorkspace(staging);
+  const ws = await makeWorkspace(destDir);
   // What the archive goes into, inside the workspace, made with a new folder's mode: when the
   // archive has no single folder at its top, this is the folder published.
   const work = join(ws.path, "out");
   let published = false;
+  let source = work;
   try {
     await mkdir(work);
     ctx.step(`Extracting ${plural(files, "file", "files")}`);
@@ -985,11 +986,16 @@ async function extractOpened(
     const top = await readdir(work);
     const single = top.length === 1 ? join(work, top[0]!) : null;
     const singleIsDir = single ? (await lstat(single)).isDirectory() : false;
-    const source = single && singleIsDir ? single : work;
+    source = single && singleIsDir ? single : work;
     const finalName = single && singleIsDir ? top[0]! : archiveStem(name);
+    // What is to be published, to tell it from anything put in its place later.
+    const extracted = await lstat(source);
+    const unchanged = async () => ws.bound || (await ws.stillOurs() && sameFile(extracted, await lstat(source).catch(() => null)));
+    const replaced = new JobError(`The folder ${name} was being extracted into was replaced by something else; nothing was kept`);
 
     ctx.step("Checking the extracted files");
     const result = await sanitizeExtracted(source);
+    if (!(await unchanged())) throw replaced;
     if (result.removed) ctx.log(`Removed ${plural(result.removed, "link or special file", "links or special files")} leading outside the folder`);
     // More files or bytes than the index listed can only come from an archive rewritten in
     // place while it was extracted. (Folders are not compared: a zip may imply folders it
@@ -1003,69 +1009,125 @@ async function extractOpened(
     ctx.commit();
 
     ctx.step("Moving into place");
+    if (!(await unchanged())) throw replaced;
     const target = await publishDir(source, destDir, finalName, { log: line => ctx.log(line) });
     published = true;
+    // Where the workspace is reached by its name, the move went by name too: success is
+    // reported only for the folder that was checked.
+    if (!ws.bound && !sameFile(extracted, await lstat(target).catch(() => null))) {
+      throw new JobError(`${basename(target)} is not what was extracted: the folder was replaced as it was moved into place, and is left as it is`);
+    }
     ctx.log(`Extracted ${plural(result.files, "file", "files")} and ${plural(result.dirs, "folder", "folders")} into ${basename(target)}`);
     return target;
   } finally {
-    await ws.dispose(published, line => ctx.log(line));
+    await ws.dispose(published, source === work, line => ctx.log(line));
   }
 }
 
-/** The staging folder, held open from the moment it is made until the job is done with it. */
+/** How extraction finds a workspace no other writer can take over. Changed only by tests. */
+export const workspaceOptions = {
+  /** On Linux, reach the workspace through /proc/self/fd (see makeWorkspace). */
+  viaProc: true,
+  /** A folder of the service's own to work in where /proc is not available, or null. */
+  privateDir: (): string | null => join(envConfig.RUNTIME_CONFIG_DIR, "archive-work"),
+};
+
+/** The staging folder for one extraction, held open until the job is done with it. */
 interface Workspace {
-  /** The path to work under: the held folder itself, whatever its name in destDir now holds. */
+  /** The path to work under. */
   path: string;
-  /** Clear out what is left in the folder, then remove it if its name still holds it. */
-  dispose(published: boolean, log: (line: string) => void): Promise<void>;
+  /** Whether `path` reaches the workspace itself, so no other writer can swap it. */
+  bound: boolean;
+  /** Whether the workspace's name still holds it. */
+  stillOurs(): Promise<boolean>;
+  /** Clear out what is left in the workspace, then remove it while its name still holds it. */
+  dispose(published: boolean, outPublished: boolean, log: (line: string) => void): Promise<void>;
 }
 
 /**
- * Open the staging folder just made, and give the path to work under.
+ * Make the workspace for an extraction into `destDir`, on the same filesystem so the result
+ * can be renamed into place. Open to the service alone (mode 0700): a folder the archive
+ * makes may be writable by anyone, and shut, no other user can reach in to swap a checked
+ * entry for a link elsewhere before it is changed or removed. Then, so that no writer in
+ * `destDir` can rename the workspace away and put another folder at its name:
  *
- * On Linux that path is /proc/self/fd/<n>, which reaches the open folder itself: everything
- * done under it (extract, check, publish, clear) happens in that one folder even if another
- * writer in destDir renames it away and puts something else at its name. Elsewhere the path
- * is the name, and a clear-out first checks the name still holds the folder.
- *
- * The folder opened must be the one made: owned by this process, shut to everyone else, and
- * empty. Another user cannot make such a folder, so a swap between the mkdir and the open is
- * refused here, and that folder is left alone.
+ *  - Linux: it is made in `destDir` and reached through /proc/self/fd/<n>, which leads to
+ *    the open folder itself, whatever its name holds now.
+ *  - Elsewhere, when the service's private folder is on the same filesystem: it is made
+ *    there, where no other writer can reach it at all.
+ *  - Otherwise it is made in `destDir` and reached by name, and every step checks that the
+ *    name still holds it: success is never reported for anything but the folder checked.
  */
-async function pinWorkspace(staging: string): Promise<Workspace> {
+async function makeWorkspace(destDir: string): Promise<Workspace> {
+  if (workspaceOptions.viaProc && await stat("/proc/self/fd").then(() => true, () => false)) {
+    return openWorkspace(join(destDir, stagingName()), "proc");
+  }
+  const own = await privateParent(destDir);
+  return openWorkspace(join(own ?? destDir, stagingName()), own ? "private" : "name");
+}
+
+/** The service's private folder, when it is one and lies on `destDir`'s filesystem. */
+async function privateParent(destDir: string): Promise<string | null> {
+  const dir = workspaceOptions.privateDir();
+  if (!dir) return null;
+  try {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const [mine, dest] = await Promise.all([lstat(dir), stat(destDir)]);
+    const euid = process.geteuid?.();
+    const isPrivate = mine.isDirectory() && (euid === undefined || mine.uid === euid) && (mine.mode & 0o077) === 0;
+    return isPrivate && mine.dev === dest.dev ? dir : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Make the folder `staging` and open it. The folder opened must be the one made: owned by
+ * this process, shut to everyone else, and empty. Another user cannot make such a folder, so
+ * a swap between the mkdir and the open is refused, and that folder is left alone.
+ */
+async function openWorkspace(staging: string, how: "proc" | "private" | "name"): Promise<Workspace> {
+  await mkdir(staging, { mode: 0o700 });
   const handle = await open(staging, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW).catch(() => null);
   const refused = new JobError(`Could not set up a private folder to extract into (${basename(staging)} is left in place)`);
   if (!handle) throw refused;
-  let path: string;
+  let path = staging;
   let made: Stats;
   try {
     made = await handle.stat();
     const euid = process.geteuid?.();
     if ((euid !== undefined && made.uid !== euid) || (made.mode & 0o777) !== 0o700) throw refused;
-    const pinned = `/proc/self/fd/${handle.fd}`;
-    path = await stat(pinned).then(s => sameFile(made, s), () => false) ? pinned : staging;
+    if (how === "proc") {
+      const pinned = `/proc/self/fd/${handle.fd}`;
+      if (!sameFile(made, await stat(pinned).catch(() => null))) throw refused;
+      path = pinned;
+    }
     if ((await readdir(path)).length > 0) throw refused;
   } catch (err) {
     await handle.close().catch(() => {});
     throw err;
   }
-  const isPinned = path !== staging;
+  const bound = how !== "name";
   const stillOurs = async () => sameFile(made, await lstat(staging).catch(() => null));
   return {
     path,
-    async dispose(published, log) {
+    bound,
+    stillOurs,
+    async dispose(published, outPublished, log) {
       try {
         const out = join(path, "out");
-        // Before publishing (failure or cancel) everything extracted goes; after, `out` is
-        // either gone (it was the folder published) or the empty folder its one folder left.
         if (!published) {
-          if (isPinned || await stillOurs()) await rm(out, { recursive: true, force: true }).catch(() => {});
-        } else {
-          await rmdir(out).catch((err: NodeJS.ErrnoException) => { if (err.code !== "ENOENT") log(`Left ${basename(staging)} in place: something was put in it`); });
+          // Failure or cancel: everything extracted goes, from the workspace itself.
+          if (bound || await stillOurs()) await rm(out, { recursive: true, force: true }).catch(() => {});
+        } else if (!outPublished) {
+          // Its one folder was moved out, leaving `out` empty. rmdir takes nothing but an
+          // empty folder; reached by name, it is tried only while the name holds ours.
+          if (bound || await stillOurs()) {
+            await rmdir(out).catch((err: NodeJS.ErrnoException) => { if (err.code !== "ENOENT") log(`Left ${basename(staging)} in place: something was put in it`); });
+          }
         }
-        // The folder itself goes by name, with rmdir, which takes nothing but an empty folder:
-        // should another have been put at the name in the instant since the check, it is
-        // removed only if empty, and anything in it is untouched.
+        // The workspace itself goes by name, with rmdir: only while the name still holds it,
+        // and only if it is empty, so nothing in another folder put there can be lost.
         if (await stillOurs()) await rmdir(staging).catch(() => log(`Left ${basename(staging)} in place: it is not empty`));
         else if (await lstat(staging).then(() => true, () => false)) log(`Left ${basename(staging)} in place: it is no longer the folder this extracted into`);
       } finally {
