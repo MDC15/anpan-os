@@ -1,13 +1,16 @@
 import { useState } from "react";
 import Editor from "@monaco-editor/react";
-import { Loader2, Plus } from "lucide-react";
+import { FolderOpen, Loader2, Plus, RotateCw } from "lucide-react";
 import { DEFAULT_ENV_FILE, isEnvFileName } from "../../../../../constants/env-file";
 
 /** One file the switcher offers. */
 export interface EnvFileEntry {
   name:     string;
-  /** On disk in the stack folder; false for a file named by `env_file:` or added here. */
-  exists:   boolean;
+  /**
+   * On disk in the stack folder; false for a file named by `env_file:` or added here that
+   * is not; null when that is not known (the folder could not be listed).
+   */
+  exists:   boolean | null;
   /** Services whose `env_file:` names it, in the compose file as it is being edited. */
   services: string[];
   /** Edited here and not deployed yet. */
@@ -22,9 +25,17 @@ interface Props {
   value:    string | null;
   /** Why the selected file could not be loaded, if it could not. */
   error?:   string;
+  /** Read the selected file again, after `error`. */
+  onRetry:  () => void;
+  /** Why the stack folder's env files could not be listed, if they could not. */
+  listError?: string;
+  /** List them again, after `listError`. */
+  onRetryList: () => void;
   onChange: (v: string) => void;
   /** Add a file by a name {@link isEnvFileName} accepts and that is not listed yet. */
   onAdd:    (name: string) => void;
+  /** Open the stack folder in the file manager; absent when it cannot be (no button). */
+  onOpenFolder?: () => void;
 }
 
 const EDITOR_OPTIONS = {
@@ -49,7 +60,7 @@ const mono = "font-mono text-gray-400";
  * `env_file:`, whatever they are called. Edits are kept by the dialog and written by its
  * Save & Deploy, with the compose file, so a refused deploy puts every file back.
  */
-export function EnvFilesTab({ files, selected, onSelect, value, error, onChange, onAdd }: Props) {
+export function EnvFilesTab({ files, selected, onSelect, value, error, onRetry, listError, onRetryList, onChange, onAdd, onOpenFolder }: Props) {
   const [adding, setAdding]     = useState(false);
   const [newName, setNewName]   = useState("");
   const [nameError, setNameError] = useState("");
@@ -83,17 +94,17 @@ export function EnvFilesTab({ files, selected, onSelect, value, error, onChange,
               type="button"
               onClick={() => onSelect(f.name)}
               aria-pressed={f.name === selected}
-              title={f.exists ? f.name : `${f.name} does not exist yet; the next install or deploy creates it`}
+              title={f.exists === false ? `${f.name} does not exist yet; the next install or deploy creates it` : f.name}
               className={`flex items-center gap-1.5 text-xs font-mono px-3 py-1 rounded-full transition-colors
                 ${f.name === selected
                   ? "bg-amber-500 text-black font-medium"
-                  : f.exists || f.name === DEFAULT_ENV_FILE
+                  : f.exists !== false || f.name === DEFAULT_ENV_FILE
                     ? "text-gray-400 hover:text-gray-200 hover:bg-gray-800"
                     : "text-gray-600 hover:text-gray-300 hover:bg-gray-800"
                 }`}
             >
               {f.name}
-              {!f.exists && f.name !== DEFAULT_ENV_FILE && <span className="font-sans opacity-70">(new)</span>}
+              {f.exists === false && f.name !== DEFAULT_ENV_FILE && <span className="font-sans opacity-70">(new)</span>}
               {f.dirty && (
                 <span
                   className={`w-1.5 h-1.5 rounded-full ${f.name === selected ? "bg-black/70" : "bg-amber-400"}`}
@@ -114,7 +125,15 @@ export function EnvFilesTab({ files, selected, onSelect, value, error, onChange,
                 autoFocus
                 value={newName}
                 onChange={e => { setNewName(e.target.value); setNameError(""); }}
-                onKeyDown={e => { if (e.key === "Escape") { setAdding(false); setNameError(""); } }}
+                onKeyDown={e => {
+                  if (e.key !== "Escape") return;
+                  // Only the name field closes. Dialog closes on an Escape reaching window;
+                  // React's stopPropagation stops the native event at React's root, below it.
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setAdding(false);
+                  setNameError("");
+                }}
                 placeholder="name.env"
                 aria-label="New env file name"
                 aria-invalid={nameError !== ""}
@@ -140,8 +159,30 @@ export function EnvFilesTab({ files, selected, onSelect, value, error, onChange,
               <Plus size={12} /> New file
             </button>
           )}
+          {onOpenFolder && (
+            <button
+              type="button"
+              onClick={onOpenFolder}
+              title="Open the stack folder in Files, to rename or delete env files"
+              className="flex items-center gap-1 text-xs px-2 py-1 rounded-lg text-gray-500 hover:text-gray-200 hover:bg-gray-800 transition-colors"
+            >
+              <FolderOpen size={12} /> Open in Files
+            </button>
+          )}
         </div>
         {nameError && <p className="text-xs text-red-400">{nameError}</p>}
+        {listError && (
+          <p className="flex items-center gap-2 text-xs text-red-400">
+            <span>Could not list the stack's env files: {listError}</span>
+            <button
+              type="button"
+              onClick={onRetryList}
+              className="flex items-center gap-1 px-2 py-0.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-white transition-colors"
+            >
+              <RotateCw size={11} /> Retry
+            </button>
+          </p>
+        )}
 
         <p className="text-xs text-gray-500 leading-relaxed">
           {selected === DEFAULT_ENV_FILE ? (
@@ -171,8 +212,15 @@ export function EnvFilesTab({ files, selected, onSelect, value, error, onChange,
 
       <div className="flex-1 min-h-0 rounded-lg overflow-hidden border border-gray-700">
         {error ? (
-          <div className="h-full bg-[#1e1e1e] flex items-center justify-center px-6 text-center text-red-400 text-sm">
-            {error}
+          <div className="h-full bg-[#1e1e1e] flex flex-col items-center justify-center gap-3 px-6 text-center text-red-400 text-sm">
+            <span>{error}</span>
+            <button
+              type="button"
+              onClick={onRetry}
+              className="flex items-center gap-1.5 text-xs px-3 py-1 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-white transition-colors"
+            >
+              <RotateCw size={12} /> Retry
+            </button>
           </div>
         ) : value === null ? (
           <div className="h-full bg-[#1e1e1e] flex items-center justify-center text-gray-600 text-sm">
@@ -180,8 +228,10 @@ export function EnvFilesTab({ files, selected, onSelect, value, error, onChange,
           </div>
         ) : (
           <Editor
-            // One model per file, so undo history and cursor do not carry across files.
-            path={`env-files/${selected}`}
+            // A fresh editor, and with it a fresh model, per file; unmounting disposes it.
+            // No `path`: the library keeps a model per path and never disposes the ones not
+            // shown, so `app.env` of one stack would come back in another stack's dialog.
+            key={selected}
             height="100%"
             defaultLanguage="ini"
             theme="vs-dark"
