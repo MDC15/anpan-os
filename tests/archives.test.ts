@@ -279,6 +279,14 @@ describe("extract", () => {
     expect(lines).toContain("Removed 1 link or special file leading outside the folder");
   });
 
+  test("a zip with a tarball in front is extracted as the zip whose index was checked", async () => {
+    const tar = makeTar([{ name: "from-tar.txt", data: "tar" }]);
+    const zip = makeZip([{ name: "from-zip.txt", data: "zip" }]);
+    const path = await put("prefixed.zip", new Uint8Array([...tar, ...zip]));
+    const out = await extractArchive(ctx, path, dest);
+    expect(readdirSync(out)).toEqual(["from-zip.txt"]);
+  });
+
   test("hard links and devices in a tar are not created", async () => {
     await Bun.write(join(root, "victim"), "outside");
     const path = await put("odd.tar", makeTar([

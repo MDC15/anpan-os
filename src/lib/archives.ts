@@ -865,7 +865,10 @@ async function extractOpened(
   try {
     ctx.step(`Extracting ${plural(files, "file", "files")}`);
     try {
-      await new Bun.Archive(file).extract(staging);
+      // The format is the one whose index was read and checked: left to itself, Bun guesses
+      // from the contents, and would read a zip with a tarball in front of it as that tarball.
+      // A tar.gz is still "tar" here; Bun takes off the gzip layer of either kind.
+      await new Bun.Archive(file, { format: kind === "zip" ? "zip" : "tar" }).extract(staging);
     } catch (err) {
       throw extractFailure(err, name);
     }
