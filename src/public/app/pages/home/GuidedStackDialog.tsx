@@ -313,7 +313,7 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
     if (name === DEFAULT_ENV_FILE || extraEnv[name] || extraEnvErrors[name] || !serverEnvFiles.includes(name)) return;
     let cancelled = false;
     void (async () => {
-      const { data, error: err } = await api.api.compose.stacks({ name: stack.name }).envfile.get({ query: { file: name } });
+      const { data, error: err } = await api.api.compose.stacks({ name: stack.name }).envfiles({ file: name }).get();
       if (cancelled) return;
       const content = (data as { content?: string } | null)?.content;
       if (content !== undefined) {

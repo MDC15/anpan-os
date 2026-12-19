@@ -1,5 +1,5 @@
 import { Elysia, t, sse } from "elysia";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { stat } from "node:fs/promises";
 import { authGuard } from "./authGuard";
 import { config } from "../config";
@@ -22,6 +22,7 @@ import { listTags } from "../lib/registry";
 import { loadDockerCredentials } from "../lib/docker-credentials";
 import { HOST_LINKS_BODY } from "./routeDocker";
 import { checkHostLinks } from "../lib/host-links";
+import { isWithinAny } from "../lib/path-guard";
 import { EnvFileError, listEnvFiles, readEnvFile, writeEnvFile } from "../lib/env-files";
 import { DEFAULT_ENV_FILE } from "../constants/env-file";
 import { MAX_ENV_FILES } from "../lib/stack-ops";
@@ -50,17 +51,66 @@ const ENV_FILES_SCHEMA = t.Optional(t.Record(t.String(), t.String(), {
     + "Names are plain and end in .env; `.env` itself goes in `env`. Files not named are left as they are.",
 }));
 
-/** `?file=`: which env file of the stack, `.env` when absent. */
-const ENV_FILE_QUERY = t.Object({
-  file: t.Optional(t.String({ description: "The env file's name in the stack folder: `.env` (the default) or a plain name ending in .env" })),
-});
-
 /** An env file refusal as a status and body; anything else is rethrown. */
 function envFileRefusal(set: { status?: number | string }, err: unknown): { error: string } {
   if (!(err instanceof EnvFileError)) throw err;
   set.status = err.status;
   return { error: err.message };
 }
+
+/** The env file `file` of `stack`, for the read routes: 404 when there is none. */
+async function readStackEnvFile(set: { status?: number | string }, stack: string, file: string): Promise<{ content: string } | { error: string }> {
+  try {
+    const content = await readEnvFile(join(config.composeFolder, stack), file);
+    if (content === null) { set.status = 404; return { error: "not found" }; }
+    return { content };
+  } catch (err) {
+    return envFileRefusal(set, err);
+  }
+}
+
+/**
+ * Write the env file `file` of `stack`, for the write routes, outside any job.
+ *
+ * Exclusive with every job on the stack from start to end (see JobManager.holdFiles). A
+ * check only before the write would leave a redeploy free to start meanwhile, snapshot the
+ * old content and, refused, put it back over this acknowledged write; or this write could
+ * land after a deploy's config check, so that Compose starts on contents nobody checked.
+ */
+async function writeStackEnvFile(
+  set: { status?: number | string }, stack: string, file: string, content: string,
+): Promise<{ ok: true } | { error: string; job?: JobSummary }> {
+  const dir = join(config.composeFolder, stack);
+  // Written only into a stack folder that exists: creating one here would make a
+  // half-stack whose name an install then refuses as taken.
+  if (!(await stat(dir).then(s => s.isDirectory(), () => false))) {
+    set.status = 404;
+    return { error: `Stack "${stack}" has no folder in the compose folder` };
+  }
+  // After the await, with none between it and the write: a job that took the stack while
+  // the folder was looked up is seen here, and one started from now on waits for release.
+  const held = jobs.holdFiles(stack);
+  if (!held.ok) {
+    set.status = 409;
+    return { error: `"${held.busyWith.title}" is still running for this stack`, job: held.busyWith };
+  }
+  try {
+    await writeEnvFile(dir, file, content);
+    return { ok: true };
+  } catch (err) {
+    if (err instanceof EnvFileError) return envFileRefusal(set, err);
+    set.status = 500;
+    return { error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    held.release();
+  }
+}
+
+/** `:file`, the env file named in the path. */
+const ENV_FILE_PARAMS = t.Object({
+  name: t.String(),
+  file: t.String({ description: "The env file's name in the stack folder: `.env` or a plain name ending in .env (letters, digits, \".\", \"_\", \"-\")" }),
+});
 
 /**
  * The deploy metadata as stored, or why its host links were refused.
@@ -133,8 +183,9 @@ function answer(
  * GET  /api/compose/stacks/:name/logs        — docker compose logs --tail=100
  * GET  /api/compose/stacks/:name/install-log — the stack's persisted operation log
  * GET  /api/compose/stacks/:name/file        — download the compose file
- * GET     /api/compose/stacks/:name/envfiles — list the stack's env files (.env, *.env)
- * GET/PUT /api/compose/stacks/:name/envfile  — read or write one: ?file=, `.env` by default
+ * GET     /api/compose/stacks/:name/envfiles       — list the stack's env files (.env, *.env)
+ * GET/PUT /api/compose/stacks/:name/envfiles/:file — read or write one of them by name
+ * GET/PUT /api/compose/stacks/:name/envfile        — read or write the stack's .env
  */
 /**
  * Compose endpoints that never invoke Docker, by method and path.
@@ -159,8 +210,9 @@ const DOCKER_FREE_ROUTES: { method: string; pattern: RegExp }[] = [
   { method: "GET", pattern: /^\/api\/compose\/tags$/ },
   { method: "GET", pattern: /^\/api\/compose\/compose-sources$/ },
   { method: "GET", pattern: /^\/api\/compose\/stacks\/[^/]+\/(install-log|file|compose-source|envfile|envfiles)$/ },
+  { method: "GET", pattern: /^\/api\/compose\/stacks\/[^/]+\/envfiles\/[^/]+$/ },
   // Writing an env file touches no container; the compose file's PUT does, so it is absent.
-  { method: "PUT", pattern: /^\/api\/compose\/stacks\/[^/]+\/envfile$/ },
+  { method: "PUT", pattern: /^\/api\/compose\/stacks\/[^/]+\/(envfile|envfiles\/[^/]+)$/ },
 ];
 
 /** True when the request needs a reachable Docker daemon. Exported for tests. */
@@ -502,62 +554,54 @@ export function composePlugin(jwtSecret: string) {
 
     /**
      * The stack's env files: `.env` and any `*.env` beside it, and the ones its compose
-     * file names under `env_file:` (which may not exist yet). Links are not listed.
+     * file names under `env_file:` (which may not exist yet). Links are not listed. Also
+     * the folder they are in, and whether the file manager may open it.
      */
     .get("/stacks/:name/envfiles", async ({ params, set }) => {
-      const listing = await listEnvFiles(join(config.composeFolder, params.name));
+      const dir = resolve(config.composeFolder, params.name);
+      const listing = await listEnvFiles(dir);
       if (!listing) { set.status = 404; return { error: `Stack "${params.name}" has no folder in the compose folder` }; }
-      return listing;
+      return { ...listing, dir, browsable: isWithinAny(dir, [config.filesRoot]) };
     }, {
       detail: { summary: "List a stack's env files" },
     })
 
-    /** One env file of the stack, `.env` unless `?file=` names another. */
-    .get("/stacks/:name/envfile", async ({ params, query, set }) => {
-      try {
-        const content = await readEnvFile(join(config.composeFolder, params.name), query.file ?? DEFAULT_ENV_FILE);
-        if (content === null) { set.status = 404; return { error: "not found" }; }
-        return { content };
-      } catch (err) {
-        return envFileRefusal(set, err);
-      }
-    }, {
-      query: ENV_FILE_QUERY,
+    /**
+     * One env file of the stack, by name. A path of its own rather than a query on
+     * /envfile: a server that predates named files would ignore an unknown query and
+     * answer with `.env`, where it answers this path with 404.
+     */
+    .get("/stacks/:name/envfiles/:file", ({ params, set }) => readStackEnvFile(set, params.name, params.file), {
+      params: ENV_FILE_PARAMS,
       detail: { summary: "Read one of a stack's env files" },
     })
 
     /**
-     * Write one env file of the stack, `.env` unless `?file=` names another. Nothing is
-     * redeployed: the deploy routes take env files too, and are what the editor uses.
+     * Write one env file of the stack, by name. Nothing is redeployed: the deploy routes
+     * take env files too, and are what the editor uses.
      */
     .put(
-      "/stacks/:name/envfile",
-      async ({ params, query, body, set }) => {
-        const name = query.file ?? DEFAULT_ENV_FILE;
-        // A job holding the stack may have checked the current env files (ports, values)
-        // and be about to start it; a write now would change what Compose reads after it.
-        const holder = busy(set, params.name);
-        if (holder) return holder;
-        const dir = join(config.composeFolder, params.name);
-        // Written only into a stack folder that exists: creating one here would make a
-        // half-stack whose name an install then refuses as taken.
-        if (!(await stat(dir).then(s => s.isDirectory(), () => false))) {
-          set.status = 404;
-          return { error: `Stack "${params.name}" has no folder in the compose folder` };
-        }
-        try {
-          await writeEnvFile(dir, name, body.content);
-          return { ok: true };
-        } catch (err) {
-          if (err instanceof EnvFileError) return envFileRefusal(set, err);
-          set.status = 500;
-          return { error: err instanceof Error ? err.message : String(err) };
-        }
-      },
+      "/stacks/:name/envfiles/:file",
+      ({ params, body, set }) => writeStackEnvFile(set, params.name, params.file, body.content),
       {
-        query: ENV_FILE_QUERY,
+        params: ENV_FILE_PARAMS,
         body: t.Object({ content: t.String() }),
         detail: { summary: "Write one of a stack's env files (no redeploy)" },
+      },
+    )
+
+    /** The stack's `.env`. */
+    .get("/stacks/:name/envfile", ({ params, set }) => readStackEnvFile(set, params.name, DEFAULT_ENV_FILE), {
+      detail: { summary: "Read a stack's .env" },
+    })
+
+    /** Write the stack's `.env`, as /envfiles/.env does. Nothing is redeployed. */
+    .put(
+      "/stacks/:name/envfile",
+      ({ params, body, set }) => writeStackEnvFile(set, params.name, DEFAULT_ENV_FILE, body.content),
+      {
+        body: t.Object({ content: t.String() }),
+        detail: { summary: "Write a stack's .env (no redeploy)" },
       },
     )
 

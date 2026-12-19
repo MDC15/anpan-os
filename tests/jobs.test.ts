@@ -165,3 +165,59 @@ describe("JobManager", () => {
     release();
   });
 });
+
+describe("holdFiles: a write of a stack's files outside any job", () => {
+  test("is refused, with the job, while a job holds the stack", async () => {
+    const manager = new JobManager();
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const job = manager.start({ kind: "redeploy", title: "Redeploy w", stack: "w" }, () => gate);
+    if (!job.ok) throw new Error("not started");
+    const held = manager.holdFiles("w");
+    expect(held.ok).toBe(false);
+    if (!held.ok) expect(held.busyWith.id).toBe(job.job.id);
+    release();
+    await settled(manager, job.job.id);
+    const after = manager.holdFiles("w");
+    expect(after.ok).toBe(true);
+    if (after.ok) after.release();
+  });
+
+  test("holds a job started for the stack meanwhile until every write has ended", async () => {
+    const manager = new JobManager();
+    const first = manager.holdFiles("x");
+    const second = manager.holdFiles("x");
+    if (!first.ok || !second.ok) throw new Error("not held");
+    let ran = false;
+    const job = manager.start({ kind: "redeploy", title: "Redeploy x", stack: "x" }, async () => { ran = true; });
+    // Started at once (the route answers 202) and holding the stack, so no new write begins...
+    expect(job.ok).toBe(true);
+    if (!job.ok) return;
+    expect(manager.holdFiles("x").ok).toBe(false);
+    // ...but its body waits for the writes already under way.
+    await Bun.sleep(20);
+    expect(ran).toBe(false);
+    first.release();
+    first.release();   // twice is once
+    await Bun.sleep(20);
+    expect(ran).toBe(false);
+    second.release();
+    expect((await settled(manager, job.job.id)).status).toBe("done");
+    expect(ran).toBe(true);
+  });
+
+  test("keeps out a job claiming the stack as it goes, and other stacks are not held", async () => {
+    const manager = new JobManager();
+    const held = manager.holdFiles("y");
+    if (!held.ok) throw new Error("not held");
+    const claimed: boolean[] = [];
+    const bulk = manager.start({ kind: "update-all", title: "Update y, z" }, async ctx => {
+      claimed.push(await ctx.withStack("y", async () => {}));
+      claimed.push(await ctx.withStack("z", async () => {}));
+    });
+    if (!bulk.ok) throw new Error("not started");
+    await settled(manager, bulk.job.id);
+    expect(claimed).toEqual([false, true]);
+    held.release();
+  });
+});

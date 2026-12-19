@@ -146,7 +146,7 @@ async function otherEnvFiles(call: ApiCall, name: string): Promise<Record<string
   const files = ((list.body as { files?: string[] }).files ?? []).filter(f => f !== ".env");
   const out: Record<string, string | null> = {};
   for (const file of files) {
-    const res = await call("GET", `/api/compose/stacks/${path(name)}/envfile?file=${path(file)}`);
+    const res = await call("GET", `/api/compose/stacks/${path(name)}/envfiles/${path(file)}`);
     out[file] = res.status < 400 ? (res.body as { content?: string }).content ?? null : null;
   }
   return out;

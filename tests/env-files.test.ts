@@ -6,7 +6,7 @@
  * regular file, for reading and writing alike. No Docker is involved.
  */
 import { test, expect, describe, beforeAll, beforeEach, afterAll, spyOn } from "bun:test";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { Stats } from "node:fs";
 import { chown, lstat, mkdir, open, readdir, rm, stat, symlink, chmod, writeFile, type FileHandle } from "node:fs/promises";
 import { createApp } from "../src/app";
@@ -16,6 +16,7 @@ import { EnvFileError, listEnvFiles, readEnvFile, writeEnvFile } from "../src/li
 import { stackDir } from "../src/lib/stack-ops";
 import { config } from "../src/config";
 import { commands } from "../src/lib/commands";
+import { jobs, processRunner } from "../src/lib/jobs";
 
 const STACK = "envf-stack";
 const dir = stackDir(STACK);
@@ -280,53 +281,116 @@ describe("routes", () => {
   }
   const base = `/api/compose/stacks/${STACK}`;
 
-  test("GET envfiles lists the stack's env files", async () => {
+  test("GET envfiles lists the stack's env files, their folder, and whether Files may open it", async () => {
     await writeFile(join(dir, ".env"), "A=1\n");
     await writeFile(join(dir, "gopeed.env"), "B=1\n");
     const res = await call("GET", `${base}/envfiles`);
     expect(res.status).toBe(200);
     expect(res.body.files).toEqual([".env", "gopeed.env"]);
+    expect(res.body.dir).toBe(resolve(dir));
+    expect(res.body.browsable).toBe(true);   // filesRoot is "/" here
     expect((await call("GET", "/api/compose/stacks/envf-none/envfiles")).status).toBe(404);
   });
 
-  test("GET envfile reads .env by default, and the file ?file= names", async () => {
+  test("GET envfile reads .env only; GET envfiles/:file reads the file it names", async () => {
     await writeFile(join(dir, DEFAULT_ENV_FILE), "A=1\n");
     await writeFile(join(dir, "gopeed.env"), "B=1\n");
     expect((await call("GET", `${base}/envfile`)).body).toEqual({ content: "A=1\n" });
-    expect((await call("GET", `${base}/envfile?file=gopeed.env`)).body).toEqual({ content: "B=1\n" });
-    expect((await call("GET", `${base}/envfile?file=missing.env`)).status).toBe(404);
+    // A query on the .env route names nothing: it is not read as a file name.
+    expect((await call("GET", `${base}/envfile?file=gopeed.env`)).body).toEqual({ content: "A=1\n" });
+    expect((await call("GET", `${base}/envfiles/gopeed.env`)).body).toEqual({ content: "B=1\n" });
+    expect((await call("GET", `${base}/envfiles/.env`)).body).toEqual({ content: "A=1\n" });
+    expect((await call("GET", `${base}/envfiles/missing.env`)).status).toBe(404);
   });
 
-  test("PUT envfile writes .env by default, and the file ?file= names, keeping its mode", async () => {
+  test("PUT envfile writes .env; PUT envfiles/:file the file it names, keeping its mode", async () => {
     expect((await call("PUT", `${base}/envfile`, { content: "A=2\n" })).status).toBe(200);
     expect(await Bun.file(join(dir, ".env")).text()).toBe("A=2\n");
     expect(await modeOf(join(dir, ".env"))).toBe(0o600);
 
     await writeFile(join(dir, "oidc.env"), "OLD=1\n");
     await chmod(join(dir, "oidc.env"), 0o640);
-    expect((await call("PUT", `${base}/envfile?file=oidc.env`, { content: "NEW=1\n" })).status).toBe(200);
+    expect((await call("PUT", `${base}/envfiles/oidc.env`, { content: "NEW=1\n" })).status).toBe(200);
     expect(await Bun.file(join(dir, "oidc.env")).text()).toBe("NEW=1\n");
     expect(await modeOf(join(dir, "oidc.env"))).toBe(0o640);
   });
 
   test("traversal, separators and other names are refused with 422, for reading and writing", async () => {
-    for (const file of ["../envf-outside.env", "..%2Fenvf-outside.env", "sub%2Fx.env", "docker-compose.yml", "..env", "x%00.env"]) {
-      expect((await call("GET", `${base}/envfile?file=${file}`)).status).toBe(422);
-      expect((await call("PUT", `${base}/envfile?file=${file}`, { content: "X=1\n" })).status).toBe(422);
+    for (const file of ["..%2Fenvf-outside.env", "sub%2Fx.env", "docker-compose.yml", "..env", "x%00.env", "x%20.env"]) {
+      expect((await call("GET", `${base}/envfiles/${file}`)).status).toBe(422);
+      expect((await call("PUT", `${base}/envfiles/${file}`, { content: "X=1\n" })).status).toBe(422);
     }
     expect(await Bun.file(outside).text()).toBe("SECRET=outside\n");
+    expect(await readdir(dir)).toEqual([]);
   });
 
   test("a link is neither read nor written through", async () => {
     await symlink(outside, join(dir, "linked.env"));
-    expect((await call("GET", `${base}/envfile?file=linked.env`)).status).toBe(422);
-    expect((await call("PUT", `${base}/envfile?file=linked.env`, { content: "PWNED=1\n" })).status).toBe(422);
+    expect((await call("GET", `${base}/envfiles/linked.env`)).status).toBe(422);
+    expect((await call("PUT", `${base}/envfiles/linked.env`, { content: "PWNED=1\n" })).status).toBe(422);
     expect(await Bun.file(outside).text()).toBe("SECRET=outside\n");
+  });
+
+  test("PUT is refused with the job while a job holds the stack", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const job = jobs.start({ kind: "redeploy", title: `Redeploy ${STACK}`, stack: STACK }, () => gate);
+    if (!job.ok) throw new Error("not started");
+    try {
+      for (const path of [`${base}/envfile`, `${base}/envfiles/oidc.env`]) {
+        const res = await call("PUT", path, { content: "X=1\n" });
+        expect(res.status).toBe(409);
+        expect((res.body.job as { id: string }).id).toBe(job.job.id);
+      }
+      expect(await readdir(dir)).toEqual([]);
+    } finally {
+      release();
+    }
+  });
+
+  test("a redeploy started during a PUT waits for it, so its rollback cannot erase the write", async () => {
+    await writeFile(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
+    await writeFile(join(dir, "oidc.env"), "OLD=1\n");
+    // The PUT's write stalls until the redeploy has been started.
+    let writing!: () => void;
+    const started = new Promise<void>(r => { writing = r; });
+    let letWrite!: () => void;
+    const gate = new Promise<void>(r => { letWrite = r; });
+    const realWrite = fileHandleProto.writeFile;
+    const spies = [
+      spyOn(fileHandleProto, "writeFile").mockImplementation(async function (this: FileHandle, data, options) {
+        writing();
+        await gate;
+        await realWrite.call(this, data, options);
+      }),
+      // Docker faked: there, and refusing the new files, so the redeploy rolls back.
+      spyOn(commands, "isAvailable").mockResolvedValue(true),
+      spyOn(processRunner, "capture").mockResolvedValue({ code: 1, stdout: "", stderr: "rejected" }),
+    ];
+    try {
+      const put = call("PUT", `${base}/envfiles/oidc.env`, { content: "PUT=1\n" });
+      await started;
+      const deploy = await call("PUT", `${base}/file`, {
+        content: "services:\n  web:\n    image: nginx\n", envFiles: { "oidc.env": "DEPLOY=1\n" },
+      });
+      expect(deploy.status).toBe(202);
+      letWrite();
+      expect((await put).status).toBe(200);
+      const id = (deploy.body.job as { id: string }).id;
+      for (let i = 0; i < 400 && jobs.get(id)?.job.status === "running"; i++) await Bun.sleep(5);
+      expect(jobs.get(id)?.job.status).toBe("failed");
+      // The redeploy saw the PUT's content as the file before it, and put that back.
+      expect(await Bun.file(join(dir, "oidc.env")).text()).toBe("PUT=1\n");
+    } finally {
+      letWrite();
+      for (const spy of spies) spy.mockRestore();
+    }
   });
 
   test("PUT into a stack with no folder is 404, and makes no folder", async () => {
     await rm(stackDir("envf-none"), { recursive: true, force: true });
     expect((await call("PUT", "/api/compose/stacks/envf-none/envfile", { content: "A=1\n" })).status).toBe(404);
+    expect((await call("PUT", "/api/compose/stacks/envf-none/envfiles/x.env", { content: "A=1\n" })).status).toBe(404);
     expect(await stat(stackDir("envf-none")).then(() => true, () => false)).toBe(false);
   });
 

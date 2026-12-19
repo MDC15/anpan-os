@@ -233,6 +233,11 @@ export class JobManager {
   private readonly holders = new Map<string, string>();
   /** Stack name → how many quick actions (not jobs) hold it now; see {@link hold}. */
   private readonly quick = new Map<string, number>();
+  /**
+   * Stack name → writes of its files in progress (see {@link holdFiles}), and a promise
+   * settled once the last of them ends.
+   */
+  private readonly writes = new Map<string, { count: number; idle: PromiseWithResolvers<void> }>();
   private readonly events = new Broadcast<JobEvent>();
   private counter = 0;
 
@@ -264,7 +269,8 @@ export class JobManager {
     // Taken outright: activeFor above found no job on it. A quick action's hold (see hold)
     // keeps out jobs that claim stacks as they go (a backup, a restore, a bulk update's
     // stacks); a job started for the stack itself is not held back by it, as before holds
-    // existed. Coordinating those with a stack delete is a change of its own.
+    // existed. Coordinating those with a stack delete is a change of its own. A file
+    // write's hold (see holdFiles) is the exception: the body waits for it below.
     if (spec.stack) this.holders.set(spec.stack, id);
     this.publish(job);
 
@@ -275,6 +281,9 @@ export class JobManager {
         // Inside the try: a log folder that cannot be created must fail this job and give
         // its stack back, not leave a job "running" forever with the stack held.
         if (spec.stack) ctx.logToStack(spec.stack);
+        // A file write that began before this job took the stack finishes first, so the
+        // job reads (and a refused deploy puts back) the files as that write left them.
+        if (spec.stack) await this.writesDone(spec.stack);
         await body(ctx);
         this.finish(job, ctx, job.abort.signal.aborted ? "cancelled" : "done", null);
       } catch (err) {
@@ -363,6 +372,47 @@ export class JobManager {
         if (n > 0) this.quick.set(stack, n); else this.quick.delete(stack);
       },
     };
+  }
+
+  /**
+   * Hold `stack` while one of its files (an env file) is written outside any job, so that
+   * the write and every job on the stack exclude each other from start to end.
+   *
+   * Refused, with the job, when any job holds the stack: it may have checked the files
+   * already, or be about to snapshot them for a rollback that would erase this write. Once
+   * held, a job started for the stack waits for the release before its body runs (the
+   * write is short, and refusing would turn a deploy pressed just after a save into an
+   * error); a job claiming the stack as it goes skips it, as for {@link hold}.
+   *
+   * Take it with no await between the decision to write and the call, and release it in a
+   * `finally` once the write has ended.
+   */
+  holdFiles(stack: string): { ok: true; release: () => void } | { ok: false; busyWith: JobSummary } {
+    const held = this.hold(stack, "all");
+    if (!held.ok) return held;
+    const entry = this.writes.get(stack) ?? { count: 0, idle: Promise.withResolvers<void>() };
+    entry.count++;
+    this.writes.set(stack, entry);
+    let released = false;
+    return {
+      ok: true,
+      release: () => {
+        if (released) return;
+        released = true;
+        held.release();
+        if (--entry.count > 0) return;
+        this.writes.delete(stack);
+        entry.idle.resolve();
+      },
+    };
+  }
+
+  /**
+   * Resolves once no write holds `stack`. Called by a job that already holds the stack, so
+   * {@link holdFiles} refuses new writes meanwhile and this cannot wait forever.
+   */
+  private async writesDone(stack: string): Promise<void> {
+    for (let entry = this.writes.get(stack); entry; entry = this.writes.get(stack)) await entry.idle.promise;
   }
 
   /** Whether a quick action (see {@link hold}) holds `stack` now. */
