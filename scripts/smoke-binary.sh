@@ -34,10 +34,13 @@ fail() {
   exit 1
 }
 
-VERSION_LINE="$("$BIN" --version | tail -1)"
+"$BIN" --version > "$DATA/version.txt" 2>&1 || fail "--version failed"
+VERSION_LINE="$(tail -n 1 "$DATA/version.txt")"
 echo "• $VERSION_LINE"
 if [ -n "$EXPECTED_VERSION" ]; then
-  case "$VERSION_LINE" in *"v$EXPECTED_VERSION"*) ;; *) fail "expected v$EXPECTED_VERSION";; esac
+  # The whole token: "v0.17.10" must not pass for "0.17.1".
+  VERSION_TOKEN="$(printf '%s\n' "$VERSION_LINE" | awk '{ print $2 }')"
+  [ "$VERSION_TOKEN" = "v$EXPECTED_VERSION" ] || fail "expected v$EXPECTED_VERSION, got ${VERSION_TOKEN:-nothing}"
 fi
 
 printf '[server]\nport = %s\nbind = "local"\n' "$PORT" > "$DATA/config.toml"
@@ -57,15 +60,19 @@ echo "• health: $(curl -fs "$BASE/api/health")"
 grep -q "Migrations completed successfully" "$LOG" || fail "the migrations did not report success"
 echo "• migrations ran"
 
-PAGE="$(curl -fs "$BASE/")" || fail "GET / failed"
-CSS="$(printf '%s' "$PAGE" | grep -o 'href="/[^"]*\.css"' | head -1 | sed 's/href="//; s/"$//')"
+# Each response goes to a file before it is checked. Piped straight into `grep -q` or
+# `head`, the reader can exit at its first match while curl is still writing; curl then
+# fails on the closed pipe, and with pipefail a good binary would be reported as broken.
+curl -fs -o "$DATA/page.html" "$BASE/" || fail "GET / failed"
+CSS="$(awk 'match($0, /href="\/[^"]*\.css"/) { s = substr($0, RSTART + 6, RLENGTH - 7); if (!found) { print s; found = 1 } }' "$DATA/page.html")"
 [ -n "$CSS" ] || fail "the page links no stylesheet"
+curl -fs -o "$DATA/style.css" "$BASE$CSS" || fail "GET $CSS failed"
 # A Tailwind utility the page always uses: proof the stylesheet went through Tailwind.
-curl -fs "$BASE$CSS" | grep -q 'bg-gray-950' || fail "the stylesheet $CSS has no Tailwind classes"
+grep -q 'bg-gray-950' "$DATA/style.css" || fail "the stylesheet $CSS has no Tailwind classes"
 echo "• page and styles"
 
-ICON="$(curl -fs "$BASE/anpan-icon.svg")" || fail "GET /anpan-icon.svg failed"
-case "$ICON" in "<svg"*) ;; *) fail "/anpan-icon.svg is not the SVG";; esac
+curl -fs -o "$DATA/icon.svg" "$BASE/anpan-icon.svg" || fail "GET /anpan-icon.svg failed"
+[ "$(head -c 4 "$DATA/icon.svg")" = "<svg" ] || fail "/anpan-icon.svg is not the SVG"
 echo "• logo"
 
 echo "✔ $(basename "$BIN") starts and serves"
