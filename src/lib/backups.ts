@@ -935,7 +935,7 @@ export async function runRestore(ctx: JobContext, req: RestoreRequest): Promise<
   if (req.system) {
     ctx.step("Staging the system restore");
     await stageSystem(ctx, backup, m);
-    ctx.progress(++done, total);
+    ctx.progress(done + 1, total);
   }
   if (failed.length > 0) throw new JobError(`Not restored: ${failed.join(", ")}`);
 }

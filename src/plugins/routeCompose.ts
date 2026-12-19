@@ -1,10 +1,8 @@
 import { Elysia, t, sse } from "elysia";
 import { join, resolve } from "node:path";
-import { stat } from "node:fs/promises";
 import { authGuard } from "./authGuard";
 import { config } from "../config";
 import { bins, commands } from "../lib/commands";
-import { StackStore } from "../stores/stack-store";
 import { StreamAggregator, drainStream } from "../lib/sse";
 import type { SSEMsg } from "../lib/sse";
 import { jobs, stackLogPath, type JobSummary } from "../lib/jobs";
@@ -12,7 +10,6 @@ import {
   checkInstall, checkRedeploy, hasStackFolder, runDeploy, runRepair, runStart, runUpdate, runUpdateAll, updatableDir,
   type DeployRequest, type StackMeta,
 } from "../lib/stack-ops";
-import { DockerClient } from "../lib/docker";
 import { buildComposeSourceReport, scanComposeSources } from "../lib/compose-source";
 import type { ComposeSourceReport } from "../lib/compose-source";
 import { CASAOS_APPS_DIR } from "../lib/platform";
@@ -27,7 +24,7 @@ import { EnvFileError, listEnvFiles, readEnvFile, writeEnvFile } from "../lib/en
 import { DEFAULT_ENV_FILE } from "../constants/env-file";
 import { MAX_ENV_FILES } from "../lib/stack-ops";
 
-const CONTAINER_NAME_RE = /^[a-zA-Z0-9_.\-]+$/;
+const CONTAINER_NAME_RE = /^[a-zA-Z0-9_.-]+$/;
 
 /** The tile metadata an install or redeploy may set, as the stack PATCH accepts it. */
 const META_SCHEMA = t.Object({

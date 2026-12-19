@@ -6,6 +6,8 @@
  * scopes is written from {@link API_KEY_RULES}, so a change here should be a change there.
  */
 
+import type { JobKind } from "./jobs";
+
 /** The three scopes a key can be created with, narrowest first. */
 export const API_KEY_SCOPES = ["read", "operate", "full"] as const;
 export type ApiKeyScope = (typeof API_KEY_SCOPES)[number];
@@ -176,4 +178,43 @@ export function keyMayAccess(scope: string, method: string, path: string): boole
   const rule = ruleFor(method, path);
   if (!rule || rule.minScope === null) return false;
   return SCOPE_RANK[scope as ApiKeyScope] >= SCOPE_RANK[rule.minScope];
+}
+
+/**
+ * The part of the API each kind of job belongs to, for deciding which keys may see and cancel
+ * it.
+ *
+ * /api/jobs is open to read keys, but a job carries more than its status: its title, log and
+ * error describe what it works on. For a stack job that is what /api/docker and /api/compose
+ * already show the same key. A compress or extract describes files under files.root (names,
+ * sizes, paths in error messages), which only a key that may use /api/files may learn, and
+ * cancelling one stops a file operation that only such a key could have started. So the jobs
+ * routes judge each job as a request to its area: seeing it as a GET there, cancelling it as
+ * a POST, and the table above answers as it does for the area's own routes.
+ *
+ * A Record over every kind, so a new kind does not compile until someone decides here which
+ * keys its details are for.
+ */
+export const JOB_KIND_AREA: Readonly<Record<JobKind, string>> = {
+  "install":       "/api/jobs",
+  "redeploy":      "/api/jobs",
+  "update":        "/api/jobs",
+  "start":         "/api/jobs",
+  "update-all":    "/api/jobs",
+  "migrate":       "/api/jobs",
+  "repair":        "/api/jobs",
+  "backup":        "/api/jobs",
+  "restore":       "/api/jobs",
+  "backup-import": "/api/jobs",
+  "compress":      "/api/files",
+  "extract":       "/api/files",
+};
+
+/**
+ * Whether a key of `scope` may see a job of `kind` (list it, stream it, read its log) or
+ * cancel it. Deny by default, as {@link keyMayAccess} is. A browser session reaches every
+ * job and is not judged here.
+ */
+export function keyMayReachJob(scope: string, kind: JobKind, action: "see" | "cancel"): boolean {
+  return keyMayAccess(scope, action === "see" ? "GET" : "POST", JOB_KIND_AREA[kind]);
 }

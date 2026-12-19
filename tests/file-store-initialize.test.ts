@@ -1,10 +1,18 @@
-import { test, expect, beforeAll, afterAll } from "bun:test";
+import { test, expect, beforeEach, afterEach } from "bun:test";
+import { useFileStore } from "../src/public/app/stores/fileStore";
+import { useToastStore } from "../src/public/app/stores/toastStore";
 
 /**
  * Files' first load reads the home folder and settings, then opens a folder. Opened again
  * with a folder asked for (Open in Files) while that first load still ran, Files once went
  * there at once, and the first load then opened home last, over it. These drive the real
  * store with the network replaced, and the replies held back long enough to ask meanwhile.
+ *
+ * The stores are one per process, shared with every other test file `bun test` runs in it,
+ * in an order that differs between machines (on CI's Linux runner the upload test, whose
+ * fake refuses every listing as "offline", ran first and left that in `navError`). So each
+ * test starts from the stores' initial state with its own fake, and ends only once every
+ * request it caused has been answered, before the fake goes.
  */
 
 /** How long each listing takes, by folder. */
@@ -15,33 +23,59 @@ const listed: string[] = [];
 const listRefused = new Set<string>();
 /** The configured start folder the settings reply gives. */
 let configStartPath = "";
+/** Requests the fake has yet to answer. */
+let pending = 0;
 
 const realFetch = globalThis.fetch;
 
-beforeAll(() => {
+async function answer(url: URL): Promise<Response> {
+  if (url.pathname === "/api/files/home") {
+    await Bun.sleep(50);
+    return Response.json({ path: "/home/u" });
+  }
+  if (url.pathname === "/api/files/config") {
+    return Response.json({ startPath: configStartPath, persistLastPath: false, lastPath: "", bookmarks: [] });
+  }
+  if (url.pathname === "/api/files/list") {
+    const path = url.searchParams.get("path") ?? "";
+    listed.push(path);
+    await Bun.sleep(listDelay.get(path) ?? 0);
+    if (listRefused.has(path)) return Response.json({ error: "denied" }, { status: 403 });
+    return Response.json([]);
+  }
+  return Response.json({ error: "offline" }, { status: 401 });
+}
+
+beforeEach(() => {
+  listDelay.clear();
+  listed.length = 0;
+  listRefused.clear();
+  configStartPath = "";
+  pending = 0;
+  // As on a fresh page: whatever an earlier test, or another file, left in them is gone.
+  useFileStore.setState(useFileStore.getInitialState(), true);
+  useToastStore.setState(useToastStore.getInitialState(), true);
   globalThis.fetch = (async (input: RequestInfo | URL) => {
-    const url = new URL(input instanceof Request ? input.url : String(input));
-    if (url.pathname === "/api/files/home") {
-      await Bun.sleep(50);
-      return Response.json({ path: "/home/u" });
+    pending++;
+    try {
+      return await answer(new URL(input instanceof Request ? input.url : String(input)));
+    } finally {
+      pending--;
     }
-    if (url.pathname === "/api/files/config") {
-      return Response.json({ startPath: configStartPath, persistLastPath: false, lastPath: "", bookmarks: [] });
-    }
-    if (url.pathname === "/api/files/list") {
-      const path = url.searchParams.get("path") ?? "";
-      listed.push(path);
-      await Bun.sleep(listDelay.get(path) ?? 0);
-      if (listRefused.has(path)) return Response.json({ error: "denied" }, { status: 403 });
-      return Response.json([]);
-    }
-    return Response.json({ error: "offline" }, { status: 401 });
   }) as unknown as typeof fetch;
 });
 
-afterAll(() => {
+afterEach(async () => {
+  // Drain: a reply can set off the next request (home, then settings, then a listing), so
+  // the fake goes only once nothing has been asked of it for a while.
+  for (let quiet = 0, end = Date.now() + 3000; quiet < 5 && Date.now() < end; await Bun.sleep(10)) {
+    quiet = pending === 0 ? quiet + 1 : 0;
+  }
   globalThis.fetch = realFetch;
 });
+
+/** The file store as it is now. */
+const store = () => useFileStore.getState();
 
 /** Poll until `cond` holds, or give up after `ms`. */
 async function waitFor(cond: () => boolean, ms: number): Promise<boolean> {
@@ -50,8 +84,6 @@ async function waitFor(cond: () => boolean, ms: number): Promise<boolean> {
 }
 
 test("a folder asked for while the first load runs is the one shown, never replaced by home", async () => {
-  const { useFileStore } = await import("../src/public/app/stores/fileStore");
-  const store = () => useFileStore.getState();
   listDelay.set("/srv/a", 100);
 
   store().initialize();
@@ -71,16 +103,7 @@ test("a folder asked for while the first load runs is the one shown, never repla
   expect(await waitFor(() => store().currentPath === "/srv/c", 1000)).toBe(true);
 });
 
-/** Starts Files over, as on a fresh page: the store is one per module. */
-async function freshStore() {
-  const { useFileStore } = await import("../src/public/app/stores/fileStore");
-  useFileStore.setState({ initialized: false, currentPath: "", navHistory: { stack: [], idx: -1 } });
-  listed.length = 0;
-  return () => useFileStore.getState();
-}
-
 test("a folder opened after the first load ends stays shown when one queued during it answers later", async () => {
-  const store = await freshStore();
   listDelay.set("/home/u", 100);
   listDelay.set("/srv/b2", 300);
 
@@ -102,31 +125,23 @@ test("a folder opened after the first load ends stays shown when one queued duri
 });
 
 test("a configured start folder overtaken by one opened meanwhile neither warns nor falls back to home", async () => {
-  const { useToastStore } = await import("../src/public/app/stores/toastStore");
-  const store = await freshStore();
   configStartPath = "/srv/slow";
   listDelay.set("/srv/slow", 200);
   listRefused.add("/srv/slow");
-  try {
-    store().initialize();
-    expect(await waitFor(() => listed.includes("/srv/slow"), 1000)).toBe(true);
-    // Opened in Files while the start folder is still being listed.
-    await store().navigateTo("/srv/d");
-    expect(store().currentPath).toBe("/srv/d");
+  store().initialize();
+  expect(await waitFor(() => listed.includes("/srv/slow"), 1000)).toBe(true);
+  // Opened in Files while the start folder is still being listed.
+  await store().navigateTo("/srv/d");
+  expect(store().currentPath).toBe("/srv/d");
 
-    await Bun.sleep(300);
-    expect(store().currentPath).toBe("/srv/d");
-    expect(store().navError).toBe("");
-    expect(listed).not.toContain("/home/u");
-    expect(useToastStore.getState().toasts.filter(t => t.type === "error")).toEqual([]);
-  } finally {
-    configStartPath = "";
-    listRefused.clear();
-  }
+  await Bun.sleep(300);
+  expect(store().currentPath).toBe("/srv/d");
+  expect(store().navError).toBe("");
+  expect(listed).not.toContain("/home/u");
+  expect(useToastStore.getState().toasts.filter(t => t.type === "error")).toEqual([]);
 });
 
 test("a refresh of the shown folder answering while another is being opened does not take over", async () => {
-  const store = await freshStore();
   await store().navigateTo("/srv/a3");
   expect(store().currentPath).toBe("/srv/a3");
   listDelay.set("/srv/b3", 200);
@@ -147,19 +162,14 @@ test("a refresh of the shown folder answering while another is being opened does
 
   // Opened, b3 refreshes as the shown folder again.
   listDelay.delete("/srv/b3");
-  expect(await store().loadDirContent("/srv/b3")).toBe("loaded");
+  expect(await store().loadDirContent("/srv/b3")).toBe("shown");
 });
 
 test("after a folder fails to open, the folder still shown refreshes", async () => {
-  const store = await freshStore();
   await store().navigateTo("/srv/a4");
   listRefused.add("/srv/denied");
-  try {
-    await store().navigateTo("/srv/denied");
-    expect(store().currentPath).toBe("/srv/a4");
-    expect(await store().loadDirContent("/srv/a4")).toBe("loaded");
-    expect(store().loadingDir).toBe(false);
-  } finally {
-    listRefused.clear();
-  }
+  await store().navigateTo("/srv/denied");
+  expect(store().currentPath).toBe("/srv/a4");
+  expect(await store().loadDirContent("/srv/a4")).toBe("shown");
+  expect(store().loadingDir).toBe(false);
 });

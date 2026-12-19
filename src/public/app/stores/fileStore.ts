@@ -1,9 +1,10 @@
 import { create } from "zustand";
 import { api } from "../lib/api";
 import type { FileEntry, ViewMode, UploadItem, CtxMenu, SambaShare, ShareBackend, FileBrowserConfig } from "../pages/files/types";
-import { normalizePath, parentPath } from "../pages/files/helpers";
+import { ListingGate, normalizePath } from "../pages/files/helpers";
 import { useToastStore } from "./toastStore";
 import { UploadControl, newUploadId, uploadInChunks } from "../lib/chunked-upload";
+import { readStartAnswer, useJobsStore } from "./jobsStore";
 
 function debounce<T extends unknown[]>(fn: (...args: T) => void, ms: number) {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -36,13 +37,6 @@ let wantedPath: string | null = null;
  * and the last answer always does, so it can never stay on.
  */
 const dirRequestsInFlight = new Map<string, number>();
-
-/**
- * How a folder listing ended: shown, refused (the reason is in `navError`), or overtaken
- * by a folder opened since and dropped. Overtaken is no failure: the folder opened later
- * is the one shown, and nothing must fall back or warn on its behalf.
- */
-export type DirLoadResult = "loaded" | "failed" | "superseded";
 
 /** Persisted dotfile preference. Defaults to hiding them, as every file manager does. */
 function readShowHidden(): boolean {
@@ -137,9 +131,8 @@ interface FileState {
   infoTarget: FileEntry | null;
 
   // ── Archive ───────────────────────────────────────────────────────────────
-  archiveDialog: boolean;
-  archiveName:   string;
-  archivePaths:  string[];
+  /** The compress or extract job shown in a dialog; it runs on the server either way. */
+  archiveJob: { id: string; title: string } | null;
 
   // ── Clipboard / copy-move ────────────────────────────────────────────────
   clipboard:        { op: "copy" | "cut"; paths: string[] } | null;
@@ -192,9 +185,12 @@ interface FileState {
   /**
    * List a folder and show it. With `navigation`, the folder becomes the one the user is
    * going to; without, it is a refresh, shown only while that folder is still the current
-   * one and no other is being opened.
+   * one and no other is being opened. `background` makes a refresh quiet: no loading state,
+   * no error shown, and what is checked stays checked (a job finished; the user did nothing).
+   * "superseded" when a newer navigation made this one moot: not a failure, so callers must
+   * neither report it nor recover from it.
    */
-  loadDirContent:   (path: string, opts?: { navigation?: boolean }) => Promise<DirLoadResult>;
+  loadDirContent:   (path: string, opts?: { navigation?: boolean; background?: boolean }) => Promise<ListingResult>;
   navigateTo:       (path: string) => Promise<void>;
   goBack:           () => void;
   goForward:        () => void;
@@ -210,8 +206,10 @@ interface FileState {
   /** Abort the file in flight and skip the rest of the batch. */
   cancelUpload:     () => void;
   handleChmod:      () => Promise<void>;
-  handleArchive:    () => Promise<void>;
-  handleExtract:    (entry: FileEntry) => Promise<void>;
+  /** Zip `paths` into the current folder, as a server job. */
+  compress:         (paths: string[]) => Promise<void>;
+  /** Extract `entry` into a new folder in `dest` (the current folder by default), as a server job. */
+  extract:          (entry: FileEntry, dest?: string) => Promise<void>;
 
   // Clipboard / copy-move
   setClipboard:          (op: "copy" | "cut", paths: string[]) => void;
@@ -237,6 +235,8 @@ interface FileState {
   // Selection
   toggleSelect:    (path: string) => void;
   toggleSelectAll: () => void;
+  /** Uncheck everything. Not toggleSelectAll, which checks all when only some are checked. */
+  clearSelection:  () => void;
   toggleShowHidden: () => void;
   setFilterQuery: (v: string) => void;
 
@@ -257,9 +257,7 @@ interface FileState {
   setChmodTarget:       (e: FileEntry | null) => void;
   setChmodValue:        (v: string) => void;
   setInfoTarget:        (e: FileEntry | null) => void;
-  setArchiveDialog:     (v: boolean) => void;
-  setArchiveName:       (v: string) => void;
-  setArchivePaths:      (p: string[]) => void;
+  setArchiveJob:        (job: FileState["archiveJob"]) => void;
   setSambaOpen:         (v: boolean) => void;
   setRemoveShareTarget: (s: SambaShare | null) => void;
   setAddShareOpen:      (v: boolean) => void;
@@ -267,6 +265,14 @@ interface FileState {
   setSambaError:        (v: string) => void;
   setPendingPath:       (path: string | null) => void;
 }
+
+/**
+ * How a folder listing ended: shown, refused (the reason is in `navError`, unless it was a
+ * background refresh), or overtaken by a folder opened since and dropped. Overtaken is no
+ * failure: the folder opened later is the one shown, and nothing must fall back or warn on
+ * its behalf.
+ */
+export type ListingResult = "shown" | "failed" | "superseded";
 
 // ─── Upload state outside the store: an XHR is not state to render ────────────
 
@@ -280,6 +286,81 @@ const upload = new UploadControl();
 function uploadFile(dir: string, file: File, onProgress: (loaded: number) => void): Promise<string | null> {
   const base = `/api/files/upload?path=${encodeURIComponent(dir)}&name=${encodeURIComponent(file.name)}&id=${newUploadId()}`;
   return uploadInChunks(base, file, onProgress, upload);
+}
+
+/**
+ * Counts navigations, so the first load can tell whether the user has gone somewhere since
+ * it began. Which answer is shown is `wantedPath`'s and `displayed`'s business.
+ */
+const listings = new ListingGate();
+
+// ─── Compress / extract jobs ──────────────────────────────────────────────────
+
+/** Jobs started here that are still running, and the folder each writes into. */
+const archiveJobDirs = new Map<string, string>();
+let unwatchArchiveJobs: (() => void) | null = null;
+
+/** Counts listing starts and job ends together, so either can tell which came first. */
+let listingClock = 0;
+/**
+ * Folders a job finished writing into, with when it last ended. A listing of one of these that
+ * set off before that may have read the folder before the job's output was there -- a
+ * navigation into it, or a refresh that answers after the job's own -- so when it is shown it
+ * is followed by one refresh. Kept, not cleared once used: any number of older listings may
+ * still be on their way. One entry per folder a job wrote into, so it stays small.
+ */
+const jobEndedIn = new Map<string, number>();
+/** The listing on screen: its folder, and when that listing set off (on {@link listingClock}). */
+let displayed = { path: "", startedAt: 0 };
+
+/**
+ * After a navigation that failed, the folder on screen stays. A refresh a job's end started
+ * for it may have been dropped because that navigation began, so if a job wrote here after
+ * the listing on screen set off, read it again. Background, so it yields to any later move.
+ */
+function catchUpOnScreen(): void {
+  const files = useFileStore.getState();
+  const here = files.currentPath;
+  if (displayed.path === here && (jobEndedIn.get(here) ?? 0) > displayed.startedAt) {
+    void files.loadDirContent(here, { background: true });
+  }
+}
+
+/**
+ * Show a started compress or extract job, and reload its folder when it ends, if that folder
+ * is still the one on screen. Watched through the jobs store rather than the dialog, so the
+ * listing catches up even when the dialog was closed while the job ran.
+ */
+function showArchiveJob(data: unknown, error: unknown, dest: string): void {
+  const answer = readStartAnswer(data, error);
+  if (!answer.started || !answer.job) {
+    useToastStore.getState().push(answer.error ?? "The request failed", "error");
+    return;
+  }
+  const job = answer.job;
+  archiveJobDirs.set(job.id, dest);
+  useFileStore.setState({ archiveJob: { id: job.id, title: job.title } });
+  unwatchArchiveJobs ??= useJobsStore.subscribe(({ jobs }) => settleArchiveJobs(jobs));
+  // A subscription hears only later changes. A small job can finish, and its end reach the
+  // jobs store over the live stream, before the request that started it has answered; that
+  // end was the only notification, so the state as it is now is checked once here.
+  settleArchiveJobs(useJobsStore.getState().jobs);
+}
+
+/**
+ * Mark the folder of each tracked job that has ended, and reload it if it is the one on screen.
+ * The mark is for listings of it already on their way, which must not have the last word.
+ */
+function settleArchiveJobs(jobs: ReturnType<typeof useJobsStore.getState>["jobs"]): void {
+  for (const [id, dir] of archiveJobDirs) {
+    const status = jobs[id]?.status;
+    if (!status || status === "running") continue;
+    archiveJobDirs.delete(id);
+    const files = useFileStore.getState();
+    jobEndedIn.set(dir, ++listingClock);
+    if (files.currentPath === dir) void files.loadDirContent(dir, { background: true });
+  }
+  if (archiveJobDirs.size === 0) { unwatchArchiveJobs?.(); unwatchArchiveJobs = null; }
 }
 
 export const useFileStore = create<FileState>((set, get) => ({
@@ -319,9 +400,7 @@ export const useFileStore = create<FileState>((set, get) => ({
 
   infoTarget: null,
 
-  archiveDialog: false,
-  archiveName:   "",
-  archivePaths:  [],
+  archiveJob: null,
 
   clipboard:        null,
   opProgress: null,
@@ -369,6 +448,10 @@ export const useFileStore = create<FileState>((set, get) => ({
       return path;
     };
     const store = get();
+    // Anything the user navigates to while this runs wins: the configured start folder and
+    // the fallback home are only for a page nobody has moved on yet.
+    const startedAt = listings.mark();
+    const userMoved = () => !listings.current(startedAt);
 
     api.api.files.home.get()
       .then(async ({ data }) => {
@@ -379,11 +462,11 @@ export const useFileStore = create<FileState>((set, get) => ({
         const asked = takeRequested();
         if (asked) return get().navigateTo(asked);
         const cfg = get().fileBrowserConfig;
+        if (userMoved()) return;
 
-        // Validate configured paths before navigating: attempt to list the
-        // directory; on failure fall back to homePath and warn the user.
-        // Overtaken by a folder opened meanwhile counts as done: that folder stays, with
-        // no warning and no fall back to home over it.
+        // Validate configured paths before navigating: attempt to list the directory; on
+        // failure fall back to homePath and warn the user. Overtaken by a folder opened
+        // meanwhile, it is neither a failure nor a reason to go home: that folder stays.
         const tryNavigate = async (path: string, label: string): Promise<boolean> => {
           const result = await get().loadDirContent(path, { navigation: true });
           if (result === "failed") {
@@ -399,7 +482,11 @@ export const useFileStore = create<FileState>((set, get) => ({
         }
         return get().navigateTo(homePath);
       })
-      .catch(() => get().navigateTo(takeRequested() ?? "/"))
+      .catch(() => {
+        const asked = takeRequested();
+        if (asked) return get().navigateTo(asked);
+        if (!userMoved()) return get().navigateTo("/");
+      })
       .finally(() => {
         if (firstLoad === load) firstLoad = null;
         // Asked for once this load had chosen where to go: shown after it, so it lands last.
@@ -416,7 +503,12 @@ export const useFileStore = create<FileState>((set, get) => ({
   loadDirContent: async (path, opts) => {
     const trimmed = normalizePath(path.trim());
     if (!trimmed) return "failed";
-    if (opts?.navigation) wantedPath = trimmed;
+    const navigation = opts?.navigation === true;
+    const background = !navigation && opts?.background === true;
+    if (navigation) {
+      wantedPath = trimmed;
+      listings.navigate();
+    }
     /** The folder whose answer is shown now: the one being opened, else the one shown. */
     const target = () => wantedPath ?? get().currentPath;
     /**
@@ -428,15 +520,24 @@ export const useFileStore = create<FileState>((set, get) => ({
       if (wantedPath === trimmed) wantedPath = null;
       return true;
     };
-    dirRequestsInFlight.set(trimmed, (dirRequestsInFlight.get(trimmed) ?? 0) + 1);
-    set({ loadingDir: true });
+    const startedAt = ++listingClock;
+    // A background refresh has no loading state, so it neither sets nor holds one.
+    if (!background) {
+      dirRequestsInFlight.set(trimmed, (dirRequestsInFlight.get(trimmed) ?? 0) + 1);
+      set({ loadingDir: true });
+    }
     try {
       const { data, error } = await api.api.files.list.get({ query: { path: trimmed } });
       if (!owns()) return "superseded";
       if (error) {
+        if (background) return "failed";
         set({ navError: (error.value as { error?: string })?.error ?? `Cannot open "${trimmed}"` });
+        catchUpOnScreen();
         return "failed";
       }
+      // A newer listing of this same folder is already on screen (a job's refresh that
+      // answered first): this older answer read the folder earlier and must not replace it.
+      if (displayed.path === trimmed && displayed.startedAt > startedAt) return "shown";
       const data2 = data as unknown as FileEntry[];
       data2.sort((a, b) => {
         if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
@@ -446,29 +547,41 @@ export const useFileStore = create<FileState>((set, get) => ({
       // it -- otherwise the next listing arrives silently filtered. Re-reading the *same*
       // directory (after a rename or a delete) keeps it, since the user is still using it.
       const samePath = get().currentPath === trimmed;
+      // A background refresh keeps what is checked, where it is still there: it runs on its
+      // own (a job finished) and may land while a context menu acts on those entries.
+      const listed = new Set(data2.map(e => e.path));
+      const selectedPaths = background
+        ? new Set([...get().selectedPaths].filter(p => listed.has(p)))
+        : new Set<string>();
       set({
         entries: data2, currentPath: trimmed, addressValue: trimmed,
-        selectedPaths: new Set(),
+        selectedPaths,
         ...(samePath ? {} : { filterQuery: "" }),
       });
-      return "loaded";
+      displayed = { path: trimmed, startedAt };
+      // A job that wrote here ended after this listing set off: read the folder once more.
+      // The refresh is dropped like any other if the user has moved on by the time it returns.
+      if ((jobEndedIn.get(trimmed) ?? 0) > startedAt) void get().loadDirContent(trimmed, { background: true });
+      return "shown";
     } catch (e) {
       if (!owns()) return "superseded";
-      set({ navError: String(e) });
+      if (!background) { set({ navError: String(e) }); catchUpOnScreen(); }
       return "failed";
     } finally {
-      const left = (dirRequestsInFlight.get(trimmed) ?? 1) - 1;
-      if (left > 0) dirRequestsInFlight.set(trimmed, left);
-      else dirRequestsInFlight.delete(trimmed);
-      // The folder to show is still being listed: its own answer clears this.
-      if (!dirRequestsInFlight.has(target())) set({ loadingDir: false });
+      if (!background) {
+        const left = (dirRequestsInFlight.get(trimmed) ?? 1) - 1;
+        if (left > 0) dirRequestsInFlight.set(trimmed, left);
+        else dirRequestsInFlight.delete(trimmed);
+        // The folder to show is still being listed: its own answer clears this.
+        if (!dirRequestsInFlight.has(target())) set({ loadingDir: false });
+      }
     }
   },
 
   navigateTo: async (path) => {
     const trimmed = normalizePath(path.trim());
     // Overtaken, it is not where the user is: kept out of the history and the last path.
-    if (await get().loadDirContent(trimmed, { navigation: true }) !== "loaded") return;
+    if (await get().loadDirContent(trimmed, { navigation: true }) !== "shown") return;
     set((state) => {
       const { stack, idx } = state.navHistory;
       if (stack[idx] === trimmed) return state;
@@ -673,23 +786,19 @@ export const useFileStore = create<FileState>((set, get) => ({
     } catch { /* ignore */ }
   },
 
-  handleArchive: async () => {
-    const { archivePaths, currentPath, archiveName, loadDirContent } = get();
-    if (!archivePaths.length) return;
-    const dest = (currentPath.endsWith("/") ? currentPath : currentPath + "/") + archiveName;
-    try {
-      await api.api.files.zip.post({ paths: archivePaths, dest });
-      await loadDirContent(currentPath);
-    } catch { /* ignore */ }
-    set({ archiveDialog: false });
+  compress: async (paths) => {
+    if (!paths.length) return;
+    const dest = get().currentPath;
+    const { data, error } = await api.api.files.compress.post({ paths, dest });
+    showArchiveJob(data, error, dest);
   },
 
-  handleExtract: async (entry) => {
-    const { currentPath, loadDirContent } = get();
-    try {
-      await api.api.files.unzip.post({ path: entry.path, dest: currentPath });
-      await loadDirContent(currentPath);
-    } catch { /* ignore */ }
+  extract: async (entry, dest) => {
+    // Spelled as currentPath is (no trailing slash, no doubled ones), so the refresh when the
+    // job ends recognises "/data/" from the picker as the "/data" on screen.
+    const target = normalizePath(dest ?? get().currentPath);
+    const { data, error } = await api.api.files.extract.post({ path: entry.path, dest: target });
+    showArchiveJob(data, error, target);
   },
 
   // ── Clipboard / copy-move ────────────────────────────────────────────────
@@ -976,6 +1085,8 @@ export const useFileStore = create<FileState>((set, get) => ({
     });
   },
 
+  clearSelection: () => set({ selectedPaths: new Set<string>() }),
+
   toggleSelectAll: () => {
     set((s) => {
       // Scoped to visible entries: selecting a dotfile the user cannot see would leave
@@ -1035,9 +1146,7 @@ export const useFileStore = create<FileState>((set, get) => ({
   setChmodTarget:       (chmodTarget)  => set({ chmodTarget }),
   setChmodValue:        (chmodValue)   => set({ chmodValue }),
   setInfoTarget:        (infoTarget)   => set({ infoTarget }),
-  setArchiveDialog:     (archiveDialog) => set({ archiveDialog }),
-  setArchiveName:       (archiveName)   => set({ archiveName }),
-  setArchivePaths:      (archivePaths)  => set({ archivePaths }),
+  setArchiveJob:        (archiveJob)    => set({ archiveJob }),
   setSambaOpen:         (sambaOpen)    => set({ sambaOpen }),
   setRemoveShareTarget: (removeShareTarget) => set({ removeShareTarget }),
   setAddShareOpen:      (addShareOpen) => set({ addShareOpen }),

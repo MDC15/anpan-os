@@ -14,6 +14,12 @@ interface Props {
   /** "dir" (default) = only directories selectable; "any" = files too. */
   mode?:        "dir" | "any";
   initialPath?: string;
+  /**
+   * Allow Select only for a folder that has been listed: not while the first listing is on
+   * its way, and not after it failed. For a choice that acts at once (extract here); a host
+   * path for a volume may well not exist yet, so that picker leaves it off.
+   */
+  requireListed?: boolean;
   onSelect:     (path: string) => void;
   onClose:      () => void;
 }
@@ -23,6 +29,7 @@ export function PathPickerDialog({
   title = "Select folder",
   mode = "dir",
   initialPath = "/",
+  requireListed = false,
   onSelect,
   onClose,
 }: Props) {
@@ -31,6 +38,8 @@ export function PathPickerDialog({
   const [loading,  setLoading]  = useState(false);
   const [error,    setError]    = useState("");
   const [inputVal, setInputVal] = useState(initialPath);
+  /** Whether `cwd` is a folder listed since this opening. */
+  const [listed,   setListed]   = useState(false);
 
   // Request-sequencing guard: only the most recent browse call updates state.
   const requestIdRef = useRef(0);
@@ -55,6 +64,7 @@ export function PathPickerDialog({
       setEntries(items);
       setCwd(path);
       setInputVal(path);
+      setListed(true);
     } catch {
       if (id !== requestIdRef.current) return;
       setError("Cannot read directory");
@@ -63,12 +73,19 @@ export function PathPickerDialog({
     }
   }, [mode]);
 
-  // Browse initial path on open
+  // Each opening starts from initialPath: the last opening's folder must not linger as what
+  // Select submits while the new one loads, or if it fails to.
   useEffect(() => {
     if (!open) return;
     const startPath = initialPath || "/";
+    setCwd(startPath);
+    setInputVal(startPath);
+    setEntries([]);
+    setListed(false);
     browse(startPath);
   }, [open, initialPath, browse]);
+
+  const canSelect = !requireListed || (listed && !loading);
 
   /** Navigate up one level. Normalizes trailing slashes first. */
   function goUp() {
@@ -101,7 +118,8 @@ export function PathPickerDialog({
           </button>
           <button
             onClick={() => { onSelect(cwd); onClose(); }}
-            className="px-4 py-2 text-sm bg-amber-500 hover:bg-amber-400 text-black font-semibold rounded-lg transition-colors"
+            disabled={!canSelect}
+            className="px-4 py-2 text-sm bg-amber-500 hover:bg-amber-400 text-black font-semibold rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
           >
             Select
           </button>

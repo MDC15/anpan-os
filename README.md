@@ -45,6 +45,7 @@ Manage Docker Compose stacks, browse files, monitor system resources, and instal
 ### File Manager
 - Browse, upload, download, rename, and delete files on the host
 - Copy / cut / paste across directories
+- **Compress to zip and extract** — compress a selection to `<name>.zip` (`Archive.zip` for several items), and extract `.zip`, `.tar`, `.tar.gz` and `.tgz` here or to another folder. Both run as server jobs, followed in the Jobs menu, so a large archive does not time out behind a reverse proxy. Nothing existing is replaced: a taken name becomes `name (2)`. Extraction checks the archive first and refuses entries that would land outside the folder, more than 100,000 entries, more than `files.extract_max_gb` (10 GB by default) or the free space, and password-protected archives; links that lead out of the folder are dropped. A `.tar` or `.tar.gz` is read into memory to extract, so one larger than a quarter of the machine's memory (at most 1 GB) is refused. Compressing skips symbolic links rather than following them
 - File info panel with metadata and recursive folder size
 - Guided `chmod` / `chown` UI with human-readable permission display
 
@@ -72,7 +73,7 @@ Manage Docker Compose stacks, browse files, monitor system resources, and instal
 
 ## Requirements
 
-- [Bun](https://bun.sh) ≥ 1.4.3 — only to build from source (`install-local.sh`, `bun run build`), whose type check is `bun check`. The release binaries carry their own runtime and need no Bun.
+- [Bun](https://bun.sh) ≥ 1.5.0 — only to build from source (`install-local.sh`, `bun run build`). The build compiles your own platform ahead of time (Bun 1.5's AOT compiler: faster start, less memory at idle) and bundles the other targets with the runtime. The release binaries carry their own runtime and need no Bun.
 - Docker with the Compose plugin (`docker compose`)
 - **Must run as root (`sudo`)** — required for Docker management, full filesystem access, and CasaOS migration
 - Linux (systemd) or macOS 11+ (launchd), on x86-64 or arm64 — including Apple Silicon
@@ -344,7 +345,7 @@ Things to know:
 - **Keys cannot manage keys, change the password, or touch the avatar.** Those routes accept only a signed-in browser.
 - **Changing your password revokes every API key**, the same way it signs out every browser.
 - Each key shows when and from which address it was last used. Every write made with a key is logged as `[api-key] <name> (<id>) <METHOD> <path>` in the service log (`journalctl -u anpan-os`).
-- **Installs, deploys, updates, repairs and CasaOS migrations start a job** and answer `202` with it (`409` with the job in the way when that stack is busy). Follow it with `GET /api/jobs/<id>` (status and log so far) or the event stream `GET /api/jobs/stream` (`curl -N`); stop it with `POST /api/jobs/<id>/cancel`. Container logs still stream as Server-Sent Events.
+- **Installs, deploys, updates, repairs and CasaOS migrations start a job** and answer `202` with it (`409` with the job in the way when that stack is busy). Follow it with `GET /api/jobs/<id>` (status and log so far) or the event stream `GET /api/jobs/stream` (`curl -N`); stop it with `POST /api/jobs/<id>/cancel`. Compress and extract jobs name files in their titles and logs, so only a `full` key sees them: to a `read` or `operate` key they are not listed, not streamed, and answer `404`. Container logs still stream as Server-Sent Events.
 
 ### MCP access
 
@@ -429,6 +430,7 @@ port = 3000
 bind = "local"   # "local" = 127.0.0.1 | "public" = 0.0.0.0
 # tls_cert = "/path/to/cert.pem"
 # tls_key  = "/path/to/key.pem"
+# http2 = false   # also serve HTTP/2; needs tls_cert / tls_key (see below)
 
 [compose]
 # folder = "/custom/path/composes"   # defaults to /var/lib/anpan-os/composes
@@ -441,6 +443,7 @@ bind = "local"   # "local" = 127.0.0.1 | "public" = 0.0.0.0
 
 [files]
 root = "/"   # root path the file manager can browse
+# extract_max_gb = 10   # largest total size an archive may expand to when extracted
 
 [terminal]
 # enabled = true           # false removes the terminal in the browser
@@ -452,6 +455,8 @@ root = "/"   # root path the file manager can browse
 ```
 
 All runtime data (config, database, compose files) lives under `/var/lib/anpan-os/` by default — easy to back up or relocate.
+
+**HTTP/2.** `http2 = true` under `[server]` serves HTTP/2 alongside HTTP/1.1 on the same port, when TLS is on; without TLS it is ignored, with a warning at start. Over HTTP/1.1 a browser opens at most six connections to a site, and the dashboard keeps several live streams open (jobs, update checks, installs), so with a few tabs open other requests can sit waiting; HTTP/2 carries everything on one connection. It is off by default while Bun calls it experimental. Bun serves no WebSockets over HTTP/2, so the terminal relies on the browser opening an HTTP/1.1 connection for it, which Chrome does. Behind a reverse proxy this setting does not matter: turn on HTTP/2 in the proxy instead (in Nginx Proxy Manager, "HTTP/2 Support" in the proxy host's SSL tab), which keeps talking HTTP/1.1 to anpan-os.
 
 ---
 

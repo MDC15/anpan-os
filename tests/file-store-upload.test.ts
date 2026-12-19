@@ -48,9 +48,13 @@ beforeAll(() => {
     Response.json({ error: "offline" }, { status: 401 })) as unknown as typeof fetch;
 });
 
-afterAll(() => {
+afterAll(async () => {
   globalThis.XMLHttpRequest = realXHR;
   globalThis.fetch = realFetch;
+  // The store is shared with the test files run after this one in the same process; the
+  // refused refresh above left "offline" in its navError. Hand it on as it started.
+  const { useFileStore } = await import("../src/public/app/stores/fileStore");
+  useFileStore.setState(useFileStore.getInitialState(), true);
 });
 
 /** Poll until `cond` holds, or give up after `ms`. */

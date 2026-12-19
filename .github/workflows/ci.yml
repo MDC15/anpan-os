@@ -49,7 +49,9 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          # Pinned, never "latest": a new Bun changes the binaries (1.5's bundled build was
+          # 44% larger than 1.4.5's), so it arrives as a reviewed change, not with a release.
+          bun-version: 1.5.0
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -57,15 +59,36 @@ jobs:
       - name: Type check
         run: bun run typecheck
 
+      # Bun's built-in linter over the whole project (src, tests, scripts, build.ts). Its
+      # rules report warnings, which exit 0, so --max-warnings=0 is what makes one fail the
+      # job. Called directly, not through a package.json script: a script named `lint`
+      # would shadow the built-in. The result does not depend on the OS, so one runner is
+      # enough and a lint failure does not read as "broken on both platforms".
+      - name: Lint
+        if: runner.os == 'Linux'
+        run: bun lint --max-warnings=0
+
       # No Docker on the macOS runner, and the suite must pass without it: every route that
       # needs the daemon reports it as unavailable rather than failing, and that behaviour
       # is worth holding to.
       - name: Test
         run: bun test tests/
 
+  # One runner per published target, the same as the release workflow, so a change that
+  # breaks a release build fails here first. Bun's AOT compiler builds only for the machine
+  # it runs on, so each target needs its own; the smoke test then starts the binary, which a
+  # cross-compiled build could not do.
   build:
-    name: Build all targets
-    runs-on: ubuntu-latest
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x64,    runner: ubuntu-latest }
+          - { target: linux-arm64,  runner: ubuntu-24.04-arm }
+          - { target: darwin-arm64, runner: macos-latest }
+          - { target: darwin-x64,   runner: macos-15-intel }
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -77,21 +100,16 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: 1.5.0
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      # Bun cross-compiles every target from one runner, so a macOS binary that fails to
-      # compile is caught here rather than at release time.
       - name: Build
+        env:
+          BUILD_TARGETS: bun-${{ matrix.target }}
+          BUILD_REQUIRE_AOT: "1"
         run: bun run build.ts
 
-      - name: Verify every published target exists
-        run: |
-          set -eu
-          for t in linux-x64 linux-arm64 darwin-arm64 darwin-x64; do
-            f="binaries/anpan-os-$t"
-            [ -s "$f" ] || { echo "missing or empty: $f"; exit 1; }
-            echo "ok: $f ($(du -h "$f" | cut -f1))"
-          done
+      - name: Smoke test
+        run: scripts/smoke-binary.sh binaries/anpan-os-${{ matrix.target }} "$(bun -p "require('./package.json').version")"

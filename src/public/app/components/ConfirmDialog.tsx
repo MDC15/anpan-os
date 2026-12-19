@@ -5,6 +5,8 @@ interface ConfirmDialogProps {
   open:       boolean;
   title:      string;
   message:    string;
+  /** Shown under the message: what exactly the action applies to, say. */
+  details?:   React.ReactNode;
   confirmLabel?: string;
   cancelLabel?:  string;
   danger?:    boolean;
@@ -16,6 +18,7 @@ export function ConfirmDialog({
   open,
   title,
   message,
+  details,
   confirmLabel = "Confirm",
   cancelLabel  = "Cancel",
   danger       = false,
@@ -49,6 +52,7 @@ export function ConfirmDialog({
       }
     >
       <p className="text-sm text-gray-300">{message}</p>
+      {details}
     </Dialog>
   );
 }

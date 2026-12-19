@@ -1,6 +1,73 @@
 import type { FileEntry } from "./types";
 import { IMAGE_EXTS, VIDEO_EXTS, AUDIO_EXTS, ARCHIVE_EXTS } from "./constants";
 
+/**
+ * The checked entries once the context menu opens on `path`: that entry is added to what is
+ * already checked, never swapped for it, and stays checked when the menu closes. The same set
+ * comes back when it was checked already, so nothing re-renders for it.
+ */
+export function selectionWithContextEntry(selected: Set<string>, path: string): Set<string> {
+  if (selected.has(path)) return selected;
+  return new Set(selected).add(path);
+}
+
+/**
+ * What a context menu opened on `clicked` acts on with its multi-entry actions: the checked
+ * entries in listing order, which include `clicked` once selectionWithContextEntry has run.
+ * Never empty: should `clicked` not be among them, it is still what the menu was opened on.
+ */
+export function contextTargets(entries: readonly FileEntry[], selected: ReadonlySet<string>, clicked: FileEntry): FileEntry[] {
+  const targets = entries.filter(e => selected.has(e.path));
+  return targets.some(e => e.path === clicked.path) ? targets : [...targets, clicked];
+}
+
+/** "1 item", "4 items". */
+export function itemCount(n: number): string {
+  return `${n} item${n === 1 ? "" : "s"}`;
+}
+
+/** Up to `max` names to list in a confirmation, and how many are left out ("and N more"). */
+export function summarizeNames(names: readonly string[], max = 8): { shown: string[]; more: number } {
+  // One over the limit lists them all: "and 1 more" saves no space.
+  if (names.length <= max + 1) return { shown: [...names], more: 0 };
+  return { shown: names.slice(0, max), more: names.length - max };
+}
+
+/** What a listing started with; see {@link ListingGate}. */
+export interface ListingToken {
+  readonly generation: number;
+  /** The refresh's own number; null for a navigation (or a plain mark). */
+  readonly refresh: number | null;
+}
+
+/**
+ * Orders directory listings that arrive out of order.
+ *
+ * A navigation supersedes every load started before it. A background refresh (after a job
+ * finished, say) never supersedes a navigation: it counts only until the next navigation
+ * starts, so a slow refresh of the folder just left cannot pull the user back into it.
+ * Refreshes are ordered among themselves as well: a later one supersedes an earlier one, so
+ * two jobs finishing close together cannot end with the older listing on screen.
+ */
+export class ListingGate {
+  private generation = 0;
+  private refreshes = 0;
+
+  /** A navigation starts; its token goes stale when the next navigation starts. */
+  navigate(): ListingToken { return { generation: ++this.generation, refresh: null }; }
+
+  /** A background refresh starts; stale when a navigation or a later refresh starts. */
+  refresh(): ListingToken { return { generation: this.generation, refresh: ++this.refreshes }; }
+
+  /** Where things stand, changing nothing: stale once a navigation starts. */
+  mark(): ListingToken { return { generation: this.generation, refresh: null }; }
+
+  /** Whether a load started with `token` may still show its result. */
+  current(token: ListingToken): boolean {
+    return token.generation === this.generation && (token.refresh === null || token.refresh === this.refreshes);
+  }
+}
+
 export function formatSize(bytes: number): string {
   if (bytes === 0) return "—";
   if (bytes < 1024) return `${bytes} B`;
@@ -10,6 +77,14 @@ export function formatSize(bytes: number): string {
 
 export function formatDate(ms: number): string {
   return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+/**
+ * Whether the server can extract this file: zip, tar, tar.gz and tgz, the formats Bun.Archive
+ * reads. Mirrors archiveKind in src/lib/archives.ts, which the server checks again.
+ */
+export function isExtractable(name: string): boolean {
+  return /\.(zip|tar|tar\.gz|tgz)$/i.test(name);
 }
 
 /** Collapse duplicate slashes and strip trailing slash, always keep leading /. */

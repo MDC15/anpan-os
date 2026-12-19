@@ -4,22 +4,48 @@ on:
   release:
     types: [published]
 
+# Read-only by default. Only the publish job below can write to the release, and it runs
+# none of the code it publishes.
+permissions:
+  contents: read
+
 jobs:
+  # One runner per target. Bun's AOT compiler builds only for the machine it runs on, so the
+  # macOS and arm64 binaries can no longer come out of the Linux runner; each runner builds
+  # its own and starts it. CI runs the same matrix on every pull request, so a target that
+  # cannot build is found there, not here.
+  #
+  # These jobs install dependencies, build, and run what they built, so they hold no write
+  # token: one of them going wrong (a bad dependency, say) cannot touch the release, nor the
+  # other platforms' binaries and checksums. Each hands its binary on as an artifact.
   build:
-    name: Build & upload binaries
-    runs-on: ubuntu-latest
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      # One target failing should not stop the others from building; publish then refuses
+      # the incomplete set, and the failed build is plain to see in the run.
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x64,    runner: ubuntu-latest }
+          - { target: linux-arm64,  runner: ubuntu-24.04-arm }
+          - { target: darwin-arm64, runner: macos-latest }
+          - { target: darwin-x64,   runner: macos-15-intel }
 
     permissions:
-      contents: write   # needed to upload release assets
+      contents: read
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          # Pinned, never "latest": see ci.yml.
+          bun-version: 1.5.0
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -27,24 +53,89 @@ jobs:
       - name: Type check
         run: bun run typecheck
 
-      - name: Build binaries
+      # BUILD_REQUIRE_AOT: a release binary built without AOT because it landed on the wrong
+      # runner is a mistake to stop at, not to ship.
+      - name: Build binary
+        env:
+          BUILD_TARGETS: bun-${{ matrix.target }}
+          BUILD_REQUIRE_AOT: "1"
         run: bun run build.ts
 
-      # Bun cross-compiles the macOS binaries from this Linux runner, so the whole matrix
-      # comes out of one job. The bare filename in each .sha256 is deliberate: install.sh
-      # reads only the first field, and a path would break `shasum -c` for anyone who runs
-      # it by hand.
-      - name: Generate SHA256 checksums
+      # Starts the binary on a throwaway data folder: migrations, page and styles, logo, and
+      # the version the release is named for. Nothing is handed on unless it passes.
+      - name: Smoke test
+        env:
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: scripts/smoke-binary.sh "binaries/anpan-os-${{ matrix.target }}" "${TAG_NAME#v}"
+
+      # Artifacts do not keep the executable bit. That does not matter here: release assets
+      # carry no file mode either, and the installer sets it after download.
+      - name: Hand on binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: anpan-os-${{ matrix.target }}
+          path: binaries/anpan-os-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 1
+
+  # The only job that can write to the release. It checks out nothing and runs none of the
+  # downloaded binaries: it gathers the four, checks the set is complete, writes their
+  # checksums itself, and uploads.
+  publish:
+    name: Publish release assets
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # needed to upload release assets
+
+    steps:
+      - name: Gather binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: anpan-os-*
+          path: binaries
+          merge-multiple: true
+
+      # Exactly the four expected files and nothing else, so a missing target, or a stray
+      # file, stops the upload instead of reaching the release.
+      - name: Check the set is complete
+        working-directory: binaries
         run: |
-          cd binaries
-          for f in anpan-os-*; do
-            case "$f" in *.sha256) continue ;; esac
-            sha256sum "$f" > "$f.sha256"
+          expected="anpan-os-darwin-arm64 anpan-os-darwin-x64 anpan-os-linux-arm64 anpan-os-linux-x64"
+          actual="$(find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::Expected: $expected"
+            echo "::error::Got:      $actual"
+            exit 1
+          fi
+          for f in $expected; do
+            if [ ! -f "$f" ] || [ -L "$f" ] || [ ! -s "$f" ]; then
+              echo "::error::$f is not a non-empty regular file"
+              exit 1
+            fi
           done
           ls -la
 
-      - name: Upload binaries to release
+      # The bare filename in each .sha256 is deliberate: install.sh reads only the first
+      # field, and a path would break `shasum -c` for anyone who runs it by hand. The sums
+      # are made here, from the very bytes being uploaded, not by the jobs that built them.
+      - name: Generate SHA256 checksums
+        working-directory: binaries
+        run: |
+          for f in anpan-os-linux-x64 anpan-os-linux-arm64 anpan-os-darwin-arm64 anpan-os-darwin-x64; do
+            sha256sum "$f" > "$f.sha256"
+            cat "$f.sha256"
+          done
+
+      - name: Upload to release
+        working-directory: binaries
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG_NAME: ${{ github.event.release.tag_name }}
-        run: gh release upload "$TAG_NAME" ./binaries/anpan-os-* --clobber
+        run: |
+          gh release upload "$TAG_NAME" --repo "$GH_REPO" --clobber \
+            anpan-os-linux-x64 anpan-os-linux-x64.sha256 \
+            anpan-os-linux-arm64 anpan-os-linux-arm64.sha256 \
+            anpan-os-darwin-arm64 anpan-os-darwin-arm64.sha256 \
+            anpan-os-darwin-x64 anpan-os-darwin-x64.sha256

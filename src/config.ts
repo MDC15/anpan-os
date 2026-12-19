@@ -15,6 +15,7 @@ bind = "local"   # "local" = 127.0.0.1 only | "public" = 0.0.0.0 (all interfaces
 # tls_key  = "/etc/anpan-os/key.pem"
 # TLS is optional — if cert/key are unset or files are missing, server runs on HTTP.
 # allowed_origins = []   # extra origins allowed to change things — for a proxy that rewrites Host
+# http2 = false   # also serve HTTP/2 to browsers; needs TLS (tls_cert / tls_key)
 
 [auth]
 # username = "admin"
@@ -44,6 +45,7 @@ passkey_allowed_origins = []
 [files]
 root = "/"   # root path the file manager is allowed to browse
 # metadata_lookup = false   # allow track lookup at iTunes / MusicBrainz (sends track and album names off-box)
+# extract_max_gb = 10       # largest total size an archive may expand to when extracted
 
 [samba]
 # smb_conf = "..."   # system smb.conf (anpan-os adds one include line here)
@@ -64,6 +66,12 @@ interface ServerConfig {
    * e.g. "https://anpan.example.com" behind a reverse proxy that rewrites the Host header.
    */
   allowed_origins?: string[];
+  /**
+   * Also serve HTTP/2. Browsers speak it only over TLS, so it is ignored without tls_cert and
+   * tls_key. Off by default while Bun marks it experimental: Bun serves no WebSockets over
+   * HTTP/2, so the terminal relies on the browser opening an HTTP/1.1 connection for it.
+   */
+  http2?: boolean;
 }
 
 interface AuthConfig {
@@ -109,6 +117,11 @@ interface FilesConfig {
    * a default.
    */
   metadata_lookup?: boolean;
+  /**
+   * Largest total size, in GB, an archive may expand to when extracted in the file manager.
+   * A guard against zip bombs; free disk space is checked as well.
+   */
+  extract_max_gb?: number;
 }
 
 interface SambaConfig {
@@ -274,6 +287,12 @@ class Config {
     return this.data.files.root ?? "/";
   }
 
+  /** Bytes an archive may expand to when extracted: files.extract_max_gb, 10 GB unless set. */
+  get extractMaxBytes(): number {
+    const gb = this.data.files.extract_max_gb;
+    return (typeof gb === "number" && gb > 0 ? gb : 10) * 1024 ** 3;
+  }
+
   /** Whether online metadata lookup is permitted. Off unless explicitly enabled. */
   get metadataLookupEnabled(): boolean {
     return this.data.files.metadata_lookup === true;
@@ -334,6 +353,21 @@ class Config {
    */
   get tlsEnabled(): boolean {
     return this._tlsEnabled;
+  }
+
+  /** `http2 = true` was asked for but cannot apply, because TLS is off. */
+  get http2WithoutTls(): boolean {
+    return this.data.server.http2 === true && !this._tlsEnabled;
+  }
+
+  /**
+   * Serve HTTP/2 as well as HTTP/1.1 on the same port. Over HTTP/1.1 a browser opens at most
+   * six connections to a site, and the dashboard keeps several live streams open (jobs,
+   * update checks, installs), so a few tabs can use them all up and leave other requests
+   * waiting; HTTP/2 carries everything on one connection. Only with TLS, as browsers require.
+   */
+  get http2(): boolean {
+    return this.data.server.http2 === true && this._tlsEnabled;
   }
 
   /** TLS certificate path — only meaningful when tlsEnabled is true. */
