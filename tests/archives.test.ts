@@ -303,7 +303,11 @@ describe("extract", () => {
       expect(out).toBe(join(dest, "photos (2)"));
       expect(tree(out)).toEqual(["b.txt", "self", "sub/", "sub/ok"]);
       expect(readFileSync(join(out, "sub", "ok"), "utf8")).toBe("from the archive");
-      for (const link of ["self", "sub/ok"]) expect(realpathSync(join(out, link)).startsWith(out)).toBe(true);
+      // Compared exactly and canonically: on macOS the temp folder sits under a symlink
+      // (/var -> /private/var), which realpath resolves and `out` does not.
+      const realOut = realpathSync(out);
+      expect(realpathSync(join(out, "self"))).toBe(realOut);
+      expect(realpathSync(join(out, "sub", "ok"))).toBe(join(realOut, "b.txt"));
       expect(lines).toContain("Removed 1 link or special file leading outside the folder");
     });
   }
