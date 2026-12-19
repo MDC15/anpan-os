@@ -550,13 +550,18 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
         {archiveJob && <JobView jobId={archiveJob.id} logHeight="h-40" />}
       </Dialog>
 
-      <PathPickerDialog
-        open={!!extractToEntry}
-        title={extractToEntry ? `Extract ${extractToEntry.name} to…` : ""}
-        initialPath={currentPath}
-        onSelect={(dest) => { const e = extractToEntry; setExtractToEntry(null); if (e) void extract(e, dest); }}
-        onClose={() => setExtractToEntry(null)}
-      />
+      {/* Mounted per opening, so nothing of a previous one (its folder above all) carries over. */}
+      {extractToEntry && (
+        <PathPickerDialog
+          key={extractToEntry.path}
+          open
+          title={`Extract ${extractToEntry.name} to…`}
+          initialPath={currentPath}
+          requireListed
+          onSelect={(dest) => { const e = extractToEntry; setExtractToEntry(null); void extract(e, dest); }}
+          onClose={() => setExtractToEntry(null)}
+        />
+      )}
 
       <UploadProgressDialog />
       <OperationProgressDialog />

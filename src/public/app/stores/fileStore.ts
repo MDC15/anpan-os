@@ -210,6 +210,8 @@ interface FileState {
   // Selection
   toggleSelect:    (path: string) => void;
   toggleSelectAll: () => void;
+  /** Uncheck everything. Not toggleSelectAll, which checks all when only some are checked. */
+  clearSelection:  () => void;
   toggleShowHidden: () => void;
   setFilterQuery: (v: string) => void;
 
@@ -360,7 +362,7 @@ export const useFileStore = create<FileState>((set, get) => ({
     const store = get();
     // Anything the user navigates to while this runs wins: the configured start folder and
     // the fallback home are only for a page nobody has moved on yet.
-    const startedAt = listings.refresh();
+    const startedAt = listings.mark();
     const userMoved = () => !listings.current(startedAt);
 
     api.api.files.home.get()
@@ -661,7 +663,9 @@ export const useFileStore = create<FileState>((set, get) => ({
   },
 
   extract: async (entry, dest) => {
-    const target = dest ?? get().currentPath;
+    // Spelled as currentPath is (no trailing slash, no doubled ones), so the refresh when the
+    // job ends recognises "/data/" from the picker as the "/data" on screen.
+    const target = normalizePath(dest ?? get().currentPath);
     const { data, error } = await api.api.files.extract.post({ path: entry.path, dest: target });
     showArchiveJob(data, error, target);
   },
@@ -949,6 +953,8 @@ export const useFileStore = create<FileState>((set, get) => ({
       return { selectedPaths: next };
     });
   },
+
+  clearSelection: () => set({ selectedPaths: new Set<string>() }),
 
   toggleSelectAll: () => {
     set((s) => {

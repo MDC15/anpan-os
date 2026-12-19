@@ -1,11 +1,11 @@
-import { test, expect, describe, beforeEach, afterEach } from "bun:test";
+import { test, expect, describe, beforeEach, afterEach, spyOn } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, chmodSync, writeFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   DEFAULT_ARCHIVE_LIMITS, archiveKind, archiveStem, compressToZip, extractArchive, listTar, listZip,
-  openWithin, publishFile, reserveUniquePath, sanitizeExtracted, unsafeEntryName, type ArchiveLimits,
+  diskSpace, openWithin, publishDir, publishFile, reserveUniquePath, sanitizeExtracted, unsafeEntryName, type ArchiveLimits,
 } from "../src/lib/archives";
 import { JobError } from "../src/lib/jobs";
 import { makeTar, makeZip, paxRecord, unicodePathExtra } from "./archive-fixtures";
@@ -21,7 +21,7 @@ let root: string;
 /** Where archives are extracted to; `root` itself stands for the rest of the disk. */
 let dest: string;
 const lines: string[] = [];
-const ctx = { step: (s: string) => { lines.push(s); }, log: (s: string) => { lines.push(s); }, throwIfCancelled: () => {} };
+const ctx = { step: (s: string) => { lines.push(s); }, log: (s: string) => { lines.push(s); }, throwIfCancelled: () => {}, commit: () => {} };
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "anpan-archives-"));
@@ -222,10 +222,16 @@ describe("extract refuses before writing anything", () => {
   });
 
   test("more than the free space", async () => {
-    // 2,000 entries claiming 4 GB each, 8 TB in all: more than any test machine has free.
-    // The size limit is lifted, so free space is what refuses it.
-    const zip = makeZip(Array.from({ length: 2000 }, (_, i) => ({ name: `f${i}`, data: "x", declaredSize: 0xfffffffe })));
-    await refused("huge.zip", zip, "Not enough free space", limits({ maxBytes: Number.MAX_SAFE_INTEGER }));
+    // The disk reports just under what the archive claims plus the 64 MB kept free; the size
+    // limit is well above the claim, so free space is what refuses it.
+    const claim = 100 * 1024 ** 2;
+    const zip = makeZip([{ name: "big", data: "x", declaredSize: claim }]);
+    const free = spyOn(diskSpace, "free").mockResolvedValue(claim + 64 * 1024 ** 2 - 1);
+    try {
+      await refused("huge.zip", zip, "Not enough free space", limits({ maxBytes: 10 * claim }));
+    } finally {
+      free.mockRestore();
+    }
   });
 });
 
@@ -309,6 +315,7 @@ describe("extract against a changing disk", () => {
       step: (s: string) => { if (s === "Checking the extracted files") cancelled = true; },
       log: () => {},
       throwIfCancelled: () => { if (cancelled) throw new JobError("Cancelled"); },
+      commit: () => { if (cancelled) throw new JobError("Cancelled"); },
     };
     const path = await put("c.zip", makeZip([{ name: "a.txt", data: "a" }]));
     await expect(extractArchive(cancelling, path, dest)).rejects.toThrow("Cancelled");
@@ -319,31 +326,59 @@ describe("extract against a changing disk", () => {
 describe("publishing a finished zip", () => {
   /** link() as on a filesystem without hard links. */
   const noHardLinks = async () => { throw Object.assign(new Error("not supported"), { code: "EPERM" }); };
+  /** The kernel's rename-without-replace, as where it is not available. */
+  const noAtomicRename = () => "unsupported" as const;
 
-  test("without hard links: copied into a name it created, never over an existing file", async () => {
+  async function stage(): Promise<string> {
     await Bun.write(join(dest, "a.zip"), "someone else's");
     const staged = join(dest, ".staged.zip");
     await Bun.write(staged, "complete zip");
-    const out = await publishFile(staged, dest, "a.zip", ".zip", noHardLinks);
-    expect(out).toBe(join(dest, "a (2).zip"));
-    expect(await Bun.file(out).text()).toBe("complete zip");
-    expect(await Bun.file(join(dest, "a.zip")).text()).toBe("someone else's");
-    expect(readdirSync(dest).sort()).toEqual(["a (2).zip", "a.zip"]);
-  });
+    return staged;
+  }
+
+  for (const [how, opts] of [
+    ["link()", {}],
+    ["rename without replace", { linkFile: noHardLinks }],
+    ["an O_EXCL copy", { linkFile: noHardLinks, renameNoReplace: noAtomicRename }],
+  ] as const) {
+    test(`by ${how}: the next free name, never over an existing file`, async () => {
+      const out = await publishFile(await stage(), dest, "a.zip", ".zip", opts);
+      expect(out).toBe(join(dest, "a (2).zip"));
+      expect(await Bun.file(out).text()).toBe("complete zip");
+      expect(await Bun.file(join(dest, "a.zip")).text()).toBe("someone else's");
+      expect(readdirSync(dest).sort()).toEqual(["a (2).zip", "a.zip"]);
+    });
+  }
 
   test("a failed copy takes its own reservation away, and nothing else", async () => {
     await Bun.write(join(dest, "a.zip"), "someone else's");
-    await expect(publishFile(join(dest, "missing"), dest, "a.zip", ".zip", noHardLinks)).rejects.toThrow();
+    await expect(publishFile(join(dest, "missing"), dest, "a.zip", ".zip", { linkFile: noHardLinks, renameNoReplace: noAtomicRename })).rejects.toThrow();
     expect(readdirSync(dest)).toEqual(["a.zip"]);
   });
+});
 
-  test("with hard links: the same no-replace naming", async () => {
-    await Bun.write(join(dest, "a.zip"), "someone else's");
-    const staged = join(dest, ".staged.zip");
-    await Bun.write(staged, "complete zip");
-    expect(await publishFile(staged, dest, "a.zip", ".zip")).toBe(join(dest, "a (2).zip"));
-    expect(readdirSync(dest).sort()).toEqual(["a (2).zip", "a.zip"]);
+describe("publishing an extracted folder", () => {
+  const noAtomicRename = () => "unsupported" as const;
+
+  test("a failed rename takes away its own empty reservation, and nothing else", async () => {
+    mkdirSync(join(dest, "photos"));
+    await expect(publishDir(join(root, "missing"), dest, "photos", { renameNoReplace: noAtomicRename })).rejects.toThrow();
+    expect(readdirSync(dest)).toEqual(["photos"]);
   });
+
+  for (const [how, opts] of [["rename without replace", {}], ["a checked reservation", { renameNoReplace: noAtomicRename }]] as const) {
+    test(`by ${how}: an existing folder, even an empty one, keeps its name and its identity`, async () => {
+      mkdirSync(join(dest, "photos"));
+      const before = statSync(join(dest, "photos")).ino;
+      const source = join(root, "staging");
+      mkdirSync(source);
+      await Bun.write(join(source, "a.jpg"), "jpeg");
+      expect(await publishDir(source, dest, "photos", opts)).toBe(join(dest, "photos (2)"));
+      expect(statSync(join(dest, "photos")).ino).toBe(before);
+      expect(readdirSync(join(dest, "photos"))).toEqual([]);
+      expect(readdirSync(join(dest, "photos (2)"))).toEqual(["a.jpg"]);
+    });
+  }
 });
 
 describe("opening a file to read", () => {

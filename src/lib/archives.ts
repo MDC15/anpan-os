@@ -32,13 +32,15 @@
  */
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink, realpath, rename, rm, rmdir, stat, statfs, chmod, link, type FileHandle } from "node:fs/promises";
+import type { Stats } from "node:fs";
 import { totalmem } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { JobError, type JobContext } from "./jobs";
 import { canonicalOf } from "./path-guard";
+import { renameNoReplace as kernelRenameNoReplace, type RenameNoReplaceResult } from "./rename-noreplace";
 
 /** What a compress or extract reports to: a job's context, or a stand-in in tests. */
-export type ArchiveReporter = Pick<JobContext, "step" | "log" | "throwIfCancelled">;
+export type ArchiveReporter = Pick<JobContext, "step" | "log" | "throwIfCancelled" | "commit">;
 
 export type ArchiveKind = "zip" | "tar" | "tar.gz";
 
@@ -67,6 +69,17 @@ export const DEFAULT_ARCHIVE_LIMITS: ArchiveLimits = {
   maxEntries: 100_000,
   maxBytes: 10 * GiB,
   maxTarFileBytes: Math.min(1 * GiB, Math.floor(totalmem() / 4)),
+};
+
+/**
+ * Free space on the disk holding a folder. An object, like jobs' processRunner, so a test can
+ * set what the disk reports instead of depending on the machine it runs on.
+ */
+export const diskSpace = {
+  async free(dir: string): Promise<number> {
+    const fs = await statfs(dir);
+    return fs.bavail * fs.bsize;
+  },
 };
 
 /** Space left free on the target's disk beyond what the extracted files take. */
@@ -152,48 +165,112 @@ export async function reserveUniquePath(
   throw new JobError(`Could not find a free name for ${name} in ${dir}`);
 }
 
-/**
- * Reserve a folder by creating it. The extracted folder is then renamed onto it, and a folder
- * renamed onto a folder replaces it only when that one is empty: if the reservation is
- * deleted and something else put in its place meanwhile, a non-empty folder or a file, the
- * rename fails instead of replacing it.
- */
-async function createDirExclusive(path: string): Promise<void> {
-  await mkdir(path);
-}
-
 /** Errors from link() on a filesystem without hard links (FAT, exFAT, some network mounts). */
 const NO_HARD_LINKS = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EMLINK", "ENOSYS"]);
 
+/** How publishing reaches the filesystem; tests replace parts to reach the fallbacks. */
+export interface PublishOptions {
+  linkFile?: (from: string, to: string) => Promise<void>;
+  renameNoReplace?: (from: string, to: string) => RenameNoReplaceResult;
+  /** Told about anything left behind that could not be proved ours to remove. */
+  log?: (line: string) => void;
+}
+
+/** An EEXIST, so reserveUniquePath moves on to the next name. */
+function nameTaken(): NodeJS.ErrnoException {
+  return Object.assign(new Error("exists"), { code: "EEXIST" });
+}
+
+/** Thrown inside reserveUniquePath when the atomic way is not available here. */
+class NoAtomicRename extends Error {}
+
+/** Whether `a` and `b` are the same file. */
+function sameFile(a: Stats, b: Stats | null): boolean {
+  return b !== null && a.dev === b.dev && a.ino === b.ino;
+}
+
+/**
+ * Move the folder `source` into `dir` as `name`, or `name (2)` and so on.
+ *
+ * Where the kernel can (Linux, most local filesystems) the rename itself refuses to replace
+ * anything, so nothing at any of those names is ever touched. Elsewhere the name is reserved
+ * by creating it empty, checked to still be that folder right before the rename, and given
+ * up for the next name when it is not. A rename can only ever replace an empty folder, never
+ * a file or a folder with anything in it, so what that path could still replace, in the
+ * instant between check and rename, is an empty folder created at that name in that instant.
+ *
+ * On failure the reservation is removed only if it is still the folder this created, with
+ * rmdir, which removes nothing but an empty folder; otherwise it is left, and logged.
+ */
+export async function publishDir(source: string, dir: string, name: string, opts: PublishOptions = {}): Promise<string> {
+  const atomic = opts.renameNoReplace ?? kernelRenameNoReplace;
+  try {
+    return await reserveUniquePath(dir, name, async path => {
+      const result = atomic(source, path);
+      if (result === "exists") throw nameTaken();
+      if (result === "unsupported") throw new NoAtomicRename();
+    });
+  } catch (err) {
+    if (!(err instanceof NoAtomicRename)) throw err;
+  }
+
+  return reserveUniquePath(dir, name, async path => {
+    await mkdir(path);
+    const mine = await lstat(path);
+    // Right before the rename: still the folder made above, and still empty? If not, it is
+    // someone else's now; leave it and take the next name.
+    if ((await readdir(path).catch(() => ["?"])).length > 0) throw nameTaken();
+    if (!sameFile(mine, await lstat(path).catch(() => null))) throw nameTaken();
+    try {
+      await rename(source, path);
+    } catch (err) {
+      if (sameFile(mine, await lstat(path).catch(() => null))) await rmdir(path).catch(() => {});
+      else opts.log?.(`Left ${basename(path)} in place: it is no longer the folder this created`);
+      throw err;
+    }
+  });
+}
+
 /**
  * Give the complete file `staged` the name `name` in `dir`, or `name (2)` and so on. Never
- * replaces a file, on any filesystem:
+ * replaces a file:
  *
- *  - With hard links, link() publishes it atomically and fails with EEXIST where rename()
+ *  - link(), where the filesystem has hard links: atomic, and fails with EEXIST where rename()
  *    would overwrite, so the name only ever shows the complete file.
- *  - Without them (FAT, exFAT, some network mounts), and with no rename-without-replace in
- *    Bun, the name is created with O_EXCL and the file copied into that open file. Bytes only
- *    ever go into the file this call created, whatever happens to the name meanwhile; the
- *    price is that the copy is visible, growing, while it runs.
- *
- * `linkFile` is link(); tests pass one that fails, to reach the second path.
+ *  - Else the kernel's rename-without-replace (see publishDir), with the same guarantees.
+ *  - Else the name is created with O_EXCL and the file copied into that open file: bytes only
+ *    ever go into the file this call created, but the copy is visible, growing, while it
+ *    runs. A failed copy is removed only if the name still holds that file, checked right
+ *    before; a file put there in the instant between would be removed with it. That last
+ *    path needs a filesystem with neither hard links nor RENAME_NOREPLACE (FAT, exFAT on
+ *    older kernels, some network mounts) and a writer racing for the same new name.
  */
-export async function publishFile(
-  staged: string, dir: string, name: string, ext: string,
-  linkFile: (from: string, to: string) => Promise<void> = link,
-): Promise<string> {
+export async function publishFile(staged: string, dir: string, name: string, ext: string, opts: PublishOptions = {}): Promise<string> {
+  const linkFile = opts.linkFile ?? link;
+  const atomic = opts.renameNoReplace ?? kernelRenameNoReplace;
   try {
-    return await reserveUniquePath(dir, name, path => linkFile(staged, path), ext);
-  } catch (err) {
-    if (!NO_HARD_LINKS.has((err as NodeJS.ErrnoException).code ?? "")) throw err;
-    return await publishByCopy(staged, dir, name, ext);
+    try {
+      return await reserveUniquePath(dir, name, path => linkFile(staged, path), ext);
+    } catch (err) {
+      if (!NO_HARD_LINKS.has((err as NodeJS.ErrnoException).code ?? "")) throw err;
+    }
+    try {
+      return await reserveUniquePath(dir, name, async path => {
+        const result = atomic(staged, path);
+        if (result === "exists") throw nameTaken();
+        if (result === "unsupported") throw new NoAtomicRename();
+      }, ext);
+    } catch (err) {
+      if (!(err instanceof NoAtomicRename)) throw err;
+    }
+    return await publishByCopy(staged, dir, name, ext, opts.log);
   } finally {
     await rm(staged, { force: true }).catch(() => {});
   }
 }
 
-/** The no-hard-link path of {@link publishFile}. */
-async function publishByCopy(staged: string, dir: string, name: string, ext: string): Promise<string> {
+/** The last resort of {@link publishFile}. */
+async function publishByCopy(staged: string, dir: string, name: string, ext: string, log?: (line: string) => void): Promise<string> {
   const created: { handle?: FileHandle } = {};
   const out = await reserveUniquePath(dir, name, async path => { created.handle = await open(path, "wx"); }, ext);
   const handle = created.handle!;
@@ -201,20 +278,12 @@ async function publishByCopy(staged: string, dir: string, name: string, ext: str
     await Bun.write(Bun.file(handle.fd), Bun.file(staged));
     return out;
   } catch (err) {
-    await removeIfOurs(out, handle);
+    if (sameFile(await handle.stat(), await lstat(out).catch(() => null))) await rm(out, { force: true });
+    else log?.(`Left ${basename(out)} in place: it is no longer the file this created`);
     throw err;
   } finally {
     await handle.close().catch(() => {});
   }
-}
-
-/**
- * Remove `path` if it is still the file open as `handle`: same device and inode. Something
- * another writer put under the name since is left alone.
- */
-async function removeIfOurs(path: string, handle: FileHandle): Promise<void> {
-  const [mine, there] = await Promise.all([handle.stat(), lstat(path).catch(() => null)]);
-  if (there && there.dev === mine.dev && there.ino === mine.ino) await rm(path, { force: true });
 }
 
 // ─── Opening files ───────────────────────────────────────────────────────────────
@@ -776,8 +845,7 @@ async function extractOpened(
   ctx.log(`${name}: ${plural(files, "file", "files")}, ${formatBytes(bytes)}`);
   if (skipped) ctx.log(`${plural(skipped, "hard link or special file", "hard links or special files")} will not be extracted`);
 
-  const fs = await statfs(destDir);
-  const free = fs.bavail * fs.bsize;
+  const free = await diskSpace.free(destDir);
   if (bytes + FREE_SPACE_MARGIN > free) {
     throw new JobError(`Not enough free space: ${name} needs ${formatBytes(bytes)}, and ${formatBytes(free)} is free`);
   }
@@ -812,18 +880,13 @@ async function extractOpened(
     if (result.files > files || result.bytes > bytes) {
       throw new JobError(`${name} changed while it was extracted, and what came out breaks the limits; nothing was kept`);
     }
-    ctx.throwIfCancelled();
+    // The commit point: a cancel that came before stops the job here, with nothing published;
+    // from here on a cancel is refused, so the job never ends "cancelled" with its folder in
+    // place. Whatever fails below leaves the files in the staging folder, which is removed.
+    ctx.commit();
 
     ctx.step("Moving into place");
-    const target = await reserveUniquePath(destDir, finalName, createDirExclusive);
-    try {
-      // The last moment a cancel can still leave nothing behind.
-      ctx.throwIfCancelled();
-      await rename(source, target);
-    } catch (err) {
-      await rmdir(target).catch(() => {});
-      throw err;
-    }
+    const target = await publishDir(source, destDir, finalName, { log: line => ctx.log(line) });
     if (source !== staging) await rmdir(staging).catch(() => {});
     ctx.log(`Extracted ${plural(result.files, "file", "files")} and ${plural(result.dirs, "folder", "folders")} into ${basename(target)}`);
     return target;
@@ -906,9 +969,10 @@ export async function compressToZip(
     const zipName = sources.length === 1 ? `${names[0]}.zip` : "Archive.zip";
     ctx.step(`Compressing ${plural(count, "item", "items")} (${formatBytes(bytes)}) into ${zipName}`);
     await Bun.Archive.write(staged, Object.fromEntries(input), { format: "zip" });
-    // Bun.Archive.write cannot be interrupted; a cancel during it takes effect here.
-    ctx.throwIfCancelled();
-    const out = await publishFile(staged, destDir, zipName, ".zip");
+    // Bun.Archive.write cannot be interrupted; a cancel during it takes effect here, the
+    // commit point, after which a cancel is refused (see extractOpened).
+    ctx.commit();
+    const out = await publishFile(staged, destDir, zipName, ".zip", { log: line => ctx.log(line) });
     ctx.log(`Wrote ${basename(out)} (${formatBytes(Bun.file(out).size)})`);
     return out;
   } catch (err) {
