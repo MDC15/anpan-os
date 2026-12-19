@@ -124,3 +124,42 @@ test("a configured start folder overtaken by one opened meanwhile neither warns 
     listRefused.clear();
   }
 });
+
+test("a refresh of the shown folder answering while another is being opened does not take over", async () => {
+  const store = await freshStore();
+  await store().navigateTo("/srv/a3");
+  expect(store().currentPath).toBe("/srv/a3");
+  listDelay.set("/srv/b3", 200);
+  listDelay.set("/srv/a3", 50);
+
+  // Going to b3; meanwhile an upload (or a rename, a delete...) finishes in a3 and re-reads it.
+  const going = store().navigateTo("/srv/b3");
+  expect(await store().loadDirContent("/srv/a3")).toBe("superseded");
+  expect(store().currentPath).toBe("/srv/a3");
+  // b3 is still on its way: its spinner stays.
+  expect(store().loadingDir).toBe(true);
+
+  await going;
+  expect(store().currentPath).toBe("/srv/b3");
+  expect(store().loadingDir).toBe(false);
+  const { stack, idx } = store().navHistory;
+  expect(stack[idx]).toBe("/srv/b3");
+
+  // Opened, b3 refreshes as the shown folder again.
+  listDelay.delete("/srv/b3");
+  expect(await store().loadDirContent("/srv/b3")).toBe("loaded");
+});
+
+test("after a folder fails to open, the folder still shown refreshes", async () => {
+  const store = await freshStore();
+  await store().navigateTo("/srv/a4");
+  listRefused.add("/srv/denied");
+  try {
+    await store().navigateTo("/srv/denied");
+    expect(store().currentPath).toBe("/srv/a4");
+    expect(await store().loadDirContent("/srv/a4")).toBe("loaded");
+    expect(store().loadingDir).toBe(false);
+  } finally {
+    listRefused.clear();
+  }
+});

@@ -1,6 +1,6 @@
 import { Elysia, t, sse } from "elysia";
 import { join, resolve } from "node:path";
-import { readdir, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import { authGuard } from "./authGuard";
 import { config } from "../config";
 import { bins, commands } from "../lib/commands";
@@ -9,7 +9,7 @@ import { StreamAggregator, drainStream } from "../lib/sse";
 import type { SSEMsg } from "../lib/sse";
 import { jobs, stackLogPath, type JobSummary } from "../lib/jobs";
 import {
-  checkInstall, checkRedeploy, runDeploy, runRepair, runStart, runUpdate, runUpdateAll, updatableDir,
+  checkInstall, checkRedeploy, hasStackFolder, runDeploy, runRepair, runStart, runUpdate, runUpdateAll, updatableDir,
   type DeployRequest, type StackMeta,
 } from "../lib/stack-ops";
 import { DockerClient } from "../lib/docker";
@@ -56,19 +56,6 @@ function envFileRefusal(set: { status?: number | string }, err: unknown): { erro
   if (!(err instanceof EnvFileError)) throw err;
   set.status = err.status;
   return { error: err.message };
-}
-
-/**
- * Whether `stack` has a folder in the compose folder under exactly that spelling.
- *
- * On a case-insensitive filesystem (macOS) `App` opens the folder `app`, but jobs hold the
- * stack by name as given: a write through `App` would not see a deploy running as `app`.
- * Only an entry listed with the very same name counts, so the two can never part.
- */
-async function hasStackFolder(stack: string): Promise<boolean> {
-  const names = await readdir(config.composeFolder).catch(() => [] as string[]);
-  if (!names.includes(stack)) return false;
-  return stat(join(config.composeFolder, stack)).then(s => s.isDirectory(), () => false);
 }
 
 /** The env file `file` of `stack`, for the read routes: 404 when there is none. */
@@ -575,7 +562,8 @@ export function composePlugin(jwtSecret: string) {
      */
     .get("/stacks/:name/envfiles", async ({ params, set }) => {
       const dir = resolve(config.composeFolder, params.name);
-      const listing = await listEnvFiles(dir);
+      // Listed under the folder's exact spelling only, as read and written (see hasStackFolder).
+      const listing = await hasStackFolder(params.name) ? await listEnvFiles(dir) : null;
       if (!listing) { set.status = 404; return { error: `Stack "${params.name}" has no folder in the compose folder` }; }
       return { ...listing, dir, browsable: isWithinAny(dir, [config.filesRoot]) };
     }, {

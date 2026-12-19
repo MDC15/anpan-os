@@ -13,8 +13,8 @@
  * separate requests, so the first start ran without the env file, and a tab closed
  * mid-install left a stack with neither.
  */
-import { join, dirname, resolve } from "node:path";
-import { chown, mkdir, rm, rmdir, stat } from "node:fs/promises";
+import { join, dirname, resolve, sep } from "node:path";
+import { chown, mkdir, readdir, realpath, rm, rmdir, stat } from "node:fs/promises";
 import { parse } from "yaml";
 import { config } from "../config";
 import { bins } from "./commands";
@@ -76,6 +76,31 @@ export interface Refusal {
 
 export function stackDir(name: string): string {
   return join(config.composeFolder, name);
+}
+
+/**
+ * Whether `name` has a folder in the compose folder under exactly that spelling, and one
+ * that stays inside it.
+ *
+ * On a case-insensitive filesystem (macOS) `App` opens the folder `app`, but jobs hold the
+ * stack by name as given: a write or a redeploy through `App` would not see a job running
+ * as `app`. Only an entry listed with the very same name counts, so the two can never part.
+ *
+ * A stack entry that is a link is followed only while it lands inside the compose folder:
+ * one pointing elsewhere would let env files be read and written anywhere it points, so it
+ * counts as no stack at all.
+ */
+export async function hasStackFolder(name: string): Promise<boolean> {
+  const root = config.composeFolder;
+  const names = await readdir(root).catch(() => [] as string[]);
+  if (!names.includes(name)) return false;
+  try {
+    const [realRoot, real] = await Promise.all([realpath(root), realpath(join(root, name))]);
+    const inside = realRoot === sep || real === realRoot || real.startsWith(realRoot + sep);
+    return inside && (await stat(real)).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 function docker(): string {
@@ -183,7 +208,9 @@ export function checkEnvFileNames(req: DeployRequest): Refusal | null {
 export async function checkRedeploy(req: DeployRequest): Promise<Refusal | null> {
   const bad = checkComposeText(req.compose, req.name) ?? checkEnvFileNames(req);
   if (bad) return bad;
-  if (!(await Bun.file(join(stackDir(req.name), COMPOSE_FILE)).exists())) {
+  // Another spelling of the folder, or one that leads out of the compose folder, is not
+  // this stack (see hasStackFolder), whatever a lookup through it would find.
+  if (!(await hasStackFolder(req.name)) || !(await Bun.file(join(stackDir(req.name), COMPOSE_FILE)).exists())) {
     return { status: 404, error: `Stack "${req.name}" is not managed by anpan-os` };
   }
   return null;

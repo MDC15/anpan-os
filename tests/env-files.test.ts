@@ -434,7 +434,64 @@ describe("routes", () => {
     expect((await call("GET", `${other}/envfiles/.env`)).status).toBe(404);
     expect((await call("PUT", `${other}/envfile`, { content: "A=2\n" })).status).toBe(404);
     expect((await call("PUT", `${other}/envfiles/x.env`, { content: "X=1\n" })).status).toBe(404);
+    expect((await call("GET", `${other}/envfiles`)).status).toBe(404);
     expect(await readdir(dir)).toEqual([DEFAULT_ENV_FILE]);
     expect(await Bun.file(join(dir, DEFAULT_ENV_FILE)).text()).toBe("A=1\n");
+  });
+
+  test("a redeploy of a stack named in another case than its folder is 404, before any job", async () => {
+    await writeFile(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
+    const available = spyOn(commands, "isAvailable").mockResolvedValue(true);
+    try {
+      const res = await call("PUT", `/api/compose/stacks/${STACK.toUpperCase()}/file`, {
+        content: "services:\n  web:\n    image: nginx\n", envFiles: { "x.env": "X=1\n" },
+      });
+      expect(res.status).toBe(404);
+      expect(res.body.job).toBeUndefined();
+    } finally {
+      available.mockRestore();
+    }
+    expect(await readdir(dir)).toEqual(["docker-compose.yml"]);
+  });
+
+  test("a stack folder that links out of the compose folder is 404 everywhere; one linking inside is followed", async () => {
+    // As if someone made `envf-link` in the compose folder point at a folder elsewhere:
+    // nothing reached through it may be listed, read or written.
+    const away = join(config.composeFolder, "..", "envf-away");
+    const link = join(config.composeFolder, "envf-link");
+    const inner = join(config.composeFolder, "envf-inner-link");
+    await rm(away, { recursive: true, force: true });
+    await mkdir(away, { recursive: true });
+    await writeFile(join(away, DEFAULT_ENV_FILE), "SECRET=away\n");
+    await writeFile(join(away, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
+    await rm(link, { force: true });
+    await symlink(resolve(away), link);
+    await rm(inner, { force: true });
+    await symlink(resolve(dir), inner);
+    await writeFile(join(dir, DEFAULT_ENV_FILE), "A=1\n");
+    const available = spyOn(commands, "isAvailable").mockResolvedValue(true);
+    try {
+      const out = "/api/compose/stacks/envf-link";
+      expect((await call("GET", `${out}/envfiles`)).status).toBe(404);
+      expect((await call("GET", `${out}/envfile`)).status).toBe(404);
+      expect((await call("GET", `${out}/envfiles/.env`)).status).toBe(404);
+      expect((await call("PUT", `${out}/envfile`, { content: "A=2\n" })).status).toBe(404);
+      expect((await call("PUT", `${out}/envfiles/x.env`, { content: "X=1\n" })).status).toBe(404);
+      const deploy = await call("PUT", `${out}/file`, {
+        content: "services:\n  web:\n    image: nginx\n", env: "A=3\n", envFiles: { "y.env": "Y=1\n" },
+      });
+      expect(deploy.status).toBe(404);
+      expect(deploy.body.job).toBeUndefined();
+      expect((await readdir(away)).sort()).toEqual([DEFAULT_ENV_FILE, "docker-compose.yml"]);
+      expect(await Bun.file(join(away, DEFAULT_ENV_FILE)).text()).toBe("SECRET=away\n");
+
+      // A link that stays inside the compose folder is a stack like any other.
+      expect((await call("GET", "/api/compose/stacks/envf-inner-link/envfile")).body).toEqual({ content: "A=1\n" });
+    } finally {
+      available.mockRestore();
+      await rm(link, { force: true });
+      await rm(inner, { force: true });
+      await rm(away, { recursive: true, force: true });
+    }
   });
 });
