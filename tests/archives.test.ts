@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import {
   DEFAULT_ARCHIVE_LIMITS, archiveKind, archiveStem, compressToZip, extractArchive, listTar, listZip,
-  diskSpace, openWithin, publishDir, publishFile, reserveUniquePath, sanitizeExtracted, unsafeEntryName, type ArchiveLimits,
+  diskSpace, openFiles, openWithin, parseOpenFilesLimit, publishDir, publishFile, reserveUniquePath, sanitizeExtracted, spareDescriptors, unsafeEntryName, type ArchiveLimits,
 } from "../src/lib/archives";
 import { JobError } from "../src/lib/jobs";
 import { makeTar, makeZip, paxRecord, unicodePathExtra } from "./archive-fixtures";
@@ -669,6 +669,63 @@ describe("compress", () => {
     for (let i = 0; i < 5; i++) await Bun.write(join(src, `f${i}`), "x");
     await expect(compressToZip(ctx, [src], dest, limits({ maxEntries: 4 }))).rejects.toThrow("More than the limit of 4");
     expect(readdirSync(dest)).toEqual([]);
+  });
+
+  test("more files than the server can hold open is refused before any is opened, and no zip is left", async () => {
+    const src = join(root, "many");
+    mkdirSync(join(src, "sub"), { recursive: true });
+    for (const name of ["a", "b", join("sub", "c")]) await Bun.write(join(src, name), "x");
+    // What is open when the budget is asked for: on Linux /proc shows it, and it must be
+    // what was open before the job, not one more per file already seen.
+    const openNow = () => process.platform === "linux" ? readdirSync("/proc/self/fd").length : 0;
+    const before = openNow();
+    let atCheck = -1;
+    const spare = spyOn(openFiles, "spare").mockImplementation(async () => { atCheck = openNow(); return 2; });
+    try {
+      await expect(compressToZip(ctx, [src], dest)).rejects.toThrow("Too many files to compress at once (3); this server can open about 2 at a time");
+    } finally {
+      spare.mockRestore();
+    }
+    expect(atCheck).toBe(before);
+    expect(readdirSync(dest)).toEqual([]);
+  });
+
+  test("as many files as the server can spare are compressed as before", async () => {
+    const src = join(root, "few");
+    mkdirSync(join(src, "sub"), { recursive: true });
+    for (const name of ["a", "b", join("sub", "c")]) await Bun.write(join(src, name), name);
+    const spare = spyOn(openFiles, "spare").mockResolvedValue(3);
+    try {
+      const zip = await compressToZip(ctx, [src], dest);
+      expect((await listZip(Bun.file(zip), "x.zip", DEFAULT_ARCHIVE_LIMITS)).map(e => e.name).sort())
+        .toEqual(["few/", "few/a", "few/b", "few/sub/", "few/sub/c"]);
+      expect(readdirSync(dest)).toEqual(["few.zip"]);
+    } finally {
+      spare.mockRestore();
+    }
+  });
+
+  test("the open-files limit is read from /proc's text, and a quarter of it is kept back", () => {
+    const sample = [
+      "Limit                     Soft Limit           Hard Limit           Units     ",
+      "Max cpu time              unlimited            unlimited            seconds   ",
+      "Max processes             127573               127573               processes ",
+      "Max open files            524288               1048576              files     ",
+      "Max locked memory         8388608              8388608              bytes     ",
+    ].join("\n");
+    expect(parseOpenFilesLimit(sample)).toBe(524288);   // the soft limit, not the hard one
+    expect(parseOpenFilesLimit(sample.replace("524288 ", "unlimited "))).toBeNull();
+    expect(parseOpenFilesLimit("Max processes 10 10 processes\n")).toBeNull();
+
+    expect(spareDescriptors(524288, 40)).toBe(524288 - 40 - 131072);
+    expect(spareDescriptors(1024, 24)).toBe(1024 - 24 - 512);       // never less than 512 kept back
+    expect(spareDescriptors(1024, 900)).toBe(0);
+  });
+
+  test("this machine's real budget can be read", async () => {
+    const spare = await openFiles.spare();
+    expect(Number.isInteger(spare)).toBe(true);
+    expect(spare).toBeGreaterThan(0);
   });
 
   test("two items with one name are refused", async () => {

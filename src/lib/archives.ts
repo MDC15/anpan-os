@@ -83,6 +83,63 @@ export const diskSpace = {
   },
 };
 
+/**
+ * Files a compression may hold open on a system whose limit cannot be read. On macOS the
+ * limit is not in /proc and Node has no getrlimit. Bun raises its own limit at start there
+ * too, but the kernel refuses a soft limit above OPEN_MAX (10,240) while the hard limit is
+ * unlimited, as it is by default, so 10,240 is the least that raise can be counted on to
+ * reach (not measured on a Mac); this leaves about 2,000 of those to the rest of the server.
+ * A larger selection is refused there, which beats running out of descriptors midway.
+ */
+const FALLBACK_SPARE_FILES = 8_192;
+
+/**
+ * The soft "Max open files" limit in a /proc/<pid>/limits text, or null when there is none
+ * or it reads "unlimited" (no real system has that, and a guess beats trusting it).
+ */
+export function parseOpenFilesLimit(text: string): number | null {
+  const match = /^Max open files\s+(\d+|unlimited)\s+/m.exec(text);
+  if (!match || match[1] === "unlimited") return null;
+  return Number(match[1]);
+}
+
+/**
+ * Descriptors a compression may take when the process may open `limit` and has `inUse` open.
+ *
+ * A quarter of the limit, at least 512, is kept back for everything else the server does
+ * while the zip is written: new connections, the database and its journal, logs, child
+ * processes' pipes. What is already open is counted as it is, so the reserve only has to
+ * cover growth during one job (archive jobs run one at a time). On a stock systemd machine,
+ * where Bun raises the limit to 524,288, this leaves far more than `maxEntries`; under a
+ * container's 1,024 it still leaves a few hundred.
+ */
+export function spareDescriptors(limit: number, inUse: number): number {
+  const reserve = Math.max(512, Math.floor(limit / 4));
+  return Math.max(0, limit - inUse - reserve);
+}
+
+/**
+ * How many more files this process can open at once without starving the rest of the server.
+ * An object, like diskSpace, so a test can set the answer.
+ *
+ * Linux reads the limit that is in force (Bun raises the soft limit to the hard one at start,
+ * so it is not the 1,024 systemd hands out) and counts the open descriptors. Elsewhere, or
+ * should /proc not be readable, it is the fixed FALLBACK_SPARE_FILES.
+ */
+export const openFiles = {
+  async spare(): Promise<number> {
+    if (process.platform !== "linux") return FALLBACK_SPARE_FILES;
+    try {
+      const [text, fds] = await Promise.all([Bun.file("/proc/self/limits").text(), readdir("/proc/self/fd")]);
+      const limit = parseOpenFilesLimit(text);
+      // The listing's own descriptor is counted in `fds`, and is closed again by now.
+      return limit === null ? FALLBACK_SPARE_FILES : spareDescriptors(limit, fds.length);
+    } catch {
+      return FALLBACK_SPARE_FILES;
+    }
+  },
+};
+
 /** Space left free on the target's disk beyond what the extracted files take. */
 const FREE_SPACE_MARGIN = 64 * 1024 ** 2;
 
@@ -977,10 +1034,12 @@ type ZipEntryValue = Blob | { data: string; mode: number };
  * `Archive.zip`, and `name (2).zip` when that is taken; nothing is ever replaced. Symlinks
  * and special files are skipped, never followed.
  *
- * Every file is opened here (see the module comment) and Bun reads the open files, so up to
- * `limits.maxEntries` descriptors are held while the zip is written; Bun raises its own limit
- * on open files to the system's maximum at start, 524,288 on a stock systemd machine. With
- * `root`, each selected item must still lie inside it when the job runs.
+ * Every file is opened here (see the module comment) and Bun reads the open files, so one
+ * descriptor per file is held until the zip is written. The selection is therefore walked
+ * first without opening anything, and refused when it has more files than the process can
+ * spare (see openFiles): running out midway would fail the job only after every other
+ * request had been refused a socket or a file meanwhile. With `root`, each selected item must
+ * still lie inside it when the job runs.
  */
 export async function compressToZip(
   ctx: ArchiveReporter, sources: string[], destDir: string, limits: ArchiveLimits = DEFAULT_ARCHIVE_LIMITS, root = "/",
@@ -1010,6 +1069,10 @@ export async function compressToZip(
   let handedOver = false;
 
   try {
+    // First the walk, which opens nothing. Each file takes its place in `input` now, so the
+    // zip keeps the walk's order (a Map keeps a key where it was first set), and is noted
+    // with the top it must lie under, to be opened once the budget allows.
+    const files: Array<{ key: string; path: string; top: string }> = [];
     for (const source of sources) {
       // The item as itself: its folder canonical, its own name not followed. Everything
       // read for it must really lie here.
@@ -1027,10 +1090,8 @@ export async function compressToZip(
           add(`${key}/`, { data: "", mode: info.mode & 0o777 });
           for (const child of await readdir(path)) stack.push({ path: join(path, child), key: `${key}/${child}` });
         } else if (info.isFile()) {
-          const handle = await openWithin(path, top, true);
-          if (!handle) throw new JobError(`${key} changed while it was being compressed; nothing was written`);
-          handles.push(handle);
-          add(key, Bun.file(handle.fd));
+          add(key, new Blob());
+          files.push({ key, path, top });
           bytes += info.size;
         } else {
           skipped++;
@@ -1039,6 +1100,22 @@ export async function compressToZip(
       ctx.throwIfCancelled();
     }
     if (count === 0) throw new JobError("Nothing to compress: links and special files are not included");
+
+    // Then the budget, before a single file is open: every one stays open until the zip is
+    // written, and the server needs descriptors for everything else meanwhile.
+    const spare = await openFiles.spare();
+    if (files.length > spare) {
+      throw new JobError(`Too many files to compress at once (${files.length.toLocaleString("en")}); this server can open about ${spare.toLocaleString("en")} at a time`);
+    }
+
+    // Then the opens, each checked to be a regular file that still lies where the walk saw it.
+    for (const entry of files) {
+      const handle = await openWithin(entry.path, entry.top, true);
+      if (!handle) throw new JobError(`${entry.key} changed while it was being compressed; nothing was written`);
+      handles.push(handle);
+      input.set(entry.key, Bun.file(handle.fd));
+      if (handles.length % 1000 === 0) ctx.throwIfCancelled();
+    }
     if (skipped) ctx.log(`Skipping ${plural(skipped, "symbolic link or special file", "symbolic links or special files")}`);
 
     const zipName = sources.length === 1 ? `${names[0]}.zip` : "Archive.zip";
