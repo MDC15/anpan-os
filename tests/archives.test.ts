@@ -1,5 +1,5 @@
 import { test, expect, describe, beforeEach, afterEach, spyOn } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, chmodSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, chmodSync, writeFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -320,6 +320,77 @@ describe("extract against a changing disk", () => {
     const path = await put("c.zip", makeZip([{ name: "a.txt", data: "a" }]));
     await expect(extractArchive(cancelling, path, dest)).rejects.toThrow("Cancelled");
     expect(readdirSync(dest)).toEqual(["c.zip"]);
+  });
+});
+
+describe("after publishing, the staging name is not ours", () => {
+  /**
+   * A reporter that, once the result is in place, puts a folder of someone else's at the name
+   * the staging folder had: renamed away or removed, that name is free for anything to take.
+   */
+  function reoccupying(): { reporter: typeof ctx; occupied: () => string } {
+    let staging = "";
+    return {
+      reporter: {
+        ...ctx,
+        step: (s: string) => {
+          lines.push(s);
+          if (s === "Moving into place") staging = join(dest, readdirSync(dest).find(n => n.startsWith(".anpan-extract-"))!);
+        },
+        log: (s: string) => {
+          lines.push(s);
+          if (s.startsWith("Extracted ")) {
+            mkdirSync(staging);
+            writeFileSync(join(staging, "keep.txt"), "someone else's");
+          }
+        },
+      },
+      occupied: () => staging,
+    };
+  }
+
+  test("an archive extracted as the staging folder itself leaves the name's new owner alone", async () => {
+    const path = await put("many.zip", makeZip([{ name: "a.txt", data: "a" }, { name: "b.txt", data: "b" }]));
+    const { reporter, occupied } = reoccupying();
+    expect(await extractArchive(reporter, path, dest)).toBe(join(dest, "many"));
+    expect(readFileSync(join(occupied(), "keep.txt"), "utf8")).toBe("someone else's");
+  });
+
+  test("an archive holding one folder, its emptied staging folder removed, leaves the name's new owner alone", async () => {
+    const path = await put("one.tar", makeTar([{ name: "app", type: "5" }, { name: "app/f", data: "f" }]));
+    const { reporter, occupied } = reoccupying();
+    expect(await extractArchive(reporter, path, dest)).toBe(join(dest, "app"));
+    expect(readFileSync(join(occupied(), "keep.txt"), "utf8")).toBe("someone else's");
+  });
+
+  test("a zip published by rename leaves a file put at its staged name since alone", async () => {
+    const staged = join(dest, ".staged.zip");
+    await Bun.write(staged, "complete zip");
+    const out = await publishFile(staged, dest, "a.zip", ".zip", {
+      linkFile: async () => { throw Object.assign(new Error("not supported"), { code: "EPERM" }); },
+      renameNoReplace: (from, to) => {
+        renameSync(from, to);
+        writeFileSync(from, "someone else's");
+        return "renamed";
+      },
+    });
+    expect(await Bun.file(out).text()).toBe("complete zip");
+    expect(readFileSync(staged, "utf8")).toBe("someone else's");
+  });
+
+  test("a compressed zip, once handed over, is not removed again by its job", async () => {
+    const src = join(root, "photos");
+    mkdirSync(src);
+    await Bun.write(join(src, "a.jpg"), "jpeg");
+    let staged = "";
+    const reporter = {
+      ...ctx,
+      // The commit point comes after the zip is written, so its staged name is there to read.
+      commit: () => { staged = join(dest, readdirSync(dest).find(n => n.startsWith(".anpan-zip-"))!); },
+      log: (s: string) => { lines.push(s); if (s.startsWith("Wrote ")) writeFileSync(staged, "someone else's"); },
+    };
+    expect(await compressToZip(reporter, [src], dest)).toBe(join(dest, "photos.zip"));
+    expect(readFileSync(staged, "utf8")).toBe("someone else's");
   });
 });
 

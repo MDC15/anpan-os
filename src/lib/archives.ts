@@ -248,6 +248,10 @@ export async function publishDir(source: string, dir: string, name: string, opts
 export async function publishFile(staged: string, dir: string, name: string, ext: string, opts: PublishOptions = {}): Promise<string> {
   const linkFile = opts.linkFile ?? link;
   const atomic = opts.renameNoReplace ?? kernelRenameNoReplace;
+  // A rename takes the file away from `staged`, leaving that name free for anything else to
+  // take; once it has happened the name is never removed. A link or a copy leaves the staged
+  // file where it was, and it is removed as on failure.
+  let renamed = false;
   try {
     try {
       return await reserveUniquePath(dir, name, path => linkFile(staged, path), ext);
@@ -259,13 +263,14 @@ export async function publishFile(staged: string, dir: string, name: string, ext
         const result = atomic(staged, path);
         if (result === "exists") throw nameTaken();
         if (result === "unsupported") throw new NoAtomicRename();
+        renamed = true;
       }, ext);
     } catch (err) {
       if (!(err instanceof NoAtomicRename)) throw err;
     }
     return await publishByCopy(staged, dir, name, ext, opts.log);
   } finally {
-    await rm(staged, { force: true }).catch(() => {});
+    if (!renamed) await rm(staged, { force: true }).catch(() => {});
   }
 }
 
@@ -853,6 +858,10 @@ async function extractOpened(
 
   const staging = join(destDir, stagingName());
   await mkdir(staging);
+  // Whether `staging` still names the folder made above. Once that folder has been renamed
+  // into place, or removed, the name is free for anything else to take, and the cleanup
+  // below must not touch it: a recursive rm of whatever is there now would delete it.
+  let stagingOurs = true;
   try {
     ctx.step(`Extracting ${plural(files, "file", "files")}`);
     try {
@@ -887,11 +896,12 @@ async function extractOpened(
 
     ctx.step("Moving into place");
     const target = await publishDir(source, destDir, finalName, { log: line => ctx.log(line) });
-    if (source !== staging) await rmdir(staging).catch(() => {});
+    if (source === staging) stagingOurs = false;
+    else if (await rmdir(staging).then(() => true, () => false)) stagingOurs = false;
     ctx.log(`Extracted ${plural(result.files, "file", "files")} and ${plural(result.dirs, "folder", "folders")} into ${basename(target)}`);
     return target;
   } finally {
-    await rm(staging, { recursive: true, force: true }).catch(() => {});
+    if (stagingOurs) await rm(staging, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -933,6 +943,10 @@ export async function compressToZip(
   };
   const canonicalRoot = canonicalOf(root);
   const staged = join(destDir, `.anpan-zip-${crypto.randomUUID().slice(0, 8)}.zip`);
+  // Set when the staged file is handed to publishFile, which removes it itself when it should
+  // and, after a rename, leaves the then-free name alone; removing it here as well would
+  // delete whatever has taken that name since.
+  let handedOver = false;
 
   try {
     for (const source of sources) {
@@ -972,6 +986,7 @@ export async function compressToZip(
     // Bun.Archive.write cannot be interrupted; a cancel during it takes effect here, the
     // commit point, after which a cancel is refused (see extractOpened).
     ctx.commit();
+    handedOver = true;
     const out = await publishFile(staged, destDir, zipName, ".zip", { log: line => ctx.log(line) });
     ctx.log(`Wrote ${basename(out)} (${formatBytes(Bun.file(out).size)})`);
     return out;
@@ -981,6 +996,6 @@ export async function compressToZip(
     throw new JobError(e.code === "ENOSPC" ? "The disk is full" : `Could not write the zip: ${e.message ?? String(err)}`);
   } finally {
     await Promise.all(handles.map(h => h.close().catch(() => {})));
-    await rm(staged, { force: true }).catch(() => {});
+    if (!handedOver) await rm(staged, { force: true }).catch(() => {});
   }
 }
