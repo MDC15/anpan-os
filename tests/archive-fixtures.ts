@@ -69,12 +69,14 @@ export function unicodePathExtra(originalName: string, path: string): Uint8Array
 /** One tar entry. `type` is the ustar typeflag: "0" file, "2" symlink, "1" hard link, "5" folder. */
 export interface TarFixtureEntry {
   name:      string;
-  type?:     "0" | "1" | "2" | "3" | "5" | "6" | "S";
+  type?:     "0" | "1" | "2" | "3" | "5" | "6" | "S" | "x" | "g";
   data?:     string | Uint8Array;
   /** Declared size, when it should differ from the data's (a sparse entry, say). */
   size?:     number;
   linkname?: string;
   mode?:     number;
+  /** Text for the size field as written, for a header that should not hold a number. */
+  rawSize?:  string;
 }
 
 function field(text: string, length: number): Uint8Array {
@@ -94,7 +96,7 @@ function tarHeader(e: TarFixtureEntry, size: number): Uint8Array {
   h.set(octal(e.mode ?? 0o644, 8), 100);
   h.set(octal(0, 8), 108);
   h.set(octal(0, 8), 116);
-  h.set(octal(size, 12), 124);
+  h.set(e.rawSize !== undefined ? field(e.rawSize, 12) : octal(size, 12), 124);
   h.set(octal(1_700_000_000, 12), 136);
   h.set(enc.encode("        "), 148);
   h[156] = (e.type ?? "0").charCodeAt(0);
@@ -119,4 +121,13 @@ export function makeTar(entries: TarFixtureEntry[]): Uint8Array<ArrayBuffer> {
   }
   parts.push(new Uint8Array(1024));
   return join(parts);
+}
+
+/** One PAX record, "len key=value\n", its length counted in bytes as the format requires. */
+export function paxRecord(key: string, value: string): string {
+  const body = ` ${key}=${value}\n`;
+  const bytes = enc.encode(body).length;
+  let len = bytes + String(bytes).length;
+  if (String(len).length !== String(bytes).length) len++;
+  return `${len}${body}`;
 }
