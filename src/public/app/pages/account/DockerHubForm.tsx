@@ -46,7 +46,6 @@ export function DockerHubForm() {
 
   useEffect(() => {
     void loadStatus();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const signIn = async () => {

@@ -105,7 +105,6 @@ export function MissingStacksDialog({ open, onClose }: {
 
   useEffect(() => {
     if (open) void load();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
   const forget = async (stack: MissingStack) => {

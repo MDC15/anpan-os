@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { api } from "../lib/api";
 import type { FileEntry, ViewMode, UploadItem, CtxMenu, SambaShare, ShareBackend, FileBrowserConfig } from "../pages/files/types";
-import { normalizePath, parentPath } from "../pages/files/helpers";
+import { normalizePath } from "../pages/files/helpers";
 import { useToastStore } from "./toastStore";
 import { UploadControl, newUploadId, uploadInChunks } from "../lib/chunked-upload";
 

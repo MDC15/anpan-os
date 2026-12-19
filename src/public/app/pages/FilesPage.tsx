@@ -66,7 +66,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
     archiveDialog, archiveName, archivePaths,
     setArchiveDialog, setArchiveName, setArchivePaths, handleArchive, handleExtract,
     // Clipboard
-    clipboard, setClipboard, clearClipboard, pasteClipboard, calculateFolderSize,
+    clipboard, setClipboard, pasteClipboard, calculateFolderSize,
     // Samba
     shares, sambaSetupPresent, setRemoveShareTarget, removeShare,
     // Config / bookmarks

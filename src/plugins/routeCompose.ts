@@ -3,7 +3,6 @@ import { join } from "node:path";
 import { authGuard } from "./authGuard";
 import { config } from "../config";
 import { bins, commands } from "../lib/commands";
-import { StackStore } from "../stores/stack-store";
 import { StreamAggregator, drainStream } from "../lib/sse";
 import type { SSEMsg } from "../lib/sse";
 import { jobs, stackLogPath, type JobSummary } from "../lib/jobs";
@@ -11,7 +10,6 @@ import {
   checkInstall, checkRedeploy, runDeploy, runRepair, runStart, runUpdate, runUpdateAll, updatableDir,
   type DeployRequest, type StackMeta,
 } from "../lib/stack-ops";
-import { DockerClient } from "../lib/docker";
 import { buildComposeSourceReport, scanComposeSources } from "../lib/compose-source";
 import type { ComposeSourceReport } from "../lib/compose-source";
 import { CASAOS_APPS_DIR } from "../lib/platform";
@@ -22,7 +20,7 @@ import { loadDockerCredentials } from "../lib/docker-credentials";
 import { HOST_LINKS_BODY } from "./routeDocker";
 import { checkHostLinks } from "../lib/host-links";
 
-const CONTAINER_NAME_RE = /^[a-zA-Z0-9_.\-]+$/;
+const CONTAINER_NAME_RE = /^[a-zA-Z0-9_.-]+$/;
 
 /** The tile metadata an install or redeploy may set, as the stack PATCH accepts it. */
 const META_SCHEMA = t.Object({

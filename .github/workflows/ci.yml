@@ -57,6 +57,15 @@ jobs:
       - name: Type check
         run: bun run typecheck
 
+      # Bun's built-in linter over the whole project (src, tests, scripts, build.ts). Its
+      # rules report warnings, which exit 0, so --max-warnings=0 is what makes one fail the
+      # job. Called directly, not through a package.json script: a script named `lint`
+      # would shadow the built-in. The result does not depend on the OS, so one runner is
+      # enough and a lint failure does not read as "broken on both platforms".
+      - name: Lint
+        if: runner.os == 'Linux'
+        run: bun lint --max-warnings=0
+
       # No Docker on the macOS runner, and the suite must pass without it: every route that
       # needs the daemon reports it as unavailable rather than failing, and that behaviour
       # is worth holding to.

@@ -306,7 +306,6 @@ export function ApiKeysSection({ hidden }: { hidden: boolean }) {
 
   useEffect(() => {
     void load();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Closing or reloading the tab would lose a token not yet copied. Switching to another

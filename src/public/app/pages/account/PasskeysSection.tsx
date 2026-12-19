@@ -121,6 +121,7 @@ export function PasskeysSection() {
   const generation = useRef(0);
   // Left and come back to: an answer for the section that was there before must not land.
   const mounted = useRef(true);
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- a counter, not a DOM node: bumping its current value is the point
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; generation.current++; }; }, []);
   const load = useCallback(async () => {
     if (!mounted.current) return;

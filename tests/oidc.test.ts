@@ -6,7 +6,6 @@ import { oidcLinks, users } from "../src/db/schema";
 import { AuthSettings, defaultAuthSettings, secretFingerprint } from "../src/lib/auth-settings";
 import { OidcFlows } from "../src/lib/oidc-flows";
 import { endpointUsable, oidcClient, pkceChallenge } from "../src/lib/oidc";
-import { SessionStore } from "../src/stores/session-store";
 import { TwoFactorStore } from "../src/stores/two-factor-store";
 import { UserStore } from "../src/stores/user-store";
 import { newRecoveryCodes, newTotpSecret, stepAt } from "../src/lib/totp";

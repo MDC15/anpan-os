@@ -22,6 +22,7 @@ export function AppStorePage({ onNavigate }: { onNavigate: (path: string) => voi
   useEffect(() => {
     void loadRepos();
     void loadApps();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per mount; store actions are stable
   }, []);
 
   // Derived categories from all apps
@@ -36,13 +37,6 @@ export function AppStorePage({ onNavigate }: { onNavigate: (path: string) => voi
     }
     return result.sort();
   }, [apps]);
-
-  // Repo label map for the filter dropdown
-  const repoLabel = useMemo(() => {
-    const m = new Map<number, string>();
-    for (const r of repos) m.set(r.id, r.name);
-    return m;
-  }, [repos]);
 
   // Filtered apps
   const filteredApps = useMemo(() => {

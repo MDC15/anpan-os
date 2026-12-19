@@ -55,6 +55,7 @@ export function BackupsPage({ onNavigate }: { onNavigate: (path: string) => void
   useEffect(() => {
     void load();
     // Leaving the page: whatever is still on its way is not shown.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- a counter, not a DOM node: bumping its current value is the point
     return () => { generation.current++; };
   }, [load]);
 

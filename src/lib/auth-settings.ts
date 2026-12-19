@@ -261,6 +261,7 @@ export function settingsProblem(current: StoredAuthSettings, next: StoredAuthSet
   if (oidc.clientId.length > OIDC_CLIENT_ID_MAX) return "The client ID is too long";
   if (oidc.clientSecret.length > OIDC_SECRET_MAX) return "The client secret is too long";
   if (oidc.label.length > OIDC_LABEL_MAX) return `The button label must be at most ${OIDC_LABEL_MAX} characters`;
+  // eslint-disable-next-line no-control-regex -- rejecting control characters is the point
   if (/[\u0000-\u001f\u007f]/.test(oidc.label + oidc.clientId + oidc.issuer)) return "The OpenID Connect fields must not contain control characters";
 
   if (oidc.enabled && !oidcConfigured(oidc)) return "Enter the issuer URL and client ID before turning OpenID Connect sign-in on";

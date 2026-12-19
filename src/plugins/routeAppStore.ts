@@ -170,7 +170,7 @@ export function appStorePlugin(jwtSecret: string) {
         | { ok: false; error: string };
 
       // Kick off all repo fetches concurrently
-      let remaining: Promise<RepoResult>[] = enabled.map(r =>
+      const remaining: Promise<RepoResult>[] = enabled.map(r =>
         getAppsForRepo(r.id, r.url)
           .then(apps => ({ ok: true as const, apps }))
           .catch(e => ({ ok: false as const, error: `${r.name}: ${e instanceof Error ? e.message : String(e)}` })),

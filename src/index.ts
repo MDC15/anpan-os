@@ -1,5 +1,4 @@
 import { ensureToolPath } from "./lib/platform";
-import { envConfig } from "./env-config";
 import { config } from "./config";
 import { MigrationManager } from "./db/migration-manager";
 import { SettingsStore } from "./stores/settings-store";

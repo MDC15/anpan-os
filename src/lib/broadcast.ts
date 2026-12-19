@@ -92,7 +92,7 @@ export class Broadcast<T> {
       signal?.addEventListener("abort", onAbort, { once: true });
     }
 
-    const self = this;
+    const subscribers = this.subscribers;
     async function* events(): AsyncGenerator<T> {
       try {
         while (true) {
@@ -103,7 +103,7 @@ export class Broadcast<T> {
           await new Promise<void>(resolve => { sub.wake = resolve; });
         }
       } finally {
-        self.subscribers.delete(sub);
+        subscribers.delete(sub);
         signal?.removeEventListener("abort", onAbort);
       }
     }

@@ -353,6 +353,7 @@ export function passkeyPlugin(jwtSecret: string) {
         if (!dbUser) { set.status = 404; return { error: "User not found" }; }
         const name = body.deviceName.trim();
         if (!name) { set.status = 422; return { error: "Name is required" }; }
+        // eslint-disable-next-line no-control-regex -- rejecting control characters is the point
         if (/[\u0000-\u001f\u007f]/.test(name)) { set.status = 422; return { error: "Name must not contain control characters" }; }
         if (!(await PasskeyStore.rename(Number(params.id), dbUser.id, name))) {
           set.status = 404;

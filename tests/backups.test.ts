@@ -183,8 +183,7 @@ describe("taking a backup", () => {
   });
 
   test("names what it leaves out: binds outside the data root and named volumes", async () => {
-    let log: string[] = [];
-    ({ log } = await runJob(async ctx => { await runBackup(ctx, { system: false, apps: [APP] }); }));
+    const { log } = await runJob(async ctx => { await runBackup(ctx, { system: false, apps: [APP] }); });
     expect(log.some(l => l.includes("Not included: /DATA/Media"))).toBe(true);
     expect(log.some(l => l.includes('named volume "dbdata"'))).toBe(true);
     // The bind inside the stack folder is in the stack archive, so it is not reported.
