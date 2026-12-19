@@ -45,6 +45,10 @@ if [ -n "$EXPECTED_VERSION" ]; then
   [ "$VERSION_TOKEN" = "v$EXPECTED_VERSION" ] || fail "expected v$EXPECTED_VERSION, got ${VERSION_TOKEN:-nothing}"
 fi
 
+# Whatever answers must be this binary: refuse a port something else already serves, and
+# below require the binary's own log to say it is listening there.
+if curl -s -m 1 -o /dev/null "$BASE/"; then fail "something already answers on port $PORT; set SMOKE_PORT"; fi
+
 printf '[server]\nport = %s\nbind = "local"\n' "$PORT" > "$DATA/config.toml"
 (cd "$DATA" && RUNTIME_CONFIG_DIR="$DATA" exec "$BIN") > "$LOG" 2>&1 &
 PID=$!
@@ -57,6 +61,8 @@ for _ in $(seq 1 300); do
   sleep 0.1
 done
 [ -n "$up" ] || fail "no answer from $BASE/api/health within 30 s"
+kill -0 "$PID" 2>/dev/null || fail "the server exited after answering — something else serves port $PORT"
+grep -q "running at http://127.0.0.1:$PORT" "$LOG" || fail "the binary did not report listening on port $PORT"
 echo "• health: $(curl -fs "$BASE/api/health")"
 
 grep -q "Migrations completed successfully" "$LOG" || fail "the migrations did not report success"
