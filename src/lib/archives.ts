@@ -14,17 +14,28 @@
  *  - The archive's index is read first (the zip central directory, or every tar header), and
  *    an archive with an entry named outside the target, too many entries, more bytes than the
  *    limit or the free space, a password, or sparse files is refused before anything is written.
+ *  - The archive is opened once, and that open file is what is both checked and extracted,
+ *    so a file renamed over it meanwhile changes nothing. One rewritten in place while it is
+ *    extracted is caught after the fact: the extracted files are counted against the limits
+ *    again, and the result is thrown away when they break them.
  *  - It is extracted into a fresh hidden folder beside the result, then checked again: a link
  *    that resolves outside, or anything that is not a file, folder or link, is removed, and
  *    setuid and setgid bits are cleared. Only then is it renamed into place, so a half-written
  *    or refused extraction never appears under the archive's name.
  *
  * Compression walks the selection without following symlinks: a link is skipped, never
- * archived as what it points to, which could lie outside the files root.
+ * archived as what it points to, which could lie outside the files root. Each file is opened
+ * by this module, refusing a final symlink, and where it really is is checked before its open
+ * file is handed to Bun, so a file or folder swapped for a link after the walk saw it is not
+ * read through. The zip is written under a hidden name and published with link(), which
+ * fails rather than replace a file that took its name meanwhile.
  */
-import { lstat, mkdir, open, readdir, readlink, realpath, rename, rm, rmdir, statfs, chmod } from "node:fs/promises";
-import { basename, isAbsolute, join } from "node:path";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, readdir, readlink, realpath, rename, rm, rmdir, stat, statfs, chmod, link, type FileHandle } from "node:fs/promises";
+import { totalmem } from "node:os";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { JobError, type JobContext } from "./jobs";
+import { canonicalOf } from "./path-guard";
 
 /** What a compress or extract reports to: a job's context, or a stand-in in tests. */
 export type ArchiveReporter = Pick<JobContext, "step" | "log" | "throwIfCancelled">;
@@ -38,18 +49,24 @@ export interface ArchiveLimits {
   maxBytes: number;
   /**
    * Size of a tar or tar.gz file that may be extracted. Bun.Archive reads a tarball into
-   * memory whole (a zip it reads from disk), so this bounds the memory an extraction takes.
+   * memory whole (a zip it reads from disk; a tar.gz it decompresses as it goes), so this
+   * bounds the memory an extraction takes: measured with Bun 1.5, peak memory is the
+   * tarball's size plus about 25 MB, whatever it expands to.
    */
   maxTarFileBytes: number;
 }
 
 const GiB = 1024 ** 3;
 
-/** Defaults; the size cap can be raised with `files.extract_max_gb`. */
+/**
+ * Defaults; the size cap can be raised with `files.extract_max_gb`. A tarball may take at
+ * most a quarter of the machine's memory, and never more than 1 GB: on a 2 GB board that
+ * is 512 MB.
+ */
 export const DEFAULT_ARCHIVE_LIMITS: ArchiveLimits = {
   maxEntries: 100_000,
   maxBytes: 10 * GiB,
-  maxTarFileBytes: 1 * GiB,
+  maxTarFileBytes: Math.min(1 * GiB, Math.floor(totalmem() / 4)),
 };
 
 /** Space left free on the target's disk beyond what the extracted files take. */
@@ -140,9 +157,80 @@ async function createFileExclusive(path: string): Promise<void> {
   await (await open(path, "wx")).close();
 }
 
-/** Reserve a folder by creating it; `rename` of a folder onto an empty one replaces it. */
+/**
+ * Reserve a folder by creating it. The extracted folder is then renamed onto it, and a folder
+ * renamed onto a folder replaces it only when that one is empty: if the reservation is
+ * deleted and something else put in its place meanwhile, a non-empty folder or a file, the
+ * rename fails instead of replacing it.
+ */
 async function createDirExclusive(path: string): Promise<void> {
   await mkdir(path);
+}
+
+/** Errors from link() on a filesystem without hard links (FAT, exFAT, some network mounts). */
+const NO_HARD_LINKS = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EMLINK", "ENOSYS"]);
+
+/**
+ * Give the complete file `staged` the name `name` in `dir`, or `name (2)` and so on, without
+ * ever replacing a file: link() fails with EEXIST where rename() would overwrite.
+ *
+ * Where hard links are not supported, the name is reserved by creating it empty and the file
+ * is renamed onto that. Something put there in the instant between would be replaced; the
+ * file is still complete whenever its name is visible.
+ */
+async function publishFile(staged: string, dir: string, name: string, ext: string): Promise<string> {
+  try {
+    return await reserveUniquePath(dir, name, path => link(staged, path), ext);
+  } catch (err) {
+    if (!NO_HARD_LINKS.has((err as NodeJS.ErrnoException).code ?? "")) throw err;
+    const out = await reserveUniquePath(dir, name, createFileExclusive, ext);
+    await rename(staged, out);
+    return out;
+  } finally {
+    await rm(staged, { force: true }).catch(() => {});
+  }
+}
+
+// ─── Opening files ───────────────────────────────────────────────────────────────
+
+/** Whether `path` is `top` or lies beneath it. */
+function isUnder(path: string, top: string): boolean {
+  return top === "/" || path === top || path.startsWith(`${top}/`);
+}
+
+/**
+ * Where the file open as `handle` really is.
+ *
+ * On Linux, /proc names the object actually opened, whatever its path did after. Elsewhere
+ * the path is resolved again and must still lead to the same file; a swap and swap back in
+ * between could pass that, which is the most other systems allow.
+ */
+async function openedPath(handle: FileHandle, path: string): Promise<string | null> {
+  if (process.platform === "linux") return readlink(`/proc/self/fd/${handle.fd}`).catch(() => null);
+  const [real, opened] = await Promise.all([realpath(path).catch(() => null), handle.stat()]);
+  if (!real) return null;
+  const now = await stat(real).catch(() => null);
+  return now && now.ino === opened.ino && now.dev === opened.dev ? real : null;
+}
+
+/**
+ * Open `path` for reading, as a regular file that really lies under `top`. Null when it does
+ * not: it was swapped for a link, a folder on its way was, or it is no longer a regular file.
+ * `noFollow` also refuses a final symlink, for a walk that has already decided links are out.
+ */
+export async function openWithin(path: string, top: string, noFollow: boolean): Promise<FileHandle | null> {
+  const flags = constants.O_RDONLY | constants.O_NONBLOCK | (noFollow ? constants.O_NOFOLLOW : 0);
+  let handle: FileHandle;
+  try {
+    handle = await open(path, flags);
+  } catch (err) {
+    if (["ELOOP", "ENOENT", "ENOTDIR", "EMLINK"].includes((err as NodeJS.ErrnoException).code ?? "")) return null;
+    throw err;
+  }
+  const [info, real] = await Promise.all([handle.stat(), openedPath(handle, path)]);
+  if (info.isFile() && real && isUnder(real, top)) return handle;
+  await handle.close();
+  return null;
 }
 
 // ─── Reading an archive's index ──────────────────────────────────────────────────
@@ -172,8 +260,8 @@ function decodeName(bytes: Uint8Array): string {
   try { return utf8.decode(bytes); } catch { return latin1.decode(bytes); }
 }
 
-async function readRange(path: string, start: number, end: number): Promise<Uint8Array> {
-  return new Uint8Array(await Bun.file(path).slice(start, end).arrayBuffer());
+async function readRange(file: Blob, start: number, end: number): Promise<Uint8Array> {
+  return new Uint8Array(await file.slice(start, end).arrayBuffer());
 }
 
 /**
@@ -184,14 +272,25 @@ async function readRange(path: string, start: number, end: number): Promise<Uint
  * limits still hold for archives over 4 GB. The Info-ZIP Unicode path field is checked as
  * well as the plain name: Bun extracts under that one when present.
  */
-export async function listZip(path: string, limits: ArchiveLimits): Promise<ArchiveEntry[]> {
-  const size = Bun.file(path).size;
-  const notZip = () => new JobError(`${basename(path)} is not a zip archive, or it is damaged`);
+export async function listZip(file: Blob, name: string, limits: ArchiveLimits): Promise<ArchiveEntry[]> {
+  const notZip = () => new JobError(`${name} is not a zip archive, or it is damaged`);
+  try {
+    return await readZipIndex(file, name, limits, notZip);
+  } catch (err) {
+    // Every read below is bounds-checked; this turns one that was missed into the same
+    // answer as any other damage, rather than a RangeError.
+    if (err instanceof RangeError) throw notZip();
+    throw err;
+  }
+}
+
+async function readZipIndex(file: Blob, name: string, limits: ArchiveLimits, notZip: () => JobError): Promise<ArchiveEntry[]> {
+  const size = file.size;
   if (size < 22) throw notZip();
 
   // The end-of-central-directory record is within the last 22 + 65,535 bytes (its comment).
   const tailStart = Math.max(0, size - (22 + 0xffff + 20));
-  const tail = await readRange(path, tailStart, size);
+  const tail = await readRange(file, tailStart, size);
   const tv = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
   let eocd = -1;
   for (let i = tail.length - 22; i >= 0; i--) {
@@ -199,7 +298,7 @@ export async function listZip(path: string, limits: ArchiveLimits): Promise<Arch
   }
   if (eocd < 0) throw notZip();
   if (tv.getUint16(eocd + 4, true) !== 0 || tv.getUint16(eocd + 6, true) !== 0) {
-    throw new JobError(`${basename(path)} is split over several files, which is not supported`);
+    throw new JobError(`${name} is split over several files, which is not supported`);
   }
   let count = tv.getUint16(eocd + 10, true);
   let cdSize = tv.getUint32(eocd + 12, true);
@@ -210,7 +309,7 @@ export async function listZip(path: string, limits: ArchiveLimits): Promise<Arch
     const loc = eocd - 20;
     if (loc < 0 || tv.getUint32(loc, true) !== 0x07064b50) throw notZip();
     const z64At = Number(tv.getBigUint64(loc + 8, true));
-    const z64 = await readRange(path, z64At, z64At + 56);
+    const z64 = await readRange(file, z64At, z64At + 56);
     const zv = new DataView(z64.buffer, z64.byteOffset, z64.byteLength);
     if (z64.length < 56 || zv.getUint32(0, true) !== 0x06064b50) throw notZip();
     count = Number(zv.getBigUint64(32, true));
@@ -220,17 +319,17 @@ export async function listZip(path: string, limits: ArchiveLimits): Promise<Arch
   }
 
   if (count > limits.maxEntries) {
-    throw new JobError(`${basename(path)} has ${count.toLocaleString("en")} entries, more than the limit of ${limits.maxEntries.toLocaleString("en")}`);
+    throw new JobError(`${name} has ${count.toLocaleString("en")} entries, more than the limit of ${limits.maxEntries.toLocaleString("en")}`);
   }
-  if (cdSize > MAX_ZIP_INDEX_BYTES) throw new JobError(`${basename(path)} has an index too large to read`);
+  if (cdSize > MAX_ZIP_INDEX_BYTES) throw new JobError(`${name} has an index too large to read`);
 
   // A self-extracting archive has a program in front, which shifts every offset: when the
   // directory is not where the record says, it is taken to end where the record begins.
-  let cd = await readRange(path, cdOffset, cdOffset + cdSize);
+  let cd = await readRange(file, cdOffset, cdOffset + cdSize);
   if (cd.length < 4 || new DataView(cd.buffer, cd.byteOffset).getUint32(0, true) !== 0x02014b50) {
     const start = cdEnd - cdSize;
     if (start < 0) throw notZip();
-    cd = await readRange(path, start, cdEnd);
+    cd = await readRange(file, start, cdEnd);
   }
   const v = new DataView(cd.buffer, cd.byteOffset, cd.byteLength);
 
@@ -245,14 +344,17 @@ export async function listZip(path: string, limits: ArchiveLimits): Promise<Arch
     const extraLen = v.getUint16(p + 30, true);
     const commentLen = v.getUint16(p + 32, true);
     const external = v.getUint32(p + 38, true);
-    if (p + 46 + nameLen + extraLen > cd.length) throw notZip();
-    const name = decodeName(cd.subarray(p + 46, p + 46 + nameLen));
+    if (p + 46 + nameLen + extraLen + commentLen > cd.length) throw notZip();
+    const entryName = decodeName(cd.subarray(p + 46, p + 46 + nameLen));
 
     const aliases: string[] = [];
-    for (let e = p + 46 + nameLen; e + 4 <= p + 46 + nameLen + extraLen;) {
+    const extraEnd = p + 46 + nameLen + extraLen;
+    for (let e = p + 46 + nameLen; e + 4 <= extraEnd;) {
       const id = v.getUint16(e, true);
       const len = v.getUint16(e + 2, true);
       const body = e + 4;
+      // A field running past the extra area would read the next entry's bytes as its own.
+      if (body + len > extraEnd) throw notZip();
       if (id === 0x0001 && uncompressed === 0xffffffff && len >= 8) uncompressed = Number(v.getBigUint64(body, true));
       if (id === 0x7075 && len >= 5) aliases.push(decodeName(cd.subarray(body + 5, body + len)));
       e = body + len;
@@ -263,14 +365,14 @@ export async function listZip(path: string, limits: ArchiveLimits): Promise<Arch
     const format = mode & 0o170000;
     // Other hosts (MS-DOS, NTFS, VFAT) keep DOS attributes, where 0x10 marks a folder.
     const unix = host === 3 || host === 19;
-    const isDir = name.endsWith("/") || format === 0o040000 || (!unix && (external & 0x10) !== 0);
+    const isDir = entryName.endsWith("/") || format === 0o040000 || (!unix && (external & 0x10) !== 0);
     const type: ArchiveEntry["type"] =
       format === 0o120000 ? "symlink"
       : isDir ? "dir"
       : format === 0 || format === 0o100000 ? "file"
       : "other";
 
-    entries.push({ name, size: type === "file" ? uncompressed : 0, type, encrypted: (flags & 1) === 1, aliases });
+    entries.push({ name: entryName, size: type === "file" ? uncompressed : 0, type, encrypted: (flags & 1) === 1, aliases });
     p += 46 + nameLen + extraLen + commentLen;
   }
   return entries;
@@ -279,15 +381,27 @@ export async function listZip(path: string, limits: ArchiveLimits): Promise<Arch
 /** A tar PAX header or GNU long name larger than this is refused rather than buffered. */
 const MAX_TAR_META_BYTES = 1024 ** 2;
 
-/** A numeric tar header field: octal text, or base-256 when its first byte has the top bit. */
+/** Thrown inside the tar scan for a malformed header; answered as a damaged archive. */
+class DamagedTar extends Error {}
+
+/**
+ * A numeric tar header field: octal digits, optionally space-padded and ended by NUL or
+ * space, or base-256 when the first byte has its top bit. Anything else, a negative number
+ * or one past 2^53 is damage: such a size would otherwise slip past every limit as NaN.
+ */
 function tarNumber(field: Uint8Array): number {
+  let n: number;
   if (field[0]! & 0x80) {
-    let n = field[0]! & 0x7f;
+    if (field[0]! & 0x40) throw new DamagedTar();          // negative
+    n = field[0]! & 0x3f;
     for (let i = 1; i < field.length; i++) n = n * 256 + field[i]!;
-    return n;
+  } else {
+    const m = /^ *([0-7]*)[ \0]*$/.exec(latin1.decode(field));
+    if (!m) throw new DamagedTar();
+    n = m[1] === "" ? 0 : parseInt(m[1]!, 8);
   }
-  const text = latin1.decode(field).replace(/\0.*$/s, "").trim();
-  return text === "" ? 0 : parseInt(text, 8);
+  if (!Number.isSafeInteger(n)) throw new DamagedTar();
+  return n;
 }
 
 /** A NUL-terminated tar header string. */
@@ -296,22 +410,36 @@ function tarString(field: Uint8Array): string {
   return decodeName(end < 0 ? field : field.subarray(0, end));
 }
 
-/** The records of a PAX extended header: "len key=value\n" repeated. */
+/**
+ * The records of a PAX extended header: "len key=value\n" repeated, where len counts the
+ * bytes of the whole record. Boundaries are found in the bytes and each record decoded on
+ * its own, since a multibyte character makes the decoded text shorter than its length. A
+ * record that does not fit, or does not end in a newline, is damage.
+ */
 function parsePax(data: Uint8Array): Map<string, string> {
   const out = new Map<string, string>();
-  const text = decodeName(data);
   let i = 0;
-  while (i < text.length) {
-    const space = text.indexOf(" ", i);
-    if (space < 0) break;
-    const len = parseInt(text.slice(i, space), 10);
-    if (!(len > 0)) break;
-    const record = text.slice(space + 1, i + len - 1);
-    const eq = record.indexOf("=");
-    if (eq > 0) out.set(record.slice(0, eq), record.slice(eq + 1));
-    i += len;
+  while (i < data.length) {
+    const space = data.indexOf(0x20, i);
+    if (space < 0) throw new DamagedTar();
+    const lenText = latin1.decode(data.subarray(i, space));
+    if (!/^[0-9]+$/.test(lenText)) throw new DamagedTar();
+    const end = i + Number(lenText);
+    if (end <= space + 1 || end > data.length || data[end - 1] !== 0x0a) throw new DamagedTar();
+    const record = data.subarray(space + 1, end - 1);
+    const eq = record.indexOf(0x3d);
+    if (eq <= 0) throw new DamagedTar();
+    out.set(decodeName(record.subarray(0, eq)), decodeName(record.subarray(eq + 1)));
+    i = end;
   }
   return out;
+}
+
+/** A PAX size: decimal digits only, as a safe integer. */
+function paxSize(value: string): number {
+  const n = Number(value);
+  if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(n)) throw new DamagedTar();
+  return n;
 }
 
 /** Whether a 512-byte tar header's checksum is right; a wrong one means this is not a tar. */
@@ -321,17 +449,26 @@ function tarChecksumOk(h: Uint8Array): boolean {
   return sum === tarNumber(h.subarray(148, 156));
 }
 
+/** Header and PAX or long-name bytes a tar may hold in all, beyond one header per entry. */
+const MAX_TAR_META_TOTAL = 64 * 1024 ** 2;
+
 /**
  * Every entry in a tar or tar.gz, from its headers, reading the file once as a stream.
  *
- * File data is skipped, not kept, so memory stays flat however large the archive. The sum
- * of sizes is checked as it grows, so a gzip bomb is stopped once it passes the limit rather
- * than decompressed to the end. PAX and GNU long names and sizes are honoured, since they
- * are what an extractor uses.
+ * File data is skipped, not kept, so memory stays flat however large the archive. All the
+ * work is bounded: the sum of file sizes is checked as it grows, so a gzip bomb is stopped
+ * once it passes the limit rather than decompressed to the end; so is the sum of every byte
+ * read, headers, metadata and padding included, so metadata alone cannot keep it busy. PAX
+ * and GNU long names and sizes are honoured, since they are what an extractor uses. A
+ * stream that ends inside an entry, a header or a metadata record is refused as truncated.
+ * `checkCancelled` is called between reads.
  */
-export async function listTar(path: string, gzip: boolean, limits: ArchiveLimits): Promise<ArchiveEntry[]> {
-  const notTar = () => new JobError(`${basename(path)} is not a tar archive, or it is damaged`);
-  const raw = Bun.file(path).stream();
+export async function listTar(
+  file: Blob, name: string, gzip: boolean, limits: ArchiveLimits, checkCancelled: () => void = () => {},
+): Promise<ArchiveEntry[]> {
+  const notTar = () => new JobError(`${name} is not a tar archive, or it is damaged`);
+  const tooMuch = () => new JobError(`${name} expands to more than the limit of ${formatBytes(limits.maxBytes)}`);
+  const raw = file.stream();
   let stream: ReadableStream<Uint8Array> = raw;
   if (gzip) {
     const gunzip = new DecompressionStream("gzip");
@@ -352,6 +489,13 @@ export async function listTar(path: string, gzip: boolean, limits: ArchiveLimits
   let pax = new Map<string, string>();
   let longName: string | null = null;
   let ended = false;
+  /** Decompressed bytes read so far, and how many of them were headers and metadata. */
+  let scanned = 0;
+  let meta = 0;
+  // File data, plus a header and up to 511 bytes of padding per entry, plus metadata, plus a
+  // megabyte for the end blocks and the record padding many tools add after them.
+  const scanBudget = limits.maxBytes + (limits.maxEntries + 1) * 1024 + MAX_TAR_META_TOTAL + 1024 ** 2;
+  const metaBudget = (limits.maxEntries + 1) * 512 + MAX_TAR_META_TOTAL;
 
   const padded = (n: number) => Math.ceil(n / 512) * 512;
 
@@ -360,20 +504,23 @@ export async function listTar(path: string, gzip: boolean, limits: ArchiveLimits
     if (!tarChecksumOk(h)) throw notTar();
     const type = String.fromCharCode(h[156]!);
     let size = tarNumber(h.subarray(124, 136));
+    meta += 512;
 
     if (type === "x" || type === "g" || type === "L" || type === "K") {
-      if (size > MAX_TAR_META_BYTES) throw new JobError(`${basename(path)} has a header too large to read`);
+      if (size > MAX_TAR_META_BYTES) throw new JobError(`${name} has a header too large to read`);
+      meta += padded(size);
+      if (meta > metaBudget) throw new JobError(`${name} has more header data than an archive within the limits could`);
       want = { kind: "meta", type, size };
       return;
     }
 
     const magic = latin1.decode(h.subarray(257, 263));
     const prefix = magic === "ustar\0" ? tarString(h.subarray(345, 500)) : "";
-    let name = tarString(h.subarray(0, 100));
-    if (prefix) name = `${prefix}/${name}`;
-    if (longName !== null) name = longName;
-    if (pax.has("path")) name = pax.get("path")!;
-    if (pax.has("size")) size = Number(pax.get("size"));
+    let entryName = tarString(h.subarray(0, 100));
+    if (prefix) entryName = `${prefix}/${entryName}`;
+    if (longName !== null) entryName = longName;
+    if (pax.has("path")) entryName = pax.get("path")!;
+    if (pax.has("size")) size = paxSize(pax.get("size")!);
     const sparse = type === "S" || [...pax.keys()].some(k => k.startsWith("GNU.sparse."));
 
     const kind: ArchiveEntry["type"] =
@@ -382,14 +529,12 @@ export async function listTar(path: string, gzip: boolean, limits: ArchiveLimits
       : type === "2" ? "symlink"
       : type === "1" ? "hardlink"
       : "other";
-    entries.push({ name, size: kind === "file" ? size : 0, type: kind, sparse });
+    entries.push({ name: entryName, size: kind === "file" ? size : 0, type: kind, sparse });
     if (kind === "file") total += size;
     if (entries.length > limits.maxEntries) {
-      throw new JobError(`${basename(path)} has more than the limit of ${limits.maxEntries.toLocaleString("en")} entries`);
+      throw new JobError(`${name} has more than the limit of ${limits.maxEntries.toLocaleString("en")} entries`);
     }
-    if (total > limits.maxBytes) {
-      throw new JobError(`${basename(path)} expands to more than the limit of ${formatBytes(limits.maxBytes)}`);
-    }
+    if (total > limits.maxBytes) throw tooMuch();
     pax = new Map();
     longName = null;
     // Links, devices, FIFOs and folders have no data after the header, whatever their size
@@ -406,8 +551,11 @@ export async function listTar(path: string, gzip: boolean, limits: ArchiveLimits
   const reader = stream.getReader();
   try {
     while (!ended) {
+      checkCancelled();
       const { done, value } = await reader.read();
       if (done) break;
+      scanned += value.length;
+      if (scanned > scanBudget) throw tooMuch();
       const data = pending.length ? concat(pending, value) : value;
       let off = 0;
       while (!ended) {
@@ -428,9 +576,16 @@ export async function listTar(path: string, gzip: boolean, limits: ArchiveLimits
     }
   } catch (err) {
     if (err instanceof JobError) throw err;
-    throw gzip ? new JobError(`${basename(path)} is not a gzip-compressed tar archive, or it is damaged`) : notTar();
+    if (err instanceof DamagedTar) throw notTar();
+    // Anything else is the gzip layer giving up on the bytes.
+    throw gzip ? new JobError(`${name} is not a gzip-compressed tar archive, or it is damaged`) : notTar();
   } finally {
     await reader.cancel().catch(() => {});
+  }
+  // Without its end-of-archive blocks a tar may still be whole, as long as it stopped
+  // between entries; mid-entry, mid-header or mid-record it was cut short.
+  if (!ended && (skip > 0 || want.kind === "meta" || pending.length > 0)) {
+    throw new JobError(`${name} is cut short: it ends in the middle of an entry`);
   }
   if (entries.length === 0 && !ended) throw notTar();
   return entries;
@@ -547,19 +702,40 @@ function extractFailure(err: unknown, name: string): JobError {
  * is taken. An archive holding a single folder at its top gives that folder instead, under
  * its own name, so `project.zip` holding `project/` does not become `project/project`.
  * Nothing in `destDir` is ever replaced.
+ *
+ * With `root`, the archive must really lie inside it when it is opened, not only when the
+ * route checked its path.
  */
 export async function extractArchive(
-  ctx: ArchiveReporter, archive: string, destDir: string, limits: ArchiveLimits = DEFAULT_ARCHIVE_LIMITS,
+  ctx: ArchiveReporter, archive: string, destDir: string, limits: ArchiveLimits = DEFAULT_ARCHIVE_LIMITS, root = "/",
 ): Promise<string> {
   const name = basename(archive);
   const kind = archiveKind(name);
   if (!kind) throw new JobError(`${name} is not a zip, tar or tar.gz archive`);
 
-  ctx.step("Reading the archive's index");
-  if (kind !== "zip" && Bun.file(archive).size > limits.maxTarFileBytes) {
-    throw new JobError(`${name} is larger than ${formatBytes(limits.maxTarFileBytes)}; tar archives that large are read into memory to extract, so they are refused`);
+  // Opened once: the index is read and the files extracted from this one open file, so the
+  // bytes checked are the bytes extracted even if another file is renamed over the path. A
+  // copy would also stop a rewrite in place, at the cost of the archive's size again in disk
+  // and time; that case is left to the count after extraction instead.
+  const handle = await openWithin(archive, canonicalOf(root), false);
+  if (!handle) throw new JobError(`${name} is no longer there, or no longer inside the file manager's root`);
+  try {
+    return await extractOpened(ctx, Bun.file(handle.fd), name, kind, destDir, limits);
+  } finally {
+    await handle.close();
   }
-  const entries = kind === "zip" ? await listZip(archive, limits) : await listTar(archive, kind === "tar.gz", limits);
+}
+
+async function extractOpened(
+  ctx: ArchiveReporter, file: Blob, name: string, kind: ArchiveKind, destDir: string, limits: ArchiveLimits,
+): Promise<string> {
+  ctx.step("Reading the archive's index");
+  if (kind !== "zip" && file.size > limits.maxTarFileBytes) {
+    throw new JobError(`${name} is larger than ${formatBytes(limits.maxTarFileBytes)}; tar archives are read into memory to extract, and that is the most this machine allows`);
+  }
+  const entries = kind === "zip"
+    ? await listZip(file, name, limits)
+    : await listTar(file, name, kind === "tar.gz", limits, () => ctx.throwIfCancelled());
   const { files, bytes, skipped } = checkEntries(name, entries, limits);
   ctx.log(`${name}: ${plural(files, "file", "files")}, ${formatBytes(bytes)}`);
   if (skipped) ctx.log(`${plural(skipped, "hard link or special file", "hard links or special files")} will not be extracted`);
@@ -576,7 +752,7 @@ export async function extractArchive(
   try {
     ctx.step(`Extracting ${plural(files, "file", "files")}`);
     try {
-      await new Bun.Archive(Bun.file(archive)).extract(staging);
+      await new Bun.Archive(file).extract(staging);
     } catch (err) {
       throw extractFailure(err, name);
     }
@@ -594,10 +770,19 @@ export async function extractArchive(
     ctx.step("Checking the extracted files");
     const result = await sanitizeExtracted(source);
     if (result.removed) ctx.log(`Removed ${plural(result.removed, "link or special file", "links or special files")} leading outside the folder`);
+    // More files or bytes than the index listed can only come from an archive rewritten in
+    // place while it was extracted. (Folders are not compared: a zip may imply folders it
+    // does not list.)
+    if (result.files > files || result.bytes > bytes) {
+      throw new JobError(`${name} changed while it was extracted, and what came out breaks the limits; nothing was kept`);
+    }
+    ctx.throwIfCancelled();
 
     ctx.step("Moving into place");
     const target = await reserveUniquePath(destDir, finalName, createDirExclusive);
     try {
+      // The last moment a cancel can still leave nothing behind.
+      ctx.throwIfCancelled();
       await rename(source, target);
     } catch (err) {
       await rmdir(target).catch(() => {});
@@ -613,69 +798,89 @@ export async function extractArchive(
 
 // ─── Compress ────────────────────────────────────────────────────────────────────
 
-type ZipInput = Record<string, Bun.BunFile | { data: string; mode: number }>;
+type ZipEntryValue = Blob | { data: string; mode: number };
 
 /**
  * Compress `sources` into a new zip in `destDir` and return its path.
  *
  * Each source goes in under its own name. One source gives `<name>.zip`, several give
  * `Archive.zip`, and `name (2).zip` when that is taken; nothing is ever replaced. Symlinks
- * and special files are skipped, never followed. Bun writes the zip to a temporary file and
- * renames it over the reserved name only once it is complete.
+ * and special files are skipped, never followed.
+ *
+ * Every file is opened here (see the module comment) and Bun reads the open files, so up to
+ * `limits.maxEntries` descriptors are held while the zip is written; Bun raises its own limit
+ * on open files to the system's maximum at start, 524,288 on a stock systemd machine. With
+ * `root`, each selected item must still lie inside it when the job runs.
  */
 export async function compressToZip(
-  ctx: ArchiveReporter, sources: string[], destDir: string, limits: ArchiveLimits = DEFAULT_ARCHIVE_LIMITS,
+  ctx: ArchiveReporter, sources: string[], destDir: string, limits: ArchiveLimits = DEFAULT_ARCHIVE_LIMITS, root = "/",
 ): Promise<string> {
   if (sources.length === 0) throw new JobError("Nothing to compress");
   const names = sources.map(s => basename(s));
   if (new Set(names).size !== names.length) throw new JobError("Two of the items have the same name");
 
   ctx.step("Listing files");
-  const input: ZipInput = {};
+  // A Map, turned into an object only at the end with Object.fromEntries, which defines
+  // each key as its own property: assigning `__proto__` to a plain object would set its
+  // prototype instead, and a file of that name would silently drop out of the zip.
+  const input = new Map<string, ZipEntryValue>();
+  const handles: FileHandle[] = [];
   let count = 0, bytes = 0, skipped = 0;
-  const add = (key: string, value: ZipInput[string]) => {
+  const add = (key: string, value: ZipEntryValue) => {
     if (++count > limits.maxEntries) {
       throw new JobError(`More than the limit of ${limits.maxEntries.toLocaleString("en")} files and folders`);
     }
-    input[key] = value;
+    input.set(key, value);
   };
+  const canonicalRoot = canonicalOf(root);
+  const staged = join(destDir, `.anpan-zip-${crypto.randomUUID().slice(0, 8)}.zip`);
 
-  for (const source of sources) {
-    const stack: Array<{ path: string; key: string }> = [{ path: source, key: basename(source) }];
-    while (stack.length) {
-      const { path, key } = stack.pop()!;
-      // Gone since its folder was read: left out, as if it had been deleted a moment sooner.
-      const info = await lstat(path).catch((err: NodeJS.ErrnoException) => { if (err.code === "ENOENT") return null; throw err; });
-      if (!info) continue;
-      if (info.isSymbolicLink()) { skipped++; continue; }
-      if (info.isDirectory()) {
-        add(`${key}/`, { data: "", mode: info.mode & 0o777 });
-        for (const child of await readdir(path)) stack.push({ path: join(path, child), key: `${key}/${child}` });
-      } else if (info.isFile()) {
-        add(key, Bun.file(path));
-        bytes += info.size;
-      } else {
-        skipped++;
-      }
-    }
-    ctx.throwIfCancelled();
-  }
-  if (count === 0) throw new JobError("Nothing to compress: links and special files are not included");
-  if (skipped) ctx.log(`Skipping ${plural(skipped, "symbolic link or special file", "symbolic links or special files")}`);
-
-  const zipName = sources.length === 1 ? `${names[0]}.zip` : "Archive.zip";
-  const out = await reserveUniquePath(destDir, zipName, createFileExclusive, ".zip");
   try {
-    ctx.step(`Compressing ${plural(count, "item", "items")} (${formatBytes(bytes)}) into ${basename(out)}`);
-    await Bun.Archive.write(out, input, { format: "zip" });
+    for (const source of sources) {
+      // The item as itself: its folder canonical, its own name not followed. Everything
+      // read for it must really lie here.
+      const top = join(await realpath(dirname(source)), basename(source));
+      if (!isUnder(top, canonicalRoot)) throw new JobError(`${basename(source)} is no longer inside the file manager's root`);
+
+      const stack: Array<{ path: string; key: string }> = [{ path: source, key: basename(source) }];
+      while (stack.length) {
+        const { path, key } = stack.pop()!;
+        // Gone since its folder was read: left out, as if it had been deleted a moment sooner.
+        const info = await lstat(path).catch((err: NodeJS.ErrnoException) => { if (err.code === "ENOENT") return null; throw err; });
+        if (!info) continue;
+        if (info.isSymbolicLink()) { skipped++; continue; }
+        if (info.isDirectory()) {
+          add(`${key}/`, { data: "", mode: info.mode & 0o777 });
+          for (const child of await readdir(path)) stack.push({ path: join(path, child), key: `${key}/${child}` });
+        } else if (info.isFile()) {
+          const handle = await openWithin(path, top, true);
+          if (!handle) throw new JobError(`${key} changed while it was being compressed; nothing was written`);
+          handles.push(handle);
+          add(key, Bun.file(handle.fd));
+          bytes += info.size;
+        } else {
+          skipped++;
+        }
+      }
+      ctx.throwIfCancelled();
+    }
+    if (count === 0) throw new JobError("Nothing to compress: links and special files are not included");
+    if (skipped) ctx.log(`Skipping ${plural(skipped, "symbolic link or special file", "symbolic links or special files")}`);
+
+    const zipName = sources.length === 1 ? `${names[0]}.zip` : "Archive.zip";
+    ctx.step(`Compressing ${plural(count, "item", "items")} (${formatBytes(bytes)}) into ${zipName}`);
+    await Bun.Archive.write(staged, Object.fromEntries(input), { format: "zip" });
     // Bun.Archive.write cannot be interrupted; a cancel during it takes effect here.
     ctx.throwIfCancelled();
+    const out = await publishFile(staged, destDir, zipName, ".zip");
+    ctx.log(`Wrote ${basename(out)} (${formatBytes(Bun.file(out).size)})`);
+    return out;
   } catch (err) {
-    await rm(out, { force: true }).catch(() => {});
     if (err instanceof JobError) throw err;
     const e = err as NodeJS.ErrnoException;
-    throw new JobError(e.code === "ENOSPC" ? "The disk is full" : `Could not write ${basename(out)}: ${e.message ?? String(err)}`);
+    throw new JobError(e.code === "ENOSPC" ? "The disk is full" : `Could not write the zip: ${e.message ?? String(err)}`);
+  } finally {
+    await Promise.all(handles.map(h => h.close().catch(() => {})));
+    await rm(staged, { force: true }).catch(() => {});
   }
-  ctx.log(`Wrote ${basename(out)} (${formatBytes(Bun.file(out).size)})`);
-  return out;
 }

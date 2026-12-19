@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { api } from "../lib/api";
 import type { FileEntry, ViewMode, UploadItem, CtxMenu, SambaShare, ShareBackend, FileBrowserConfig } from "../pages/files/types";
-import { normalizePath } from "../pages/files/helpers";
+import { ListingGate, normalizePath } from "../pages/files/helpers";
 import { useToastStore } from "./toastStore";
 import { UploadControl, newUploadId, uploadInChunks } from "../lib/chunked-upload";
 import { readStartAnswer, useJobsStore } from "./jobsStore";
@@ -159,7 +159,12 @@ interface FileState {
 
   // ── Actions (setters) ─────────────────────────────────────────────────────
   initialize:       () => void;
-  loadDirContent:   (path: string) => Promise<boolean>;
+  /**
+   * List `path` and show it. A navigation by default; `background` refreshes what is on screen
+   * without a loading state, and is dropped if the user has moved on by the time it returns.
+   * False when the listing failed or was superseded.
+   */
+  loadDirContent:   (path: string, opts?: { background?: boolean }) => Promise<boolean>;
   navigateTo:       (path: string) => Promise<void>;
   goBack:           () => void;
   goForward:        () => void;
@@ -247,6 +252,9 @@ function uploadFile(dir: string, file: File, onProgress: (loaded: number) => voi
   return uploadInChunks(base, file, onProgress, upload);
 }
 
+/** Keeps directory listings that return out of order from undoing a later navigation. */
+const listings = new ListingGate();
+
 // ─── Compress / extract jobs ──────────────────────────────────────────────────
 
 /** Jobs started here that are still running, and the folder each writes into. */
@@ -273,7 +281,7 @@ function showArchiveJob(data: unknown, error: unknown, dest: string): void {
       if (!status || status === "running") continue;
       archiveJobDirs.delete(id);
       const files = useFileStore.getState();
-      if (files.currentPath === dir) void files.loadDirContent(dir);
+      if (files.currentPath === dir) void files.loadDirContent(dir, { background: true });
     }
     if (archiveJobDirs.size === 0) { unwatchArchiveJobs?.(); unwatchArchiveJobs = null; }
   });
@@ -380,13 +388,19 @@ export const useFileStore = create<FileState>((set, get) => ({
 
   // ── Navigation ───────────────────────────────────────────────────────────
 
-  loadDirContent: async (path) => {
+  loadDirContent: async (path, opts) => {
     const trimmed = normalizePath(path.trim());
     if (!trimmed) return false;
-    set({ loadingDir: true });
+    const background = opts?.background === true;
+    const token = background ? listings.refresh() : listings.navigate();
+    // A refresh is still for the folder on screen when it returns, and no navigation began.
+    const stillWanted = () => listings.current(token) && (!background || get().currentPath === trimmed);
+    if (!background) set({ loadingDir: true });
     try {
       const { data, error } = await api.api.files.list.get({ query: { path: trimmed } });
+      if (!stillWanted()) return false;
       if (error) {
+        if (background) return false;
         set({ navError: (error.value as { error?: string })?.error ?? `Cannot open "${trimmed}"` });
         return false;
       }
@@ -406,10 +420,12 @@ export const useFileStore = create<FileState>((set, get) => ({
       });
       return true;
     } catch (e) {
-      set({ navError: String(e) });
+      if (!background && stillWanted()) set({ navError: String(e) });
       return false;
     } finally {
-      set({ loadingDir: false });
+      // Only the latest navigation ends the loading state; an older one finishing late must
+      // not clear it while the newer is still on its way.
+      if (!background && listings.current(token)) set({ loadingDir: false });
     }
   },
 

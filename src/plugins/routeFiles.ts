@@ -613,7 +613,7 @@ export function filesPlugin(jwtSecret: string) {
       }
       return startJob(set, jobs.start(
         { kind: "compress", title: names.length === 1 ? `Compress ${names[0]}` : `Compress ${names.length} items` },
-        async ctx => { await compressToZip(ctx, sources, dest, DEFAULT_ARCHIVE_LIMITS); },
+        async ctx => { await compressToZip(ctx, sources, dest, DEFAULT_ARCHIVE_LIMITS, config.filesRoot); },
       ));
     }, {
       body: t.Object({ paths: t.Array(t.String(), { minItems: 1, maxItems: 10_000 }), dest: t.String() }),
@@ -641,7 +641,7 @@ export function filesPlugin(jwtSecret: string) {
       const limits = { ...DEFAULT_ARCHIVE_LIMITS, maxBytes: config.extractMaxBytes };
       return startJob(set, jobs.start(
         { kind: "extract", title: `Extract ${basename(archive)}` },
-        async ctx => { await extractArchive(ctx, archive, dest, limits); },
+        async ctx => { await extractArchive(ctx, archive, dest, limits, config.filesRoot); },
       ));
     }, {
       body: t.Object({ path: t.String(), dest: t.String() }),

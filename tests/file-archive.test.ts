@@ -1,5 +1,5 @@
 import { test, expect, describe, beforeAll, afterAll, afterEach, spyOn } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTestClient, errMsg, loginAs } from "./helpers";
@@ -62,7 +62,7 @@ describe("compress", () => {
   test("answers 202 with a job, which writes <name>.zip beside the folder", async () => {
     const dir = scratch("c1");
     mkdirSync(join(dir, "album"));
-    writeFileSync(join(dir, "album", "song.mp3"), "audio");
+    await Bun.write(join(dir, "album", "song.mp3"), "audio");
 
     const answer = await post("compress", { paths: [join(dir, "album")], dest: dir });
     expect(answer.status).toBe(202);
@@ -87,8 +87,8 @@ describe("compress", () => {
   test("the path guard refuses items and destinations outside files.root", async () => {
     const inside = scratch("c3/inside");
     const outside = scratch("c3/outside");
-    writeFileSync(join(outside, "secret"), "x");
-    writeFileSync(join(inside, "ok"), "x");
+    await Bun.write(join(outside, "secret"), "x");
+    await Bun.write(join(inside, "ok"), "x");
     symlinkSync(outside, join(inside, "link-out"));
     filesRoot(inside);
 
@@ -103,31 +103,32 @@ describe("compress", () => {
 describe("extract", () => {
   test("answers 202 with a job, which extracts into a new folder", async () => {
     const dir = scratch("e1");
-    writeFileSync(join(dir, "photos.zip"), makeZip([{ name: "a.jpg", data: "jpeg" }, { name: "b.jpg", data: "jpeg" }]));
+    await Bun.write(join(dir, "photos.zip"), makeZip([{ name: "a.jpg", data: "jpeg" }, { name: "b.jpg", data: "jpeg" }]));
 
     const answer = await post("extract", { path: join(dir, "photos.zip"), dest: dir });
     expect(answer.status).toBe(202);
     expect(answer.job).toMatchObject({ kind: "extract", title: "Extract photos.zip" });
     expect((await settle(answer.job!.id)).status).toBe("done");
-    expect(readFileSync(join(dir, "photos", "a.jpg"), "utf8")).toBe("jpeg");
+    expect((await Bun.file(join(dir, "photos", "a.jpg")).text())).toBe("jpeg");
   });
 
   test("a zip-slip archive fails its job and writes nothing", async () => {
     const dir = scratch("e2/in");
-    writeFileSync(join(dir, "evil.zip"), makeZip([{ name: "ok.txt", data: "ok" }, { name: "../../evil.txt", data: "x" }]));
+    await Bun.write(join(dir, "evil.zip"), makeZip([{ name: "ok.txt", data: "ok" }, { name: "../../evil.txt", data: "x" }]));
 
     const answer = await post("extract", { path: join(dir, "evil.zip"), dest: dir });
     const job = await settle(answer.job!.id);
     expect(job.status).toBe("failed");
     expect(job.error).toContain("leads out of the folder");
     expect(readdirSync(dir)).toEqual(["evil.zip"]);
-    expect(existsSync(join(root, "evil.txt"))).toBe(false);
+    expect(existsSync(join(dir, "..", "evil.txt"))).toBe(false);
+    expect(existsSync(join(dir, "..", "..", "evil.txt"))).toBe(false);
   });
 
   test("refuses at once: not an archive this reads, a missing file, a missing destination", async () => {
     const dir = scratch("e3");
-    writeFileSync(join(dir, "a.rar"), "rar");
-    writeFileSync(join(dir, "a.zip"), makeZip([{ name: "x", data: "x" }]));
+    await Bun.write(join(dir, "a.rar"), "rar");
+    await Bun.write(join(dir, "a.zip"), makeZip([{ name: "x", data: "x" }]));
     expect(await post("extract", { path: join(dir, "a.rar"), dest: dir })).toMatchObject({ status: 422 });
     expect(await post("extract", { path: join(dir, "nope.zip"), dest: dir })).toMatchObject({ status: 404 });
     expect(await post("extract", { path: dir, dest: dir })).toMatchObject({ status: 404 });
@@ -137,8 +138,8 @@ describe("extract", () => {
   test("the path guard refuses archives and destinations outside files.root", async () => {
     const inside = scratch("e4/inside");
     const outside = scratch("e4/outside");
-    writeFileSync(join(outside, "x.zip"), makeZip([{ name: "x", data: "x" }]));
-    writeFileSync(join(inside, "y.zip"), makeZip([{ name: "y", data: "y" }]));
+    await Bun.write(join(outside, "x.zip"), makeZip([{ name: "x", data: "x" }]));
+    await Bun.write(join(inside, "y.zip"), makeZip([{ name: "y", data: "y" }]));
     symlinkSync(join(outside, "x.zip"), join(inside, "link.zip"));
     filesRoot(inside);
 
