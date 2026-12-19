@@ -329,6 +329,28 @@ describe("extract against a changing disk", () => {
     await expect(extractArchive(cancelling, path, dest)).rejects.toThrow("Cancelled");
     expect(readdirSync(dest)).toEqual(["c.zip"]);
   });
+
+  test("a cancel after the staging folder was replaced leaves the replacement alone", async () => {
+    let staging = "";
+    const swapping = {
+      ...ctx,
+      // The first check for a cancel once the staging folder exists: it is renamed away and a
+      // folder of someone else's takes its name, then the job is cancelled.
+      throwIfCancelled: () => {
+        const name = readdirSync(dest).find(n => n.startsWith(".anpan-extract-"));
+        if (!name || staging) return;
+        staging = join(dest, name);
+        renameSync(staging, join(root, "moved-away"));
+        mkdirSync(staging);
+        writeFileSync(join(staging, "keep.txt"), "someone else's");
+        throw new JobError("Cancelled");
+      },
+    };
+    const path = await put("c.zip", makeZip([{ name: "a.txt", data: "a" }]));
+    await expect(extractArchive(swapping, path, dest)).rejects.toThrow("Cancelled");
+    expect(readFileSync(join(staging, "keep.txt"), "utf8")).toBe("someone else's");
+    expect(lines.some(l => l.startsWith(`Left ${basename(staging)} in place`))).toBe(true);
+  });
 });
 
 describe("after publishing, the staging name is not ours", () => {

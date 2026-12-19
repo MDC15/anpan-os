@@ -862,7 +862,10 @@ async function extractOpened(
   // into place, or removed, the name is free for anything else to take, and the cleanup
   // below must not touch it: a recursive rm of whatever is there now would delete it.
   let stagingOurs = true;
+  // What the folder made above is, to tell it from anything put at its name later.
+  let made: Stats | null = null;
   try {
+    made = await lstat(staging);
     ctx.step(`Extracting ${plural(files, "file", "files")}`);
     try {
       // The format is the one whose index was read and checked: left to itself, Bun guesses
@@ -910,7 +913,14 @@ async function extractOpened(
     ctx.log(`Extracted ${plural(result.files, "file", "files")} and ${plural(result.dirs, "folder", "folders")} into ${basename(target)}`);
     return target;
   } finally {
-    if (stagingOurs) await rm(staging, { recursive: true, force: true }).catch(() => {});
+    // Before publishing, on failure or cancel: removed with everything in it, but only while
+    // the name still holds the folder made above. Should something have replaced that folder
+    // meanwhile, the replacement is not ours, and is left.
+    if (stagingOurs) {
+      const now = await lstat(staging).catch(() => null);
+      if (made && now?.isDirectory() && sameFile(made, now)) await rm(staging, { recursive: true, force: true }).catch(() => {});
+      else if (now) ctx.log(`Left ${basename(staging)} in place: it is no longer the folder this extracted into`);
+    }
   }
 }
 
