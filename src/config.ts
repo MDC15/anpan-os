@@ -45,6 +45,7 @@ passkey_allowed_origins = []
 [files]
 root = "/"   # root path the file manager is allowed to browse
 # metadata_lookup = false   # allow track lookup at iTunes / MusicBrainz (sends track and album names off-box)
+# extract_max_gb = 10       # largest total size an archive may expand to when extracted
 
 [samba]
 # smb_conf = "..."   # system smb.conf (anpan-os adds one include line here)
@@ -116,6 +117,11 @@ interface FilesConfig {
    * a default.
    */
   metadata_lookup?: boolean;
+  /**
+   * Largest total size, in GB, an archive may expand to when extracted in the file manager.
+   * A guard against zip bombs; free disk space is checked as well.
+   */
+  extract_max_gb?: number;
 }
 
 interface SambaConfig {
@@ -279,6 +285,12 @@ class Config {
   /** Root path the file manager is allowed to browse — defaults to "/". */
   get filesRoot(): string {
     return this.data.files.root ?? "/";
+  }
+
+  /** Bytes an archive may expand to when extracted: files.extract_max_gb, 10 GB unless set. */
+  get extractMaxBytes(): number {
+    const gb = this.data.files.extract_max_gb;
+    return (typeof gb === "number" && gb > 0 ? gb : 10) * 1024 ** 3;
   }
 
   /** Whether online metadata lookup is permitted. Off unless explicitly enabled. */

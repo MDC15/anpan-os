@@ -12,6 +12,14 @@ export function formatDate(ms: number): string {
   return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
+/**
+ * Whether the server can extract this file: zip, tar, tar.gz and tgz, the formats Bun.Archive
+ * reads. Mirrors archiveKind in src/lib/archives.ts, which the server checks again.
+ */
+export function isExtractable(name: string): boolean {
+  return /\.(zip|tar|tar\.gz|tgz)$/i.test(name);
+}
+
 /** Collapse duplicate slashes and strip trailing slash, always keep leading /. */
 export function normalizePath(p: string): string {
   const normalized = p.replace(/\/+/g, "/").replace(/\/$/, "");
