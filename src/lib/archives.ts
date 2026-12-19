@@ -19,9 +19,10 @@
  *    extracted is caught after the fact: the extracted files are counted against the limits
  *    again, and the result is thrown away when they break them.
  *  - It is extracted into a fresh hidden folder beside the result, then checked again: a link
- *    that resolves outside, or anything that is not a file, folder or link, is removed, and
- *    setuid and setgid bits are cleared. Only then is it renamed into place, so a half-written
- *    or refused extraction never appears under the archive's name.
+ *    that leaves the folder on its way, even to come back in, or anything that is not a file,
+ *    folder or link, is removed, and setuid and setgid bits are cleared. Only then is it
+ *    renamed into place, so a half-written or refused extraction never appears under the
+ *    archive's name.
  *
  * Compression walks the selection without following symlinks: a link is skipped, never
  * archived as what it points to, which could lie outside the files root. Each file is opened
@@ -34,7 +35,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink, realpath, rename, rm, rmdir, stat, statfs, chmod, link, type FileHandle } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import { totalmem } from "node:os";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { JobError, type JobContext } from "./jobs";
 import { canonicalOf } from "./path-guard";
 import { renameNoReplace as kernelRenameNoReplace, type RenameNoReplaceResult } from "./rename-noreplace";
@@ -738,18 +739,61 @@ export function checkEntries(archiveName: string, entries: ArchiveEntry[], limit
 
 // ─── After extraction ──────────────────────────────────────────────────────────
 
+/** Links followed in resolving one before it is given up on, as the kernel does (Linux allows 40). */
+const MAX_LINK_HOPS = 40;
+
+/**
+ * Whether the symlink `link` resolves, without ever climbing above `root`, to something that
+ * exists. Resolved as the kernel would, one name at a time from the link's folder, following
+ * any link met on the way, but with the walk confined: a `..` at `root` itself fails it.
+ *
+ * That the end point lies inside is not enough. `root` is published under a name that may
+ * differ from the one it has now ("photos" becomes "photos (2)" when that is taken), so a
+ * walk that leaves and comes back in by name, `../photos/b` or `self/../photos/b` with
+ * `self -> .`, reaches the folder's own file here but a sibling's once it is moved into place.
+ * What the walk visits depends only on what lies under `root`, never on its name or on
+ * anything outside, so the answer holds wherever it ends up.
+ */
+async function resolvesWithin(root: string, link: string): Promise<boolean> {
+  const at = relative(root, dirname(link)).split("/").filter(s => s !== "");
+  let todo = [basename(link)];
+  let hops = 0;
+  while (todo.length) {
+    const seg = todo.shift()!;
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      if (at.length === 0) return false;
+      at.pop();
+      continue;
+    }
+    const path = join(root, ...at, seg);
+    const info = await lstat(path).catch(() => null);
+    if (!info) return false;
+    if (info.isSymbolicLink()) {
+      const target = await readlink(path);
+      if (target === "" || isAbsolute(target) || ++hops > MAX_LINK_HOPS) return false;
+      // Resolved from the folder holding the link, which `at` still names.
+      todo = [...target.split("/"), ...todo];
+      continue;
+    }
+    // Anything but a folder ends the path: "file/" or "file/.." does not resolve.
+    if (!info.isDirectory() && todo.length > 0) return false;
+    at.push(seg);
+  }
+  return true;
+}
+
 /**
  * Make an extracted tree safe to hand over, and count what is in it.
  *
- * Keeps a symlink only when it is relative and resolves to something inside `root`. A link
- * whose own text stays inside can still leave through another link (`d -> .` then
- * `e -> d/..`), so each is resolved for real, and the check repeats until nothing more is
- * removed: taking one link away can leave another dangling. A dangling link is removed too,
- * since what it would reach is not known yet.
+ * Keeps a symlink only when it is relative and resolves to something inside `root` without
+ * ever leaving it (see {@link resolvesWithin}): `root` must be the folder that will be
+ * published, which is not always the staging folder. A link whose own text stays inside can
+ * still leave through another link (`d -> .` then `e -> d/..`), which the walk follows, and
+ * the check repeats until nothing more is removed: taking one link away can leave another
+ * dangling. A dangling link is removed too, since what it would reach is not known yet.
  */
 export async function sanitizeExtracted(root: string): Promise<{ files: number; dirs: number; links: number; removed: number; bytes: number }> {
-  const canonicalRoot = await realpath(root);
-  const inside = (p: string) => p === canonicalRoot || p.startsWith(canonicalRoot + "/");
   let files = 0, dirs = 0, removed = 0, bytes = 0;
   const links: string[] = [];
 
@@ -776,9 +820,7 @@ export async function sanitizeExtracted(root: string): Promise<{ files: number; 
   for (;;) {
     const next: string[] = [];
     for (const link of kept) {
-      const target = await readlink(link);
-      const resolved = isAbsolute(target) ? null : await realpath(link).catch(() => null);
-      if (resolved && inside(resolved)) next.push(link);
+      if (await resolvesWithin(root, link)) next.push(link);
       else { await rm(link, { force: true }); removed++; }
     }
     if (next.length === kept.length) break;

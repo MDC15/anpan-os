@@ -1,5 +1,5 @@
 import { test, expect, describe, beforeEach, afterEach, spyOn } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, chmodSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, chmodSync, writeFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -279,6 +279,35 @@ describe("extract", () => {
     expect(lines).toContain("Removed 1 link or special file leading outside the folder");
   });
 
+  for (const kind of ["zip", "tar"] as const) {
+    test(`in a ${kind} holding one folder, a link that climbs out of it and back in by name is dropped`, async () => {
+      // Inside the staging folder `photos/a -> ../photos/b.txt` reaches photos/b.txt, but the
+      // folder is published as "photos (2)", where the same text reaches the existing photos.
+      mkdirSync(join(dest, "photos"));
+      writeFileSync(join(dest, "photos", "b.txt"), "someone else's");
+      const links = [
+        { name: "photos/a", to: "../photos/b.txt" },
+        { name: "photos/self", to: "." },
+        { name: "photos/sub/ok", to: "../b.txt" },
+      ];
+      const bytes = kind === "zip"
+        ? makeZip([
+          { name: "photos/" }, { name: "photos/sub/" }, { name: "photos/b.txt", data: "from the archive" },
+          ...links.map(l => ({ name: l.name, symlinkTo: l.to })),
+        ])
+        : makeTar([
+          { name: "photos", type: "5" }, { name: "photos/sub", type: "5" }, { name: "photos/b.txt", data: "from the archive" },
+          ...links.map(l => ({ name: l.name, type: "2" as const, linkname: l.to })),
+        ]);
+      const out = await extractArchive(ctx, await put(`photos.${kind}`, bytes), dest);
+      expect(out).toBe(join(dest, "photos (2)"));
+      expect(tree(out)).toEqual(["b.txt", "self", "sub/", "sub/ok"]);
+      expect(readFileSync(join(out, "sub", "ok"), "utf8")).toBe("from the archive");
+      for (const link of ["self", "sub/ok"]) expect(realpathSync(join(out, link)).startsWith(out)).toBe(true);
+      expect(lines).toContain("Removed 1 link or special file leading outside the folder");
+    });
+  }
+
   test("a zip with a tarball in front is extracted as the zip whose index was checked", async () => {
     const tar = makeTar([{ name: "from-tar.txt", data: "tar" }]);
     const zip = makeZip([{ name: "from-zip.txt", data: "zip" }]);
@@ -539,6 +568,22 @@ describe("checking an extracted tree", () => {
     expect(tree(t)).toEqual(["file", "ok", "sub/", "sub/parent"]);
     expect(statSync(join(t, "file")).mode & 0o7777).toBe(0o755);
     expect(result).toMatchObject({ files: 1, dirs: 1, links: 2, removed: 5 });
+  });
+
+  test("removes a link whose walk leaves the folder and comes back in by its name", async () => {
+    // Bun drops these itself when it extracts; checked here as a tree could hold them.
+    const t = join(root, "photos");
+    mkdirSync(join(t, "sub"), { recursive: true });
+    await Bun.write(join(t, "b.txt"), "x");
+    symlinkSync(".", join(t, "self"));
+    symlinkSync("../photos/b.txt", join(t, "back"));            // out and in by its text
+    symlinkSync("self/../photos/b.txt", join(t, "chain"));      // out only through `self`
+    symlinkSync("../self/./sub/../b.txt", join(t, "sub", "ok")); // through `self`, never out
+    symlinkSync("b.txt/..", join(t, "through-file"));            // a file is not a folder
+
+    const result = await sanitizeExtracted(t);
+    expect(tree(t)).toEqual(["b.txt", "self", "sub/", "sub/ok"]);
+    expect(result).toMatchObject({ links: 2, removed: 3 });
   });
 });
 
