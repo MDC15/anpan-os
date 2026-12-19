@@ -243,8 +243,13 @@ async function openedPath(handle: FileHandle, path: string): Promise<string | nu
  * Open `path` for reading, as a regular file that really lies under `top`. Null when it does
  * not: it was swapped for a link, a folder on its way was, or it is no longer a regular file.
  * `noFollow` also refuses a final symlink, for a walk that has already decided links are out.
+ *
+ * `top` is compared in its canonical form, as the opened file's location is: a top reached
+ * through a symlink (macOS's /var is /private/var; a files root that is a link) would
+ * otherwise refuse every file under it.
  */
 export async function openWithin(path: string, top: string, noFollow: boolean): Promise<FileHandle | null> {
+  const realTop = canonicalOf(top);
   const flags = constants.O_RDONLY | constants.O_NONBLOCK | (noFollow ? constants.O_NOFOLLOW : 0);
   let handle: FileHandle;
   try {
@@ -257,7 +262,7 @@ export async function openWithin(path: string, top: string, noFollow: boolean): 
   let keep = false;
   try {
     const [info, real] = await Promise.all([handle.stat(), openedPath(handle, path)]);
-    keep = info.isFile() && real !== null && isUnder(real, top);
+    keep = info.isFile() && real !== null && isUnder(real, realTop);
     return keep ? handle : null;
   } finally {
     if (!keep) await handle.close().catch(() => {});

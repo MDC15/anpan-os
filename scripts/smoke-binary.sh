@@ -34,7 +34,9 @@ fail() {
   exit 1
 }
 
-"$BIN" --version > "$DATA/version.txt" 2>&1 || fail "--version failed"
+# The binary creates its data folder before it parses its arguments, even for --version, and
+# a CI runner cannot write the default (/var/lib/anpan-os, or /usr/local/var on macOS).
+RUNTIME_CONFIG_DIR="$DATA" "$BIN" --version > "$DATA/version.txt" 2>&1 || { cat "$DATA/version.txt"; fail "--version failed"; }
 VERSION_LINE="$(tail -n 1 "$DATA/version.txt")"
 echo "• $VERSION_LINE"
 if [ -n "$EXPECTED_VERSION" ]; then
