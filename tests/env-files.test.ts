@@ -7,7 +7,8 @@
  */
 import { test, expect, describe, beforeAll, beforeEach, afterAll, spyOn } from "bun:test";
 import { join } from "node:path";
-import { lstat, mkdir, open, readdir, rm, stat, symlink, chmod, writeFile, type FileHandle } from "node:fs/promises";
+import type { Stats } from "node:fs";
+import { chown, lstat, mkdir, open, readdir, rm, stat, symlink, chmod, writeFile, type FileHandle } from "node:fs/promises";
 import { createApp } from "../src/app";
 import { TEST_JWT, loginAs } from "./helpers";
 import { DEFAULT_ENV_FILE, envFileRefs, isEnvFileName, sortEnvFiles } from "../src/constants/env-file";
@@ -40,6 +41,22 @@ const fileHandleProto: FileHandle = await (async () => {
   await handle.close();
   return Object.getPrototypeOf(handle) as FileHandle;
 })();
+
+/**
+ * As if a save's new file came out with another owner than the one it should have, and
+ * this process may not chown it: what a run as anyone but root meets with another's file.
+ */
+function ownerCannotBeGiven() {
+  const real = fileHandleProto.stat as (this: FileHandle) => Promise<Stats>;
+  const statSpy = spyOn(fileHandleProto, "stat").mockImplementation(async function (this: FileHandle) {
+    const s = await real.call(this);
+    return Object.assign(s, { uid: s.uid + 1 });
+  } as FileHandle["stat"]);
+  const chownSpy = spyOn(fileHandleProto, "chown").mockImplementation(async () => {
+    throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+  });
+  return { statSpy, chownSpy };
+}
 
 const modeOf = async (path: string) => (await stat(path)).mode & 0o777;
 
@@ -195,14 +212,7 @@ describe("writing", () => {
   test("an owner that cannot be kept fails the save, and leaves the file and no temporary one", async () => {
     await writeFile(join(dir, "theirs.env"), "OLD=1\n");
     // As if the new file came out with another owner than the old one, which only root may change.
-    const real = fileHandleProto.stat;
-    const statSpy = spyOn(fileHandleProto, "stat").mockImplementation(async function (this: FileHandle) {
-      const s = await real.call(this);
-      return Object.assign(s, { uid: s.uid + 1 });
-    });
-    const chownSpy = spyOn(fileHandleProto, "chown").mockImplementation(async () => {
-      throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
-    });
+    const { statSpy, chownSpy } = ownerCannotBeGiven();
     try {
       await expect(writeEnvFile(dir, "theirs.env", "NEW=1\n")).rejects.toThrow(/cannot keep that owner/);
       expect(chownSpy).toHaveBeenCalled();
@@ -212,6 +222,34 @@ describe("writing", () => {
     }
     expect(await Bun.file(join(dir, "theirs.env")).text()).toBe("OLD=1\n");
     expect(await readdir(dir)).toEqual(["theirs.env"]);
+  });
+
+  test("a new file takes the stack folder's owner, and stays 0600", async () => {
+    const isRoot = process.getuid?.() === 0;
+    // As root, a folder owned by someone else, as stack folders on a real host are.
+    if (isRoot) await chown(dir, 1000, 1000);
+    await writeEnvFile(dir, "fresh.env", "A=1\n");
+    const made = await stat(join(dir, "fresh.env"));
+    expect(made.mode & 0o777).toBe(0o600);
+    // Only root can give a file to another uid; a test run as anyone else checks the
+    // save went through, with the folder (its own) as the owner.
+    const folder = await stat(dir);
+    if (isRoot) expect([made.uid, made.gid]).toEqual([folder.uid, folder.gid]);
+    else expect(made.uid).toBe(folder.uid);
+  });
+
+  test("a new file the folder's owner cannot be given stays the writer's, and is saved", async () => {
+    const { statSpy, chownSpy } = ownerCannotBeGiven();
+    try {
+      await writeEnvFile(dir, "fresh.env", "A=1\n");
+      expect(chownSpy).toHaveBeenCalled();
+    } finally {
+      statSpy.mockRestore();
+      chownSpy.mockRestore();
+    }
+    expect(await Bun.file(join(dir, "fresh.env")).text()).toBe("A=1\n");
+    expect(await modeOf(join(dir, "fresh.env"))).toBe(0o600);
+    expect(await readdir(dir)).toEqual(["fresh.env"]);
   });
 
   test("a file already owned as a new one would be is saved without a chown", async () => {

@@ -12,10 +12,11 @@
  *   writes to a new file beside the target and renames it over, which replaces the entry
  *   itself and never writes through one.
  *
- * Env files hold secrets, so a save keeps the file's mode and owner, and a new one is 0600.
+ * Env files hold secrets, so a save keeps the file's mode and owner, and a new one is 0600,
+ * owned by the stack folder's owner.
  */
 import { constants, type Stats } from "node:fs";
-import { lstat, open, readdir, rename, rm, type FileHandle } from "node:fs/promises";
+import { lstat, open, readdir, rename, rm, stat, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { parse } from "yaml";
 import { COMPOSE_FILE } from "./compose-cmd";
@@ -79,7 +80,9 @@ export async function readEnvFile(dir: string, name: string): Promise<string | n
  * replaces the directory entry, so a link put there after the check below is replaced, not
  * written through, and a reader never sees half a file. An existing file's mode and owner
  * are carried over; without them a save by root would leave the user's 0600 file owned by
- * root, unreadable to the person who made it. A new file is 0600.
+ * root, unreadable to the person who made it. A new file is 0600 and owned by whoever
+ * owns the stack folder, for the same reason: created by root as root's, the user whose
+ * folder it is could not read it from their own shell.
  *
  * The temporary file is created, written, given its mode and owner all through one open
  * handle (fchmod, fchown), never by its path. Whoever can write to the stack folder can
@@ -88,8 +91,11 @@ export async function readEnvFile(dir: string, name: string): Promise<string | n
  * follows can still move such a link into place, which grants nothing: that writer could
  * have put the link there itself.
  *
- * When the owner cannot be carried over (anpan-os not running as root, and the file
- * someone else's), the save is refused: going ahead would hand the file to anpan-os's user.
+ * When an existing file's owner cannot be carried over (anpan-os not running as root, and
+ * the file someone else's), the save is refused: going ahead would hand the file to
+ * anpan-os's user. A new file that cannot be given the folder's owner stays the writer's:
+ * nobody's file changes hands, and a writer able to create files there has rights in that
+ * folder anyway.
  */
 export async function writeEnvFile(dir: string, name: string, content: string): Promise<void> {
   assertEnvFileName(name);
@@ -99,6 +105,9 @@ export async function writeEnvFile(dir: string, name: string, content: string): 
     throw err;
   });
   if (current && !current.isFile()) throw notRegular(name);
+  // A new file's owner comes from the folder. stat, not lstat: `dir` is the stack folder
+  // anpan-os itself resolved, and only its owner's ids are read from it.
+  const owner = current ?? await stat(dir);
 
   // Starts with a dot and does not end in .env, so a listing never offers it as a file.
   const tmp = join(dir, `.${name}.${crypto.randomUUID()}.tmp`);
@@ -111,7 +120,7 @@ export async function writeEnvFile(dir: string, name: string, content: string): 
     await handle.writeFile(content, "utf8");
     // The mode given to open is masked by the umask; this sets it exactly.
     await handle.chmod(current ? current.mode & 0o777 : NEW_FILE_MODE);
-    if (current) await keepOwner(handle, current, name);
+    await giveOwner(handle, owner, name, current !== null);
     await handle.close();
     handle = undefined;
     await rename(tmp, target);
@@ -124,22 +133,24 @@ export async function writeEnvFile(dir: string, name: string, content: string): 
 }
 
 /**
- * Give the new file behind `handle` the owner of the file it replaces, when it differs.
+ * Give the file behind `handle` the owner of `owner` (the file it replaces, or for a new
+ * file the stack folder), when it differs.
  *
  * Compared with the new file, not with this process's ids: a folder with the setgid bit
- * gives new files its group. Only root may give a file away; run as anyone else, a file of
- * another user or group cannot be kept theirs, and that is an error rather than a silent
- * change of owner.
+ * gives new files its group. Only root may give a file away. Run as anyone else, a
+ * replaced file of another user or group cannot be kept theirs, and when `required` that
+ * is an error rather than a silent change of owner; otherwise the file stays the writer's.
  */
-async function keepOwner(handle: FileHandle, current: Stats, name: string): Promise<void> {
+async function giveOwner(handle: FileHandle, owner: Stats, name: string, required: boolean): Promise<void> {
   const made = await handle.stat();
-  if (made.uid === current.uid && made.gid === current.gid) return;
+  if (made.uid === owner.uid && made.gid === owner.gid) return;
   try {
-    await handle.chown(current.uid, current.gid);
+    await handle.chown(owner.uid, owner.gid);
   } catch (err) {
     if (errnoOf(err) !== "EPERM") throw err;
+    if (!required) return;
     throw new EnvFileError(
-      `${name} belongs to ${current.uid}:${current.gid}, and anpan-os (running as ${made.uid}:${made.gid}) cannot keep that owner on the saved file; it was not saved`,
+      `${name} belongs to ${owner.uid}:${owner.gid}, and anpan-os (running as ${made.uid}:${made.gid}) cannot keep that owner on the saved file; it was not saved`,
       422,
     );
   }
