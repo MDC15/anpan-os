@@ -376,12 +376,12 @@ async function openedPath(handle: FileHandle, path: string): Promise<string | nu
  * not: it was swapped for a link, a folder on its way was, or it is no longer a regular file.
  * `noFollow` also refuses a final symlink, for a walk that has already decided links are out.
  *
- * `top` is compared in its canonical form, as the opened file's location is: a top reached
- * through a symlink (macOS's /var is /private/var; a files root that is a link) would
- * otherwise refuse every file under it.
+ * `top` must already be canonical, as the opened file's location is (macOS's /var is
+ * /private/var; a files root may be a link), and it is taken as given, never resolved again
+ * here: the caller fixes it once, so a folder swapped for a link to elsewhere afterwards
+ * cannot carry the boundary along with it.
  */
 export async function openWithin(path: string, top: string, noFollow: boolean): Promise<FileHandle | null> {
-  const realTop = canonicalOf(top);
   const flags = constants.O_RDONLY | constants.O_NONBLOCK | (noFollow ? constants.O_NOFOLLOW : 0);
   let handle: FileHandle;
   try {
@@ -394,7 +394,7 @@ export async function openWithin(path: string, top: string, noFollow: boolean): 
   let keep = false;
   try {
     const [info, real] = await Promise.all([handle.stat(), openedPath(handle, path)]);
-    keep = info.isFile() && real !== null && isUnder(real, realTop);
+    keep = info.isFile() && real !== null && isUnder(real, top);
     return keep ? handle : null;
   } finally {
     if (!keep) await handle.close().catch(() => {});
@@ -956,7 +956,12 @@ async function extractOpened(
   ctx.throwIfCancelled();
 
   const staging = join(destDir, stagingName());
-  await mkdir(staging);
+  // Made open to its owner alone (the service: root) while the archive is extracted into it
+  // and checked. Everything below changes things by path inside it, and a folder the archive
+  // makes may be writable by anyone: shut, no other user can reach in to swap a checked entry
+  // for a link elsewhere before it is changed or removed. Opened up again just before it is
+  // published, if it is the folder published.
+  await mkdir(staging, { mode: 0o700 });
   // Whether `staging` still names the folder made above. Once that folder has been renamed
   // into place, or removed, the name is free for anything else to take, and the cleanup
   // below must not touch it: a recursive rm of whatever is there now would delete it.
@@ -1000,6 +1005,7 @@ async function extractOpened(
     ctx.commit();
 
     ctx.step("Moving into place");
+    if (source === staging) await openUpStaging(staging, made);
     const target = await publishDir(source, destDir, finalName, { log: line => ctx.log(line) });
     // Published: whatever the staging name holds from here on is not to be removed whole.
     // When only its folder was moved out it should be empty, and rmdir removes nothing else;
@@ -1020,6 +1026,24 @@ async function extractOpened(
       if (made && now?.isDirectory() && sameFile(made, now)) await rm(staging, { recursive: true, force: true }).catch(() => {});
       else if (now) ctx.log(`Left ${basename(staging)} in place: it is no longer the folder this extracted into`);
     }
+  }
+}
+
+/**
+ * Give the staging folder the mode a new folder gets, before it is published as the result.
+ * Through a handle on the folder itself, which must still be the one made: a chmod by name
+ * would follow whatever link had been put at that name since.
+ */
+async function openUpStaging(staging: string, made: Stats | null): Promise<void> {
+  const handle = await open(staging, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW).catch(() => null);
+  try {
+    const now = handle ? await handle.stat() : null;
+    if (!handle || !made || !now || !sameFile(made, now)) {
+      throw new JobError(`${basename(staging)} was replaced before its files could be moved into place; nothing was kept`);
+    }
+    await handle.chmod(0o777 & ~process.umask());
+  } finally {
+    await handle?.close().catch(() => {});
   }
 }
 
@@ -1116,6 +1140,9 @@ export async function compressToZip(
       input.set(entry.key, Bun.file(handle.fd));
       if (handles.length % 1000 === 0) ctx.throwIfCancelled();
     }
+    // A cancel during the opens stops the job here, before a zip is written that only the
+    // commit point would then throw away.
+    ctx.throwIfCancelled();
     if (skipped) ctx.log(`Skipping ${plural(skipped, "symbolic link or special file", "symbolic links or special files")}`);
 
     const zipName = sources.length === 1 ? `${names[0]}.zip` : "Archive.zip";

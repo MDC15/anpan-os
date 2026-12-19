@@ -246,6 +246,24 @@ describe("extract", () => {
     expect(tree(dest)).toEqual(["photos/", "photos/a.txt", "photos/b.txt", "photos (2)", "photos (3)/", "photos (3)/a.txt", "photos (3)/b.txt"]);
   });
 
+  test("the folder is shut to others while it is filled, and published with a new folder's mode", async () => {
+    const path = await put("shut.zip", makeZip([{ name: "a.txt", data: "1" }, { name: "b.txt", data: "2" }]));
+    let modeWhileFilled = -1;
+    const watching = {
+      ...ctx,
+      step: (s: string) => {
+        lines.push(s);
+        if (s === "Checking the extracted files") {
+          const staging = readdirSync(dest).find(n => n.startsWith(".anpan-extract-"))!;
+          modeWhileFilled = statSync(join(dest, staging)).mode & 0o777;
+        }
+      },
+    };
+    const out = await extractArchive(watching, path, dest);
+    expect(modeWhileFilled).toBe(0o700);
+    expect(statSync(out).mode & 0o777).toBe(0o777 & ~process.umask());
+  });
+
   test("an archive holding one folder gives that folder, not folder/folder", async () => {
     const path = await put("release-1.2.tar.gz", Bun.gzipSync(makeTar([{ name: "app", type: "5" }, { name: "app/run.sh", data: "#!/bin/sh\n", mode: 0o755 }])));
     expect(await extractArchive(ctx, path, dest)).toBe(join(dest, "app"));
@@ -542,14 +560,30 @@ describe("opening a file to read", () => {
     await Bun.write(join(outside, "f"), "secret");
     symlinkSync(join(outside, "f"), join(item, "link"));
 
-    const ok = await openWithin(join(item, "sub", "f"), item, true);
+    // The boundary is given canonical, as callers give it; the paths opened are left as they are.
+    const top = realpathSync(item);
+    const ok = await openWithin(join(item, "sub", "f"), top, true);
     expect(ok).not.toBeNull();
     await ok!.close();
-    expect(await openWithin(join(item, "link"), item, true)).toBeNull();
+    expect(await openWithin(join(item, "link"), top, true)).toBeNull();
     // The folder the walk listed is now a link out: the same path reaches the secret.
     rmSync(join(item, "sub"), { recursive: true });
     symlinkSync(outside, join(item, "sub"));
-    expect(await openWithin(join(item, "sub", "f"), item, true)).toBeNull();
+    expect(await openWithin(join(item, "sub", "f"), top, true)).toBeNull();
+  });
+
+  test("a boundary given once stays put when the item is swapped for a link", async () => {
+    const item = join(root, "item");
+    const outside = join(root, "outside");
+    mkdirSync(item);
+    mkdirSync(outside);
+    await Bun.write(join(item, "f"), "inside");
+    await Bun.write(join(outside, "f"), "secret");
+    const top = realpathSync(item);
+    // After the walk, the selected folder itself becomes a link to a folder with the same names.
+    renameSync(item, join(root, "item-moved"));
+    symlinkSync(outside, item);
+    expect(await openWithin(join(item, "f"), top, true)).toBeNull();
   });
 });
 
@@ -725,7 +759,8 @@ describe("compress", () => {
   test("this machine's real budget can be read", async () => {
     const spare = await openFiles.spare();
     expect(Number.isInteger(spare)).toBe(true);
-    expect(spare).toBeGreaterThan(0);
+    // 0 is a real answer: a hard limit of 512 is all reserve.
+    expect(spare).toBeGreaterThanOrEqual(0);
   });
 
   test("two items with one name are refused", async () => {
