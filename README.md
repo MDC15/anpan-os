@@ -345,7 +345,7 @@ Things to know:
 - **Keys cannot manage keys, change the password, or touch the avatar.** Those routes accept only a signed-in browser.
 - **Changing your password revokes every API key**, the same way it signs out every browser.
 - Each key shows when and from which address it was last used. Every write made with a key is logged as `[api-key] <name> (<id>) <METHOD> <path>` in the service log (`journalctl -u anpan-os`).
-- **Installs, deploys, updates, repairs and CasaOS migrations start a job** and answer `202` with it (`409` with the job in the way when that stack is busy). Follow it with `GET /api/jobs/<id>` (status and log so far) or the event stream `GET /api/jobs/stream` (`curl -N`); stop it with `POST /api/jobs/<id>/cancel`. Container logs still stream as Server-Sent Events.
+- **Installs, deploys, updates, repairs and CasaOS migrations start a job** and answer `202` with it (`409` with the job in the way when that stack is busy). Follow it with `GET /api/jobs/<id>` (status and log so far) or the event stream `GET /api/jobs/stream` (`curl -N`); stop it with `POST /api/jobs/<id>/cancel`. Compress and extract jobs name files in their titles and logs, so only a `full` key sees them: to a `read` or `operate` key they are not listed, not streamed, and answer `404`. Container logs still stream as Server-Sent Events.
 
 ### MCP access
 
