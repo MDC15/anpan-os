@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useStacksStore }   from "../stores/stacksStore";
 import { useBookmarkStore } from "../stores/bookmarkStore";
-import { useToastStore }    from "../stores/toastStore";
 import { useUpdateCheckStore } from "../stores/updateCheckStore";
 
 import { TopBar }            from "./home/TopBar";
@@ -57,9 +56,7 @@ export function HomePage({ onNavigate }: {
     addOpen, setAddOpen,
     editTarget, setEdit,
     noteTarget, setNote,
-    deleteTarget, setDelete,
     handleAction: bookmarkAction,
-    saveNote: saveBookmarkNote,
     remove: deleteBookmark,
     load: loadBookmarks,
   } = useBookmarkStore();
@@ -76,6 +73,7 @@ export function HomePage({ onNavigate }: {
     checker.connect();
     void checker.startCheck({ auto: true });
     return () => { useUpdateCheckStore.getState().disconnect(); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per mount; store actions are stable
   }, []);
 
   const widgets = useSidePanel("home-widgets-open");

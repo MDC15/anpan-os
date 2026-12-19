@@ -29,7 +29,7 @@ async function readFile(path: string): Promise<string | null> {
   // Direct read (works when server runs as root or file is world-readable).
   try {
     return await Bun.file(path).text();
-  } catch {}
+  } catch { /* not readable as this user: try sudo below */ }
 
   // Fallback: sudo -n (works when NOPASSWD is configured for the server user).
   const result = await Bun.$`sudo -n cat ${path}`.quiet().nothrow();

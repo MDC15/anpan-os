@@ -1,6 +1,5 @@
-import { useEffect, useState } from "react";
-import { X, ClipboardList, FolderSearch } from "lucide-react";
-import { api } from "../../lib/api";
+import { useState } from "react";
+import { X, FolderSearch } from "lucide-react";
 import { useFileStore } from "../../stores/fileStore";
 import { DrivesPanel } from "./DrivesPanel";
 import type { FileEntry } from "./types";

@@ -55,7 +55,7 @@ export function normalizeLinkHost(raw: string): string | null {
 
   // An internationalised name: compare in punycode, as location.hostname does. Punycode is
   // longer than what was typed, so the length is checked again on what comes out.
-  if (/[^\x00-\x7f]/.test(host)) {
+  if (/[\u0080-\uffff]/.test(host)) {
     try { host = new URL(`http://${host}/`).hostname; } catch { return null; }
     if (host.length > 253) return null;
   }

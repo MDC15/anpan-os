@@ -75,6 +75,7 @@ export function VersionDialog({ open, onClose, version }: {
         void follow(data, (abort.current = new AbortController()));
       })
       .catch(() => { /* nothing to follow */ });
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per opening: `follow` is new each render
   }, [open]);
 
   /** Show a failure of the update followed with `controller`, unless that was stopped. */
