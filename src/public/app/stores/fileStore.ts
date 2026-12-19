@@ -267,6 +267,15 @@ const listings = new ListingGate();
 const archiveJobDirs = new Map<string, string>();
 let unwatchArchiveJobs: (() => void) | null = null;
 
+/** Counts listing starts and job ends together, so either can tell which came first. */
+let listingClock = 0;
+/**
+ * Folders a job finished writing into while another folder was on screen, with when it ended.
+ * A listing of one of these already on its way may have read the folder before the job's
+ * output was there, so when it is shown it is followed by one refresh.
+ */
+const changedDirs = new Map<string, number>();
+
 /**
  * Show a started compress or extract job, and reload its folder when it ends, if that folder
  * is still the one on screen. Watched through the jobs store rather than the dialog, so the
@@ -288,7 +297,11 @@ function showArchiveJob(data: unknown, error: unknown, dest: string): void {
   settleArchiveJobs(useJobsStore.getState().jobs);
 }
 
-/** Reload the folder of each tracked job that has ended, if it is still the one on screen. */
+/**
+ * Reload the folder of each tracked job that has ended, if it is the one on screen. Otherwise
+ * mark it changed: a navigation into it may already be loading, and must not show what it
+ * read before the job's output was there.
+ */
 function settleArchiveJobs(jobs: ReturnType<typeof useJobsStore.getState>["jobs"]): void {
   for (const [id, dir] of archiveJobDirs) {
     const status = jobs[id]?.status;
@@ -296,6 +309,7 @@ function settleArchiveJobs(jobs: ReturnType<typeof useJobsStore.getState>["jobs"
     archiveJobDirs.delete(id);
     const files = useFileStore.getState();
     if (files.currentPath === dir) void files.loadDirContent(dir, { background: true });
+    else changedDirs.set(dir, ++listingClock);
   }
   if (archiveJobDirs.size === 0) { unwatchArchiveJobs?.(); unwatchArchiveJobs = null; }
 }
@@ -412,6 +426,7 @@ export const useFileStore = create<FileState>((set, get) => ({
     if (!trimmed) return "failed";
     const background = opts?.background === true;
     const token = background ? listings.refresh() : listings.navigate();
+    const startedAt = ++listingClock;
     // A refresh is still for the folder on screen when it returns, and no navigation began.
     const stillWanted = () => listings.current(token) && (!background || get().currentPath === trimmed);
     if (!background) set({ loadingDir: true });
@@ -443,6 +458,13 @@ export const useFileStore = create<FileState>((set, get) => ({
         selectedPaths,
         ...(samePath ? {} : { filterQuery: "" }),
       });
+      // A job that wrote here ended after this listing set off: read the folder once more.
+      // The refresh is dropped like any other if the user has moved on by the time it returns.
+      const changedAt = changedDirs.get(trimmed);
+      if (changedAt !== undefined) {
+        changedDirs.delete(trimmed);
+        if (changedAt > startedAt) void get().loadDirContent(trimmed, { background: true });
+      }
       return "shown";
     } catch (e) {
       if (!stillWanted()) return "superseded";
