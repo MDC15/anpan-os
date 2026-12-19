@@ -45,7 +45,9 @@ async function post(route: "compress" | "extract", body: Record<string, unknown>
   const client = createTestClient();
   const files = client.api.files as unknown as Record<string, { post: (b: unknown, o: unknown) => Promise<{ data: unknown; error: { value: unknown } | null; status: number }> }>;
   const { data, error, status } = await files[route]!.post(body, { headers: { cookie } });
-  return error ? { status, error: errMsg(error.value) } : { status, job: (data as { job: JobSummary }).job };
+  if (!error) return { status, job: (data as { job: JobSummary }).job };
+  const job = (error.value as { job?: JobSummary } | null)?.job;
+  return job ? { status, error: errMsg(error.value), job } : { status, error: errMsg(error.value) };
 }
 
 /** Wait for a job to end and return how it ended. */
@@ -147,5 +149,50 @@ describe("extract", () => {
     expect(await post("extract", { path: join(inside, "link.zip"), dest: inside })).toMatchObject({ status: 403 });
     expect(await post("extract", { path: join(inside, "y.zip"), dest: outside })).toMatchObject({ status: 403 });
     expect(readdirSync(outside)).toEqual(["x.zip"]);
+  });
+});
+
+describe("one archive job at a time", () => {
+  test("a compress or extract started while another runs is refused with 409 and the running job", async () => {
+    const dir = scratch("x1");
+    mkdirSync(join(dir, "album"));
+    await Bun.write(join(dir, "album", "song.mp3"), "audio");
+    await Bun.write(join(dir, "photos.zip"), makeZip([{ name: "a.jpg", data: "jpeg" }]));
+
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const running = jobs.start({ kind: "extract", title: "Extract big.zip" }, () => gate);
+    if (!running.ok) throw new Error("not started");
+    try {
+      const refused = { status: 409, error: "Another compress or extract is running", job: { id: running.job.id } };
+      expect(await post("compress", { paths: [join(dir, "album")], dest: dir })).toMatchObject(refused);
+      expect(await post("extract", { path: join(dir, "photos.zip"), dest: dir })).toMatchObject(refused);
+      expect(readdirSync(dir).sort()).toEqual(["album", "photos.zip"]);
+    } finally {
+      release();
+    }
+    await settle(running.job.id);
+
+    // Once it has ended, the next one starts.
+    const answer = await post("compress", { paths: [join(dir, "album")], dest: dir });
+    expect(answer.status).toBe(202);
+    expect((await settle(answer.job!.id)).status).toBe("done");
+  });
+
+  test("a running stack job does not hold archive jobs back", async () => {
+    const dir = scratch("x2");
+    await Bun.write(join(dir, "photos.zip"), makeZip([{ name: "a.jpg", data: "jpeg" }]));
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const running = jobs.start({ kind: "redeploy", title: "Redeploy x2" }, () => gate);
+    if (!running.ok) throw new Error("not started");
+    try {
+      const answer = await post("extract", { path: join(dir, "photos.zip"), dest: dir });
+      expect(answer.status).toBe(202);
+      expect((await settle(answer.job!.id)).status).toBe("done");
+    } finally {
+      release();
+    }
+    await settle(running.job.id);
   });
 });

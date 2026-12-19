@@ -8,7 +8,7 @@ import { envConfig } from "../env-config";
 import { canonicalDir, canonicalTarget, isProtectedRoot } from "../lib/bind-paths";
 import { resolveEntryWithin, resolveWithin } from "../lib/path-guard";
 import { bins, commands } from "../lib/commands";
-import { jobs, type JobSummary } from "../lib/jobs";
+import { ARCHIVE_KINDS, jobs, type JobSummary } from "../lib/jobs";
 import { DEFAULT_ARCHIVE_LIMITS, archiveKind, compressToZip, extractArchive } from "../lib/archives";
 import { parseFile } from "music-metadata";
 import NodeID3 from "node-id3";
@@ -213,11 +213,23 @@ function notFound()    { return Response.json({ error: "Not found" },          {
 function tooLarge()    { return Response.json({ error: "File too large" },     { status: 413 }); }
 function serverError() { return Response.json({ error: "Internal server error" }, { status: 500 }); }
 
-/** 202 with the job just started. File jobs hold no stack, so the job manager never refuses one. */
-function startJob(
+/**
+ * 202 with the archive job `start` starts, or 409 with the compress or extract already running.
+ *
+ * One at a time, server-wide. Each job's admission checks (a tar read into memory up to a
+ * share of RAM, the free space, files.extract_max_gb) look at the machine as it is, not at
+ * what other jobs are about to take, so two at once could each pass and together run out
+ * of memory or disk. Checked and started without an await between, as the backup routes
+ * do, so two requests cannot both find nothing running. File jobs hold no stack, so the job
+ * manager itself never refuses one.
+ */
+function startArchiveJob(
   set: { status?: number | string },
-  started: ReturnType<typeof jobs.start>,
+  start: () => ReturnType<typeof jobs.start>,
 ): { job: JobSummary } | { error: string; job: JobSummary } {
+  const running = jobs.list().find(j => j.status === "running" && ARCHIVE_KINDS.has(j.kind));
+  if (running) { set.status = 409; return { error: "Another compress or extract is running", job: running }; }
+  const started = start();
   if (!started.ok) { set.status = 409; return { error: `"${started.busyWith.title}" is still running`, job: started.busyWith }; }
   set.status = 202;
   return { job: started.job };
@@ -593,7 +605,8 @@ export function filesPlugin(jwtSecret: string) {
      * A job rather than a request: a large folder takes longer to compress than a reverse
      * proxy keeps a request open. The zip is named after the item (`Archive.zip` for several)
      * and never replaces a file; see compressToZip. Paths are guarded as entries, like copy:
-     * the walk does not follow symlinks, so a link is skipped rather than archived.
+     * the walk does not follow symlinks, so a link is skipped rather than archived. 409 with
+     * the running job while another compress or extract runs; see startArchiveJob.
      */
     .post("/compress", async ({ body, set }) => {
       let sources: string[], dest: string;
@@ -611,7 +624,7 @@ export function filesPlugin(jwtSecret: string) {
       if (new Set(names).size !== names.length) {
         set.status = 422; return { error: "Two of the items have the same name" };
       }
-      return startJob(set, jobs.start(
+      return startArchiveJob(set, () => jobs.start(
         { kind: "compress", title: names.length === 1 ? `Compress ${names[0]}` : `Compress ${names.length} items` },
         async ctx => { await compressToZip(ctx, sources, dest, DEFAULT_ARCHIVE_LIMITS, config.filesRoot); },
       ));
@@ -623,7 +636,8 @@ export function filesPlugin(jwtSecret: string) {
     /**
      * POST /api/files/extract — extract a zip, tar or tar.gz into a new folder in `dest`, as a
      * job (202). The archive's index is checked before anything is written (names leading out
-     * of the folder, entry count, size, free space); see extractArchive.
+     * of the folder, entry count, size, free space); see extractArchive. 409 with the running
+     * job while another compress or extract runs; see startArchiveJob.
      */
     .post("/extract", async ({ body, set }) => {
       let archive: string, dest: string;
@@ -639,7 +653,7 @@ export function filesPlugin(jwtSecret: string) {
         set.status = 404; return { error: "The destination folder does not exist" };
       }
       const limits = { ...DEFAULT_ARCHIVE_LIMITS, maxBytes: config.extractMaxBytes };
-      return startJob(set, jobs.start(
+      return startArchiveJob(set, () => jobs.start(
         { kind: "extract", title: `Extract ${basename(archive)}` },
         async ctx => { await extractArchive(ctx, archive, dest, limits, config.filesRoot); },
       ));
