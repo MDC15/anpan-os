@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import {
   DEFAULT_ARCHIVE_LIMITS, archiveKind, archiveStem, compressToZip, extractArchive, listTar, listZip,
-  diskSpace, openFiles, workspaceOptions, openWithin, parseOpenFilesLimit, publishDir, publishFile, reserveUniquePath, sanitizeExtracted, spareDescriptors, unsafeEntryName, type ArchiveLimits,
+  diskSpace, listWithin, openFiles, workspaceOptions, openWithin, parseOpenFilesLimit, publishDir, publishFile, reserveUniquePath, sanitizeExtracted, spareDescriptors, unsafeEntryName, type ArchiveLimits,
 } from "../src/lib/archives";
 import { JobError } from "../src/lib/jobs";
 import { makeTar, makeZip, paxRecord, unicodePathExtra } from "./archive-fixtures";
@@ -28,11 +28,19 @@ beforeEach(() => {
   dest = join(root, "dest");
   mkdirSync(dest);
   lines.length = 0;
-  // The same route on every system: /proc where there is one, else the name in `dest`. The
-  // service's private folder is tried only by the tests that name one.
+  // /proc where there is one, else a private folder beside `dest` (as on macOS).
   workspaceOptions.viaProc = true;
-  workspaceOptions.privateDir = () => null;
+  workspaceOptions.privateDirs = () => [join(root, "private")];
 });
+
+/** The workspace a running job made, in `dest` (Linux) or the private folder; "" if none. */
+function workspaceIn(prefix: string): string {
+  for (const dir of [dest, join(root, "private")]) {
+    const name = existsSync(dir) ? readdirSync(dir).find(n => n.startsWith(prefix)) : undefined;
+    if (name) return join(dir, name);
+  }
+  return "";
+}
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
 /** Write `bytes` as `name` in the extraction folder and return its path. */
@@ -258,8 +266,7 @@ describe("extract", () => {
       step: (s: string) => {
         lines.push(s);
         if (s === "Checking the extracted files") {
-          const staging = readdirSync(dest).find(n => n.startsWith(".anpan-extract-"))!;
-          modeWhileFilled = statSync(join(dest, staging)).mode & 0o777;
+          modeWhileFilled = statSync(workspaceIn(".anpan-extract-")).mode & 0o777;
         }
       },
     };
@@ -392,9 +399,9 @@ describe("extract against a changing disk", () => {
       // The first check for a cancel once the staging folder exists: it is renamed away and a
       // folder of someone else's takes its name, then the job is cancelled.
       throwIfCancelled: () => {
-        const name = readdirSync(dest).find(n => n.startsWith(".anpan-extract-"));
-        if (!name || staging) return;
-        staging = join(dest, name);
+        const found = workspaceIn(".anpan-extract-");
+        if (!found || staging) return;
+        staging = found;
         renameSync(staging, join(root, "moved-away"));
         mkdirSync(staging);
         writeFileSync(join(staging, "keep.txt"), "someone else's");
@@ -420,7 +427,7 @@ describe("the staging name taken over by someone else", () => {
         ...ctx,
         step: (s: string) => {
           lines.push(s);
-          if (s === "Moving into place") staging = join(dest, readdirSync(dest).find(n => n.startsWith(".anpan-extract-"))!);
+          if (s === "Moving into place") staging = workspaceIn(".anpan-extract-");
         },
         log: (s: string) => {
           lines.push(s);
@@ -458,7 +465,7 @@ describe("the staging name taken over by someone else", () => {
       step: (s: string) => {
         lines.push(s);
         if (s === "Checking the extracted files") {
-          staging = join(dest, readdirSync(dest).find(n => n.startsWith(".anpan-extract-"))!);
+          staging = workspaceIn(".anpan-extract-");
           renameSync(staging, `${staging}-moved`);
           mkdirSync(join(staging, "out"), { recursive: true });
           writeFileSync(join(staging, "out", "keep.txt"), "someone else's");
@@ -473,61 +480,21 @@ describe("the staging name taken over by someone else", () => {
     expect(readdirSync(`${staging}-moved`)).toEqual([]);
   });
 
-  /** A reporter that, at `step`, moves the staging folder away and puts another at its name. */
-  function swapsAt(step: string, inside: Record<string, string>): { reporter: typeof ctx; swapped: () => string } {
-    let staging = "";
-    return {
-      reporter: {
-        ...ctx,
-        step: (s: string) => {
-          lines.push(s);
-          if (s !== step) return;
-          staging = join(dest, readdirSync(dest).find(n => n.startsWith(".anpan-extract-"))!);
-          renameSync(staging, `${staging}-moved`);
-          for (const [rel, data] of Object.entries(inside)) {
-            mkdirSync(join(staging, rel, ".."), { recursive: true });
-            if (!rel.endsWith("/")) writeFileSync(join(staging, rel), data);
-          }
-          mkdirSync(staging, { recursive: true });
-        },
-      },
-      swapped: () => staging,
-    };
-  }
-
-  for (const step of ["Checking the extracted files", "Moving into place"]) {
-    test(`reached by name, swapped at "${step}": refused, nothing published, the newcomer untouched`, async () => {
-      workspaceOptions.viaProc = false;
-      const path = await put("many.zip", makeZip([{ name: "a.txt", data: "a" }, { name: "b.txt", data: "b" }]));
-      const { reporter, swapped } = swapsAt(step, { "out/keep.txt": "someone else's" });
-      await expect(extractArchive(reporter, path, dest)).rejects.toThrow("was replaced by something else");
-      expect(existsSync(join(dest, "many"))).toBe(false);
-      expect(readdirSync(join(swapped(), "out"))).toEqual(["keep.txt"]);
-    });
-  }
-
-  test("reached by name, swapped after publishing: an empty folder in the newcomer is not removed", async () => {
+  test("with neither /proc nor a private folder on the same disk, extracting and compressing are refused", async () => {
     workspaceOptions.viaProc = false;
-    const path = await put("one.tar", makeTar([{ name: "app", type: "5" }, { name: "app/f", data: "f" }]));
-    let staging = "";
-    const reporter = {
-      ...ctx,
-      log: (s: string) => {
-        lines.push(s);
-        if (!s.startsWith("Extracted ")) return;
-        staging = join(dest, readdirSync(dest).find(n => n.startsWith(".anpan-extract-"))!);
-        renameSync(staging, `${staging}-moved`);
-        mkdirSync(join(staging, "out"), { recursive: true });
-      },
-    };
-    expect(await extractArchive(reporter, path, dest)).toBe(join(dest, "app"));
-    expect(existsSync(join(staging, "out"))).toBe(true);
+    workspaceOptions.privateDirs = () => [];
+    const path = await put("many.zip", makeZip([{ name: "a.txt", data: "a" }]));
+    await expect(extractArchive(ctx, path, dest)).rejects.toThrow("no private place on the same disk");
+    const src = join(root, "photos");
+    mkdirSync(src);
+    await Bun.write(join(src, "a.jpg"), "jpeg");
+    await expect(compressToZip(ctx, [src], dest)).rejects.toThrow("no private place on the same disk");
+    expect(readdirSync(dest)).toEqual(["many.zip"]);
   });
 
   test("in the service's private folder, nothing is staged where others can write", async () => {
     workspaceOptions.viaProc = false;
     const own = join(root, "private");
-    workspaceOptions.privateDir = () => own;
     const path = await put("many.zip", makeZip([{ name: "a.txt", data: "a" }, { name: "b.txt", data: "b" }]));
     const seen: string[][] = [];
     const reporter = { ...ctx, step: (s: string) => { lines.push(s); if (s === "Checking the extracted files") seen.push(readdirSync(dest), readdirSync(own)); } };
@@ -544,13 +511,23 @@ describe("the staging name taken over by someone else", () => {
     const own = join(root, "private");
     mkdirSync(own);
     chmodSync(own, 0o755);
-    workspaceOptions.privateDir = () => own;
-    const path = await put("many.zip", makeZip([{ name: "a.txt", data: "a" }, { name: "b.txt", data: "b" }]));
-    let staged: string[] = [];
-    const reporter = { ...ctx, step: (s: string) => { lines.push(s); if (s === "Checking the extracted files") staged = readdirSync(dest); } };
-    expect(await extractArchive(reporter, path, dest)).toBe(join(dest, "many"));
-    expect(staged.some(n => n.startsWith(".anpan-extract-"))).toBe(true);
+    const path = await put("many.zip", makeZip([{ name: "a.txt", data: "a" }]));
+    await expect(extractArchive(ctx, path, dest)).rejects.toThrow("no private place on the same disk");
     expect(readdirSync(own)).toEqual([]);
+  });
+
+  test("a private folder inside one others can write to is not used, unless that one is sticky", async () => {
+    workspaceOptions.viaProc = false;
+    const open = join(root, "open");
+    mkdirSync(open);
+    chmodSync(open, 0o777);
+    workspaceOptions.privateDirs = () => [join(open, "private")];
+    const path = await put("many.zip", makeZip([{ name: "a.txt", data: "a" }]));
+    // Anyone could rename "private" away and put their own folder at its name.
+    await expect(extractArchive(ctx, path, dest)).rejects.toThrow("no private place on the same disk");
+    // Sticky, as /tmp is: only its owner may rename it.
+    chmodSync(open, 0o1777);
+    expect(await extractArchive(ctx, path, dest)).toBe(join(dest, "many"));
   });
 
   test("swapped while it is checked, then published: the result is what was extracted", async () => {
@@ -562,7 +539,7 @@ describe("the staging name taken over by someone else", () => {
       step: (s: string) => {
         lines.push(s);
         if (s === "Checking the extracted files") {
-          staging = join(dest, readdirSync(dest).find(n => n.startsWith(".anpan-extract-"))!);
+          staging = workspaceIn(".anpan-extract-");
           renameSync(staging, `${staging}-moved`);
           mkdirSync(join(staging, "out"), { recursive: true });
           writeFileSync(join(staging, "out", "planted.txt"), "not from the archive");
@@ -582,7 +559,7 @@ describe("the staging name taken over by someone else", () => {
       // Just before publishing, something else puts a file beside the folder to be moved out,
       // so the staging folder is not empty once it has gone and rmdir fails.
       commit: () => {
-        staging = join(dest, readdirSync(dest).find(n => n.startsWith(".anpan-extract-"))!);
+        staging = workspaceIn(".anpan-extract-");
         writeFileSync(join(staging, "keep.txt"), "someone else's");
       },
     };
@@ -607,18 +584,29 @@ describe("the staging name taken over by someone else", () => {
   });
 
   test("a compressed zip, once handed over, is not removed again by its job", async () => {
+    // Through /proc the workspace is reached whatever its name holds; in a private folder no
+    // other user can get at the name to swap it, so there is nothing to simulate there.
+    if (process.platform !== "linux") return;
     const src = join(root, "photos");
     mkdirSync(src);
     await Bun.write(join(src, "a.jpg"), "jpeg");
     let staged = "";
     const reporter = {
       ...ctx,
-      // The commit point comes after the zip is written, so its staged name is there to read.
-      commit: () => { staged = join(dest, readdirSync(dest).find(n => n.startsWith(".anpan-zip-"))!); },
-      log: (s: string) => { lines.push(s); if (s.startsWith("Wrote ")) writeFileSync(staged, "someone else's"); },
+      // The commit point comes after the zip is written, so its workspace is there to find.
+      commit: () => { staged = workspaceIn(".anpan-zip-"); },
+      // Once it is published, the workspace is moved away and another takes its name.
+      log: (s: string) => {
+        lines.push(s);
+        if (!s.startsWith("Wrote ")) return;
+        renameSync(staged, `${staged}-moved`);
+        mkdirSync(staged);
+        writeFileSync(join(staged, "out"), "someone else's");
+      },
     };
     expect(await compressToZip(reporter, [src], dest)).toBe(join(dest, "photos.zip"));
-    expect(readFileSync(staged, "utf8")).toBe("someone else's");
+    expect(readFileSync(join(staged, "out"), "utf8")).toBe("someone else's");
+    expect(await Bun.file(join(dest, "photos.zip")).bytes()).not.toHaveLength(0);
   });
 });
 
@@ -700,6 +688,20 @@ describe("opening a file to read", () => {
     rmSync(join(item, "sub"), { recursive: true });
     symlinkSync(outside, join(item, "sub"));
     expect(await openWithin(join(item, "sub", "f"), top, true)).toBeNull();
+  });
+
+  test("a folder is listed only while it really lies under the item", async () => {
+    const item = join(root, "item");
+    const outside = join(root, "outside");
+    mkdirSync(join(item, "sub"), { recursive: true });
+    mkdirSync(outside);
+    writeFileSync(join(item, "sub", "in.txt"), "in");
+    writeFileSync(join(outside, "secret.txt"), "secret");
+    const top = realpathSync(item);
+    expect((await listWithin(join(item, "sub"), top))?.names).toEqual(["in.txt"]);
+    rmSync(join(item, "sub"), { recursive: true });
+    symlinkSync(outside, join(item, "sub"));
+    expect(await listWithin(join(item, "sub"), top)).toBeNull();
   });
 
   test("a boundary given once stays put when the item is swapped for a link", async () => {
@@ -840,7 +842,8 @@ describe("compress", () => {
     mkdirSync(join(src, "sub"), { recursive: true });
     for (const name of ["a", "b", join("sub", "c")]) await Bun.write(join(src, name), "x");
     // What is open when the budget is asked for: on Linux /proc shows it, and it must be
-    // what was open before the job, not one more per file already seen.
+    // what was open before the job plus the one held on its workspace, not one more per
+    // file already seen.
     const openNow = () => process.platform === "linux" ? readdirSync("/proc/self/fd").length : 0;
     const before = openNow();
     let atCheck = -1;
@@ -850,7 +853,7 @@ describe("compress", () => {
     } finally {
       spare.mockRestore();
     }
-    expect(atCheck).toBe(before);
+    expect(atCheck).toBe(process.platform === "linux" ? before + 1 : before);
     expect(readdirSync(dest)).toEqual([]);
   });
 

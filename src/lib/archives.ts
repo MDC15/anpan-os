@@ -34,7 +34,7 @@
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink, realpath, rename, rm, rmdir, stat, statfs, chmod, link, type FileHandle } from "node:fs/promises";
 import type { Stats } from "node:fs";
-import { totalmem } from "node:os";
+import { tmpdir, totalmem } from "node:os";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { envConfig } from "../env-config";
 import { JobError, type JobContext } from "./jobs";
@@ -339,7 +339,11 @@ async function publishByCopy(staged: string, dir: string, name: string, ext: str
   const out = await reserveUniquePath(dir, name, async path => { created.handle = await open(path, "wx"); }, ext);
   const handle = created.handle!;
   try {
+    const expected = (await stat(staged)).size;
     await Bun.write(Bun.file(handle.fd), Bun.file(staged));
+    if ((await handle.stat()).size !== expected) {
+      throw new JobError(`${basename(out)} was not completely written`);
+    }
     // The copy went into the open file; its name must still lead to that file, or success
     // would be reported for something else put there meanwhile.
     if (!sameFile(await handle.stat(), await lstat(out).catch(() => null))) {
@@ -894,11 +898,6 @@ export async function sanitizeExtracted(root: string): Promise<{ files: number; 
 
 // ─── Extract ─────────────────────────────────────────────────────────────────────
 
-/** Short random suffix for the hidden staging folder. */
-function stagingName(): string {
-  return `.anpan-extract-${crypto.randomUUID().slice(0, 8)}`;
-}
-
 /** Bun's error codes, as messages for people. */
 function extractFailure(err: unknown, name: string): JobError {
   const e = err as NodeJS.ErrnoException;
@@ -961,12 +960,10 @@ async function extractOpened(
   }
   ctx.throwIfCancelled();
 
-  const ws = await makeWorkspace(destDir);
+  const ws = await makeWorkspace(destDir, ".anpan-extract-");
   // What the archive goes into, inside the workspace, made with a new folder's mode: when the
   // archive has no single folder at its top, this is the folder published.
   const work = join(ws.path, "out");
-  let published = false;
-  let source = work;
   try {
     await mkdir(work);
     ctx.step(`Extracting ${plural(files, "file", "files")}`);
@@ -986,16 +983,11 @@ async function extractOpened(
     const top = await readdir(work);
     const single = top.length === 1 ? join(work, top[0]!) : null;
     const singleIsDir = single ? (await lstat(single)).isDirectory() : false;
-    source = single && singleIsDir ? single : work;
+    const source = single && singleIsDir ? single : work;
     const finalName = single && singleIsDir ? top[0]! : archiveStem(name);
-    // What is to be published, to tell it from anything put in its place later.
-    const extracted = await lstat(source);
-    const unchanged = async () => ws.bound || (await ws.stillOurs() && sameFile(extracted, await lstat(source).catch(() => null)));
-    const replaced = new JobError(`The folder ${name} was being extracted into was replaced by something else; nothing was kept`);
 
     ctx.step("Checking the extracted files");
     const result = await sanitizeExtracted(source);
-    if (!(await unchanged())) throw replaced;
     if (result.removed) ctx.log(`Removed ${plural(result.removed, "link or special file", "links or special files")} leading outside the folder`);
     // More files or bytes than the index listed can only come from an archive rewritten in
     // place while it was extracted. (Folders are not compared: a zip may imply folders it
@@ -1009,76 +1001,89 @@ async function extractOpened(
     ctx.commit();
 
     ctx.step("Moving into place");
-    if (!(await unchanged())) throw replaced;
     const target = await publishDir(source, destDir, finalName, { log: line => ctx.log(line) });
-    published = true;
-    // Where the workspace is reached by its name, the move went by name too: success is
-    // reported only for the folder that was checked.
-    if (!ws.bound && !sameFile(extracted, await lstat(target).catch(() => null))) {
-      throw new JobError(`${basename(target)} is not what was extracted: the folder was replaced as it was moved into place, and is left as it is`);
-    }
     ctx.log(`Extracted ${plural(result.files, "file", "files")} and ${plural(result.dirs, "folder", "folders")} into ${basename(target)}`);
     return target;
   } finally {
-    await ws.dispose(published, source === work, line => ctx.log(line));
+    await ws.dispose(line => ctx.log(line));
   }
 }
 
-/** How extraction finds a workspace no other writer can take over. Changed only by tests. */
+/** Where archive jobs find a workspace no other writer can take over. Changed only by tests. */
 export const workspaceOptions = {
   /** On Linux, reach the workspace through /proc/self/fd (see makeWorkspace). */
   viaProc: true,
-  /** A folder of the service's own to work in where /proc is not available, or null. */
-  privateDir: (): string | null => join(envConfig.RUNTIME_CONFIG_DIR, "archive-work"),
+  /** Folders of the service's own to work in where /proc is not available, tried in order. */
+  privateDirs: (): string[] => [join(envConfig.RUNTIME_CONFIG_DIR, "archive-work"), join(tmpdir(), "anpan-os-archive-work")],
 };
 
-/** The staging folder for one extraction, held open until the job is done with it. */
+/** An archive job's workspace, held open until the job is done with it. */
 interface Workspace {
-  /** The path to work under. */
+  /** The path to work under, which reaches the workspace itself whatever happens to names. */
   path: string;
-  /** Whether `path` reaches the workspace itself, so no other writer can swap it. */
-  bound: boolean;
-  /** Whether the workspace's name still holds it. */
-  stillOurs(): Promise<boolean>;
-  /** Clear out what is left in the workspace, then remove it while its name still holds it. */
-  dispose(published: boolean, outPublished: boolean, log: (line: string) => void): Promise<void>;
+  /** Remove what is left at `out` in the workspace, then the workspace while its name holds it. */
+  dispose(log: (line: string) => void): Promise<void>;
 }
 
 /**
- * Make the workspace for an extraction into `destDir`, on the same filesystem so the result
- * can be renamed into place. Open to the service alone (mode 0700): a folder the archive
- * makes may be writable by anyone, and shut, no other user can reach in to swap a checked
- * entry for a link elsewhere before it is changed or removed. Then, so that no writer in
- * `destDir` can rename the workspace away and put another folder at its name:
+ * Make the workspace for an archive job writing into `destDir`, on the same filesystem so the
+ * result can be renamed or linked into place. Open to the service alone (mode 0700): a folder
+ * an archive makes may be writable by anyone, and shut, no other user can reach in to swap a
+ * checked entry for a link elsewhere before it is changed or removed. And reached so that no
+ * writer can rename the workspace, or a folder above it, and put another in its place:
  *
  *  - Linux: it is made in `destDir` and reached through /proc/self/fd/<n>, which leads to
  *    the open folder itself, whatever its name holds now.
- *  - Elsewhere, when the service's private folder is on the same filesystem: it is made
- *    there, where no other writer can reach it at all.
- *  - Otherwise it is made in `destDir` and reached by name, and every step checks that the
- *    name still holds it: success is never reported for anything but the folder checked.
+ *  - Elsewhere: in a private folder of the service's on `destDir`'s filesystem, every folder
+ *    above which only the service or root can change (see privateParent).
+ *
+ * Where neither is possible (macOS, writing to another disk than the service's own folders)
+ * the job is refused: working by name there would let another writer in that folder swap
+ * what is checked, changed and published.
  */
-async function makeWorkspace(destDir: string): Promise<Workspace> {
+async function makeWorkspace(destDir: string, prefix: string): Promise<Workspace> {
+  const name = `${prefix}${crypto.randomUUID().slice(0, 8)}`;
   if (workspaceOptions.viaProc && await stat("/proc/self/fd").then(() => true, () => false)) {
-    return openWorkspace(join(destDir, stagingName()), "proc");
+    return openWorkspace(join(destDir, name), true);
   }
   const own = await privateParent(destDir);
-  return openWorkspace(join(own ?? destDir, stagingName()), own ? "private" : "name");
+  if (!own) {
+    throw new JobError("Archives cannot be extracted or created in this folder: this system has no private place on the same disk to work in");
+  }
+  return openWorkspace(join(own, name), false);
 }
 
-/** The service's private folder, when it is one and lies on `destDir`'s filesystem. */
+/**
+ * The first of the service's private folders that lies on `destDir`'s filesystem and that no
+ * other user can tamper with, in its canonical form; null when there is none. The folder is
+ * owned by this process and shut to others, and each folder above it is owned by root or this
+ * process and writable by no one else, unless it is sticky (as /tmp is), where others still
+ * cannot rename what is not theirs.
+ */
 async function privateParent(destDir: string): Promise<string | null> {
-  const dir = workspaceOptions.privateDir();
-  if (!dir) return null;
-  try {
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    const [mine, dest] = await Promise.all([lstat(dir), stat(destDir)]);
-    const euid = process.geteuid?.();
-    const isPrivate = mine.isDirectory() && (euid === undefined || mine.uid === euid) && (mine.mode & 0o077) === 0;
-    return isPrivate && mine.dev === dest.dev ? dir : null;
-  } catch {
-    return null;
+  const euid = process.geteuid?.();
+  const trusted = (uid: number) => uid === 0 || euid === undefined || uid === euid;
+  const dest = await stat(destDir).catch(() => null);
+  if (!dest) return null;
+  for (const candidate of workspaceOptions.privateDirs()) {
+    try {
+      await mkdir(candidate, { recursive: true, mode: 0o700 });
+      const dir = await realpath(candidate);
+      const mine = await lstat(dir);
+      if (!mine.isDirectory() || mine.dev !== dest.dev) continue;
+      if ((euid !== undefined && mine.uid !== euid) || (mine.mode & 0o077) !== 0) continue;
+      let safe = true;
+      for (let above = dirname(dir); safe; above = dirname(above)) {
+        const info = await lstat(above);
+        safe = info.isDirectory() && trusted(info.uid) && ((info.mode & 0o022) === 0 || (info.mode & 0o1000) !== 0);
+        if (above === dirname(above)) break;
+      }
+      if (safe) return dir;
+    } catch {
+      // Not usable; try the next.
+    }
   }
+  return null;
 }
 
 /**
@@ -1086,10 +1091,10 @@ async function privateParent(destDir: string): Promise<string | null> {
  * this process, shut to everyone else, and empty. Another user cannot make such a folder, so
  * a swap between the mkdir and the open is refused, and that folder is left alone.
  */
-async function openWorkspace(staging: string, how: "proc" | "private" | "name"): Promise<Workspace> {
+async function openWorkspace(staging: string, viaProc: boolean): Promise<Workspace> {
   await mkdir(staging, { mode: 0o700 });
   const handle = await open(staging, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW).catch(() => null);
-  const refused = new JobError(`Could not set up a private folder to extract into (${basename(staging)} is left in place)`);
+  const refused = new JobError(`Could not set up a private folder to work in (${basename(staging)} is left in place)`);
   if (!handle) throw refused;
   let path = staging;
   let made: Stats;
@@ -1097,7 +1102,7 @@ async function openWorkspace(staging: string, how: "proc" | "private" | "name"):
     made = await handle.stat();
     const euid = process.geteuid?.();
     if ((euid !== undefined && made.uid !== euid) || (made.mode & 0o777) !== 0o700) throw refused;
-    if (how === "proc") {
+    if (viaProc) {
       const pinned = `/proc/self/fd/${handle.fd}`;
       if (!sameFile(made, await stat(pinned).catch(() => null))) throw refused;
       path = pinned;
@@ -1107,34 +1112,48 @@ async function openWorkspace(staging: string, how: "proc" | "private" | "name"):
     await handle.close().catch(() => {});
     throw err;
   }
-  const bound = how !== "name";
-  const stillOurs = async () => sameFile(made, await lstat(staging).catch(() => null));
   return {
     path,
-    bound,
-    stillOurs,
-    async dispose(published, outPublished, log) {
+    async dispose(log) {
       try {
-        const out = join(path, "out");
-        if (!published) {
-          // Failure or cancel: everything extracted goes, from the workspace itself.
-          if (bound || await stillOurs()) await rm(out, { recursive: true, force: true }).catch(() => {});
-        } else if (!outPublished) {
-          // Its one folder was moved out, leaving `out` empty. rmdir takes nothing but an
-          // empty folder; reached by name, it is tried only while the name holds ours.
-          if (bound || await stillOurs()) {
-            await rmdir(out).catch((err: NodeJS.ErrnoException) => { if (err.code !== "ENOENT") log(`Left ${basename(staging)} in place: something was put in it`); });
-          }
+        // Through the workspace itself: whatever is still at `out` (all of it after a failure,
+        // an emptied folder or a linked file after success, nothing after a rename) is ours.
+        await rm(join(path, "out"), { recursive: true, force: true }).catch(() => {});
+        // The workspace goes by name, with rmdir: only while the name still holds it, and only
+        // if it is empty, so nothing in another folder put there can be lost.
+        if (sameFile(made, await lstat(staging).catch(() => null))) {
+          await rmdir(staging).catch(() => log(`Left ${basename(staging)} in place: it is not empty`));
+        } else if (await lstat(staging).then(() => true, () => false)) {
+          log(`Left ${basename(staging)} in place: it is no longer the folder this worked in`);
         }
-        // The workspace itself goes by name, with rmdir: only while the name still holds it,
-        // and only if it is empty, so nothing in another folder put there can be lost.
-        if (await stillOurs()) await rmdir(staging).catch(() => log(`Left ${basename(staging)} in place: it is not empty`));
-        else if (await lstat(staging).then(() => true, () => false)) log(`Left ${basename(staging)} in place: it is no longer the folder this extracted into`);
       } finally {
         await handle.close().catch(() => {});
       }
     },
   };
+}
+
+/**
+ * The names in the folder `path`, which must really be a folder under `top` (canonical), and
+ * its mode; null when it is not, or no longer there. Read through the opened folder on Linux,
+ * so a folder swapped for a link elsewhere after the check is not what gets listed.
+ */
+export async function listWithin(path: string, top: string): Promise<{ names: string[]; mode: number } | null> {
+  let handle: FileHandle;
+  try {
+    handle = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (err) {
+    if (["ELOOP", "ENOENT", "ENOTDIR", "EMLINK"].includes((err as NodeJS.ErrnoException).code ?? "")) return null;
+    throw err;
+  }
+  try {
+    const real = await openedPath(handle, path);
+    if (!real || !isUnder(real, top)) return null;
+    const names = await readdir(process.platform === "linux" ? `/proc/self/fd/${handle.fd}` : path);
+    return { names, mode: (await handle.stat()).mode };
+  } finally {
+    await handle.close().catch(() => {});
+  }
 }
 
 // ─── Compress ────────────────────────────────────────────────────────────────────
@@ -1176,11 +1195,10 @@ export async function compressToZip(
     input.set(key, value);
   };
   const canonicalRoot = canonicalOf(root);
-  const staged = join(destDir, `.anpan-zip-${crypto.randomUUID().slice(0, 8)}.zip`);
-  // Set when the staged file is handed to publishFile, which removes it itself when it should
-  // and, after a rename, leaves the then-free name alone; removing it here as well would
-  // delete whatever has taken that name since.
-  let handedOver = false;
+  // The zip is written in a workspace no one else can reach or swap (see makeWorkspace), and
+  // published from there; whatever is left of it is removed through the workspace itself.
+  const ws = await makeWorkspace(destDir, ".anpan-zip-");
+  const staged = join(ws.path, "out");
 
   try {
     // First the walk, which opens nothing. Each file takes its place in `input` now, so the
@@ -1201,8 +1219,12 @@ export async function compressToZip(
         if (!info) continue;
         if (info.isSymbolicLink()) { skipped++; continue; }
         if (info.isDirectory()) {
-          add(`${key}/`, { data: "", mode: info.mode & 0o777 });
-          for (const child of await readdir(path)) stack.push({ path: join(path, child), key: `${key}/${child}` });
+          // Listed only as a folder that still lies under the item: one swapped for a link
+          // elsewhere would show what is outside the root, even with no file of it read.
+          const listed = await listWithin(path, top);
+          if (!listed) throw new JobError(`${basename(source)} changed while it was being compressed; nothing was written`);
+          add(`${key}/`, { data: "", mode: listed.mode & 0o777 });
+          for (const child of listed.names) stack.push({ path: join(path, child), key: `${key}/${child}` });
         } else if (info.isFile()) {
           add(key, new Blob());
           files.push({ key, path, top });
@@ -1241,7 +1263,6 @@ export async function compressToZip(
     // Bun.Archive.write cannot be interrupted; a cancel during it takes effect here, the
     // commit point, after which a cancel is refused (see extractOpened).
     ctx.commit();
-    handedOver = true;
     const out = await publishFile(staged, destDir, zipName, ".zip", { log: line => ctx.log(line) });
     ctx.log(`Wrote ${basename(out)} (${formatBytes(Bun.file(out).size)})`);
     return out;
@@ -1251,6 +1272,6 @@ export async function compressToZip(
     throw new JobError(e.code === "ENOSPC" ? "The disk is full" : `Could not write the zip: ${e.message ?? String(err)}`);
   } finally {
     await Promise.all(handles.map(h => h.close().catch(() => {})));
-    if (!handedOver) await rm(staged, { force: true }).catch(() => {});
+    await ws.dispose(line => ctx.log(line));
   }
 }
