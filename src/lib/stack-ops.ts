@@ -397,19 +397,9 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
       releasePaths = await holdBindPaths(req.name, mode, resolved);
     } catch (err) {
       if (previous) {
-        if (previous.compose !== null) await Bun.write(composePath, previous.compose);
-        if (wroteEnv) {
-          if (previous.env !== null) await writeEnvFile(dir, DEFAULT_ENV_FILE, previous.env);
-          else await removeEnvFile(dir, DEFAULT_ENV_FILE);
-        }
-        for (const name of wroteExtras) {
-          const before = previousExtras.get(name) ?? null;
-          if (before !== null) await writeEnvFile(dir, name, before);
-          else await removeEnvFile(dir, name);
-        }
-        ctx.log(wroteExtras.length > 0
-          ? `Restored the previous compose and env files (${[...(wroteEnv ? [DEFAULT_ENV_FILE] : []), ...wroteExtras].join(", ")})`
-          : "Restored the previous compose and .env files");
+        const envBefore = new Map(previousExtras);
+        if (wroteEnv) envBefore.set(DEFAULT_ENV_FILE, previous.env);
+        await restoreFiles(ctx, dir, previous.compose, [...(wroteEnv ? [DEFAULT_ENV_FILE] : []), ...wroteExtras], envBefore);
       }
       throw err;
     }
@@ -433,6 +423,50 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
   } finally {
     releasePaths();
   }
+}
+
+/**
+ * Put a redeploy's files back as they were before it wrote them: `compose` (null: there was
+ * none to put back), and the env files in `wrote`, each to its content in `before` (null:
+ * the deploy created it).
+ *
+ * Every file is attempted whatever happened to the others, as one that cannot be put back
+ * must not leave the rest as the refused deploy wrote them. Files the deploy created go
+ * first: removing them cannot leave a half-restored file, and once gone Compose no longer
+ * reads them. The failures are logged together at the end; the deploy's own error is what
+ * the job fails with.
+ */
+async function restoreFiles(
+  ctx: JobContext,
+  dir: string,
+  compose: string | null,
+  wrote: string[],
+  before: ReadonlyMap<string, string | null>,
+): Promise<void> {
+  const failures: string[] = [];
+  const attempt = async (what: string, fn: () => Promise<unknown>) => {
+    try {
+      await fn();
+    } catch (err) {
+      failures.push(`${what}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+  const created = wrote.filter(name => (before.get(name) ?? null) === null);
+  const replaced = wrote.filter(name => (before.get(name) ?? null) !== null);
+
+  for (const name of created) await attempt(name, () => removeEnvFile(dir, name));
+  if (compose !== null) await attempt(COMPOSE_FILE, () => Bun.write(join(dir, COMPOSE_FILE), compose));
+  for (const name of replaced) await attempt(name, () => writeEnvFile(dir, name, before.get(name)!));
+
+  if (failures.length > 0) {
+    ctx.log(`Could not put back every file as it was; check these by hand:`);
+    for (const failure of failures) ctx.log(`  ${failure}`);
+    return;
+  }
+  const extras = wrote.filter(name => name !== DEFAULT_ENV_FILE);
+  ctx.log(extras.length > 0
+    ? `Restored the previous compose and env files (${wrote.join(", ")})`
+    : "Restored the previous compose and .env files");
 }
 
 /**

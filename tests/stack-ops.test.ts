@@ -376,6 +376,31 @@ describe("redeploy", () => {
     expect(log.some(l => l.startsWith("Restored the previous compose and env files"))).toBe(true);
   });
 
+  test("a file that cannot be put back does not stop the others being restored", async () => {
+    await Bun.write(join(stackDir(name), "oidc.env"), "OLD=1\n");
+    await Bun.write(join(stackDir(name), "admin.env"), "OLD=1\n");
+    // While Compose checks, oidc.env becomes a folder, which a restore refuses to write over.
+    spies.push(spyOn(processRunner, "capture").mockImplementation(async (_argv, opts) => {
+      await rm(join(opts.cwd, "oidc.env"));
+      await mkdir(join(opts.cwd, "oidc.env"));
+      return { code: 1, stdout: "", stderr: "env file missing" };
+    }));
+    const envFiles = { "gopeed.env": "TOKEN=1\n", "oidc.env": "NEW=1\n", "admin.env": "NEW=1\n" };
+    const { job, log } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: COMPOSE, env: "NEW=1\n", envFiles }));
+
+    expect(job.status).toBe("failed");
+    expect(job.error).toContain("Docker Compose rejected the file");
+    // Everything else is as it was: the new file removed, the rest put back.
+    expect(await exists(join(stackDir(name), "gopeed.env"))).toBe(false);
+    expect(await Bun.file(join(stackDir(name), "docker-compose.yml")).text()).toBe("services:\n  old:\n    image: old\n");
+    expect(await Bun.file(join(stackDir(name), ".env")).text()).toBe("OLD=1\n");
+    expect(await Bun.file(join(stackDir(name), "admin.env")).text()).toBe("OLD=1\n");
+    // And the one that could not be is named in the log.
+    expect(log).toContain("Could not put back every file as it was; check these by hand:");
+    expect(log.some(l => l.includes("oidc.env:") && l.includes("not a regular file"))).toBe(true);
+    expect(log.some(l => l.startsWith("Restored the previous"))).toBe(false);
+  });
+
   test("an env file that is a link is refused, and nothing is written through it", async () => {
     const target = join(stackDir(name), "..", "ops-redeploy-target.env");
     await Bun.write(target, "KEEP=1\n");
