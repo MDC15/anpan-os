@@ -956,26 +956,24 @@ async function extractOpened(
   ctx.throwIfCancelled();
 
   const staging = join(destDir, stagingName());
-  // Made open to its owner alone (the service: root) while the archive is extracted into it
-  // and checked. Everything below changes things by path inside it, and a folder the archive
-  // makes may be writable by anyone: shut, no other user can reach in to swap a checked entry
-  // for a link elsewhere before it is changed or removed. Opened up again just before it is
-  // published, if it is the folder published.
+  // The workspace: open to its owner alone (the service: root) while the archive is extracted
+  // into it and checked. Everything below changes things by path inside it, and a folder the
+  // archive makes may be writable by anyone: shut, no other user can reach in to swap a
+  // checked entry for a link elsewhere before it is changed or removed.
   await mkdir(staging, { mode: 0o700 });
-  // Whether `staging` still names the folder made above. Once that folder has been renamed
-  // into place, or removed, the name is free for anything else to take, and the cleanup
-  // below must not touch it: a recursive rm of whatever is there now would delete it.
-  let stagingOurs = true;
-  // What the folder made above is, to tell it from anything put at its name later.
-  let made: Stats | null = null;
+  const ws = await pinWorkspace(staging);
+  // What the archive goes into, inside the workspace, made with a new folder's mode: when the
+  // archive has no single folder at its top, this is the folder published.
+  const work = join(ws.path, "out");
+  let published = false;
   try {
-    made = await lstat(staging);
+    await mkdir(work);
     ctx.step(`Extracting ${plural(files, "file", "files")}`);
     try {
       // The format is the one whose index was read and checked: left to itself, Bun guesses
       // from the contents, and would read a zip with a tarball in front of it as that tarball.
       // A tar.gz is still "tar" here; Bun takes off the gzip layer of either kind.
-      await new Bun.Archive(file, { format: kind === "zip" ? "zip" : "tar" }).extract(staging);
+      await new Bun.Archive(file, { format: kind === "zip" ? "zip" : "tar" }).extract(work);
     } catch (err) {
       throw extractFailure(err, name);
     }
@@ -984,10 +982,10 @@ async function extractOpened(
     // One folder at the top: hand that over, under its own name. Decided before the check,
     // which must then judge links against that folder: `app/up -> ..` stays inside the
     // staging folder but would lead out of `app` once it is moved into place.
-    const top = await readdir(staging);
-    const single = top.length === 1 ? join(staging, top[0]!) : null;
+    const top = await readdir(work);
+    const single = top.length === 1 ? join(work, top[0]!) : null;
     const singleIsDir = single ? (await lstat(single)).isDirectory() : false;
-    const source = single && singleIsDir ? single : staging;
+    const source = single && singleIsDir ? single : work;
     const finalName = single && singleIsDir ? top[0]! : archiveStem(name);
 
     ctx.step("Checking the extracted files");
@@ -1001,50 +999,80 @@ async function extractOpened(
     }
     // The commit point: a cancel that came before stops the job here, with nothing published;
     // from here on a cancel is refused, so the job never ends "cancelled" with its folder in
-    // place. Whatever fails below leaves the files in the staging folder, which is removed.
+    // place. Whatever fails below leaves the files in the workspace, which is cleared.
     ctx.commit();
 
     ctx.step("Moving into place");
-    if (source === staging) await openUpStaging(staging, made);
     const target = await publishDir(source, destDir, finalName, { log: line => ctx.log(line) });
-    // Published: whatever the staging name holds from here on is not to be removed whole.
-    // When only its folder was moved out it should be empty, and rmdir removes nothing else;
-    // when that fails (something was put in it, or it was swapped for something else), it is
-    // left where it is rather than taken away with everything in it.
-    stagingOurs = false;
-    if (source !== staging && !(await rmdir(staging).then(() => true, () => false))) {
-      ctx.log(`Left ${basename(staging)} in place: it is no longer the empty folder this extracted into`);
-    }
+    published = true;
     ctx.log(`Extracted ${plural(result.files, "file", "files")} and ${plural(result.dirs, "folder", "folders")} into ${basename(target)}`);
     return target;
   } finally {
-    // Before publishing, on failure or cancel: removed with everything in it, but only while
-    // the name still holds the folder made above. Should something have replaced that folder
-    // meanwhile, the replacement is not ours, and is left.
-    if (stagingOurs) {
-      const now = await lstat(staging).catch(() => null);
-      if (made && now?.isDirectory() && sameFile(made, now)) await rm(staging, { recursive: true, force: true }).catch(() => {});
-      else if (now) ctx.log(`Left ${basename(staging)} in place: it is no longer the folder this extracted into`);
-    }
+    await ws.dispose(published, line => ctx.log(line));
   }
 }
 
+/** The staging folder, held open from the moment it is made until the job is done with it. */
+interface Workspace {
+  /** The path to work under: the held folder itself, whatever its name in destDir now holds. */
+  path: string;
+  /** Clear out what is left in the folder, then remove it if its name still holds it. */
+  dispose(published: boolean, log: (line: string) => void): Promise<void>;
+}
+
 /**
- * Give the staging folder the mode a new folder gets, before it is published as the result.
- * Through a handle on the folder itself, which must still be the one made: a chmod by name
- * would follow whatever link had been put at that name since.
+ * Open the staging folder just made, and give the path to work under.
+ *
+ * On Linux that path is /proc/self/fd/<n>, which reaches the open folder itself: everything
+ * done under it (extract, check, publish, clear) happens in that one folder even if another
+ * writer in destDir renames it away and puts something else at its name. Elsewhere the path
+ * is the name, and a clear-out first checks the name still holds the folder.
+ *
+ * The folder opened must be the one made: owned by this process, shut to everyone else, and
+ * empty. Another user cannot make such a folder, so a swap between the mkdir and the open is
+ * refused here, and that folder is left alone.
  */
-async function openUpStaging(staging: string, made: Stats | null): Promise<void> {
+async function pinWorkspace(staging: string): Promise<Workspace> {
   const handle = await open(staging, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW).catch(() => null);
+  const refused = new JobError(`Could not set up a private folder to extract into (${basename(staging)} is left in place)`);
+  if (!handle) throw refused;
+  let path: string;
+  let made: Stats;
   try {
-    const now = handle ? await handle.stat() : null;
-    if (!handle || !made || !now || !sameFile(made, now)) {
-      throw new JobError(`${basename(staging)} was replaced before its files could be moved into place; nothing was kept`);
-    }
-    await handle.chmod(0o777 & ~process.umask());
-  } finally {
-    await handle?.close().catch(() => {});
+    made = await handle.stat();
+    const euid = process.geteuid?.();
+    if ((euid !== undefined && made.uid !== euid) || (made.mode & 0o777) !== 0o700) throw refused;
+    const pinned = `/proc/self/fd/${handle.fd}`;
+    path = await stat(pinned).then(s => sameFile(made, s), () => false) ? pinned : staging;
+    if ((await readdir(path)).length > 0) throw refused;
+  } catch (err) {
+    await handle.close().catch(() => {});
+    throw err;
   }
+  const isPinned = path !== staging;
+  const stillOurs = async () => sameFile(made, await lstat(staging).catch(() => null));
+  return {
+    path,
+    async dispose(published, log) {
+      try {
+        const out = join(path, "out");
+        // Before publishing (failure or cancel) everything extracted goes; after, `out` is
+        // either gone (it was the folder published) or the empty folder its one folder left.
+        if (!published) {
+          if (isPinned || await stillOurs()) await rm(out, { recursive: true, force: true }).catch(() => {});
+        } else {
+          await rmdir(out).catch((err: NodeJS.ErrnoException) => { if (err.code !== "ENOENT") log(`Left ${basename(staging)} in place: something was put in it`); });
+        }
+        // The folder itself goes by name, with rmdir, which takes nothing but an empty folder:
+        // should another have been put at the name in the instant since the check, it is
+        // removed only if empty, and anything in it is untouched.
+        if (await stillOurs()) await rmdir(staging).catch(() => log(`Left ${basename(staging)} in place: it is not empty`));
+        else if (await lstat(staging).then(() => true, () => false)) log(`Left ${basename(staging)} in place: it is no longer the folder this extracted into`);
+      } finally {
+        await handle.close().catch(() => {});
+      }
+    },
+  };
 }
 
 // ─── Compress ────────────────────────────────────────────────────────────────────

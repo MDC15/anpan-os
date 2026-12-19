@@ -404,10 +404,10 @@ describe("extract against a changing disk", () => {
   });
 });
 
-describe("after publishing, the staging name is not ours", () => {
+describe("the staging name taken over by someone else", () => {
   /**
-   * A reporter that, once the result is in place, puts a folder of someone else's at the name
-   * the staging folder had: renamed away or removed, that name is free for anything to take.
+   * A reporter that, once the result is in place, moves the staging folder away and puts a
+   * folder of someone else's at its name, as a writer in the same folder could.
    */
   function reoccupying(): { reporter: typeof ctx; occupied: () => string } {
     let staging = "";
@@ -421,6 +421,7 @@ describe("after publishing, the staging name is not ours", () => {
         log: (s: string) => {
           lines.push(s);
           if (s.startsWith("Extracted ")) {
+            renameSync(staging, `${staging}-moved`);
             mkdirSync(staging);
             writeFileSync(join(staging, "keep.txt"), "someone else's");
           }
@@ -442,6 +443,50 @@ describe("after publishing, the staging name is not ours", () => {
     const { reporter, occupied } = reoccupying();
     expect(await extractArchive(reporter, path, dest)).toBe(join(dest, "app"));
     expect(readFileSync(join(occupied(), "keep.txt"), "utf8")).toBe("someone else's");
+  });
+
+  test("swapped while it is checked, then cancelled: the work is cleared where it really is, the newcomer untouched", async () => {
+    const path = await put("many.zip", makeZip([{ name: "a.txt", data: "a" }, { name: "b.txt", data: "b" }]));
+    let staging = "";
+    const reporter = {
+      ...ctx,
+      step: (s: string) => {
+        lines.push(s);
+        if (s === "Checking the extracted files") {
+          staging = join(dest, readdirSync(dest).find(n => n.startsWith(".anpan-extract-"))!);
+          renameSync(staging, `${staging}-moved`);
+          mkdirSync(join(staging, "out"), { recursive: true });
+          writeFileSync(join(staging, "out", "keep.txt"), "someone else's");
+        }
+      },
+      commit: () => { throw new JobError("Cancelled"); },
+    };
+    await expect(extractArchive(reporter, path, dest)).rejects.toThrow("Cancelled");
+    expect(readFileSync(join(staging, "out", "keep.txt"), "utf8")).toBe("someone else's");
+    expect(existsSync(join(dest, "many"))).toBe(false);
+    // Linux reaches the moved folder through its open handle, and clears what was extracted.
+    if (process.platform === "linux") expect(readdirSync(`${staging}-moved`)).toEqual([]);
+  });
+
+  test("swapped while it is checked, then published: the result is what was extracted", async () => {
+    if (process.platform !== "linux") return;   // the held folder is reached through /proc
+    const path = await put("many.zip", makeZip([{ name: "a.txt", data: "a" }, { name: "b.txt", data: "b" }]));
+    let staging = "";
+    const reporter = {
+      ...ctx,
+      step: (s: string) => {
+        lines.push(s);
+        if (s === "Checking the extracted files") {
+          staging = join(dest, readdirSync(dest).find(n => n.startsWith(".anpan-extract-"))!);
+          renameSync(staging, `${staging}-moved`);
+          mkdirSync(join(staging, "out"), { recursive: true });
+          writeFileSync(join(staging, "out", "planted.txt"), "not from the archive");
+        }
+      },
+    };
+    expect(await extractArchive(reporter, path, dest)).toBe(join(dest, "many"));
+    expect(readdirSync(join(dest, "many")).sort()).toEqual(["a.txt", "b.txt"]);
+    expect(readFileSync(join(staging, "out", "planted.txt"), "utf8")).toBe("not from the archive");
   });
 
   test("an archive holding one folder, its staging folder no longer empty, leaves it in place", async () => {
