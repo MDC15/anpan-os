@@ -259,10 +259,48 @@ describe("holdFiles: a write of a stack's files outside any job", () => {
     if (!bulk.ok) throw new Error("not started");
     await Bun.sleep(20);
     expect(ran).toEqual([]);
+    // It took the stack before waiting, so the wait cannot be prolonged by a new write, and
+    // a delete (which waits only for backups and restores) cannot run before the backup.
+    const write = manager.holdFiles("y");
+    expect(write.ok).toBe(false);
+    if (!write.ok) expect(write.busyWith.id).toBe(bulk.job.id);
+    const deleteKinds = new Set(["backup", "restore"] as const);
+    const action = manager.hold("y", deleteKinds);
+    expect(action.ok).toBe(false);
+    if (!action.ok) expect(action.busyWith.id).toBe(bulk.job.id);
     held.release();
     await settled(manager, bulk.job.id);
     expect(claimed).toEqual([true, true]);
     expect(ran).toEqual(["y", "z"]);
+    // Given back once its work there ended.
+    const after = manager.holdFiles("y");
+    expect(after.ok).toBe(true);
+    if (after.ok) after.release();
+  });
+
+  test("a job cancelled while withStack waits for a write gives the stack back and never runs fn", async () => {
+    const manager = new JobManager();
+    const held = manager.holdFiles("u");
+    if (!held.ok) throw new Error("not held");
+    let ran = false;
+    let waiting = false;
+    const bulk = manager.start({ kind: "backup", title: "Back up u" }, async ctx => {
+      waiting = true;
+      await ctx.withStack("u", async () => { ran = true; });
+    });
+    if (!bulk.ok) throw new Error("not started");
+    while (!waiting) await Bun.sleep(2);
+    await Bun.sleep(5);
+    expect(manager.activeFor("u")?.id).toBe(bulk.job.id);
+    expect(manager.cancel(bulk.job.id)).toBe(true);
+    held.release();
+    const done = await settled(manager, bulk.job.id);
+    expect(done.status).toBe("cancelled");
+    expect(ran).toBe(false);
+    expect(manager.activeFor("u")).toBeNull();
+    const after = manager.hold("u", "all");
+    expect(after.ok).toBe(true);
+    if (after.ok) after.release();
   });
 
   test("withStack still skips a stack a quick action other than a write holds", async () => {

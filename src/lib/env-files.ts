@@ -84,8 +84,8 @@ export async function readEnvFile(dir: string, name: string): Promise<string | n
  * owns the stack folder, for the same reason: created by root as root's, the user whose
  * folder it is could not read it from their own shell.
  *
- * The temporary file is created, written, given its mode and owner all through one open
- * handle (fchmod, fchown), never by its path. Whoever can write to the stack folder can
+ * The temporary file is created, given its owner and mode, and written all through one open
+ * handle (fchown, fchmod), never by its path. Whoever can write to the stack folder can
  * swap the temporary entry for a link once it exists; a chmod or chown by path would then
  * change the link's target, any file on the host, with root's rights. The rename that
  * follows can still move such a link into place, which grants nothing: that writer could
@@ -117,10 +117,14 @@ export async function writeEnvFile(dir: string, name: string, content: string): 
     // handle is on a file this call made. O_NOFOLLOW says the same for systems that would
     // otherwise follow a dangling link with O_EXCL.
     handle = await open(tmp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, NEW_FILE_MODE);
-    await handle.writeFile(content, "utf8");
+    // Owner, then mode, then contents. Still 0600 when its group changes, the file is never
+    // open to a group it was not meant for, as it would be given the old mode first; and
+    // the contents go in only once both are final. chown before chmod also because a chown
+    // may clear mode bits.
+    await giveOwner(handle, owner, name, current !== null);
     // The mode given to open is masked by the umask; this sets it exactly.
     await handle.chmod(current ? current.mode & 0o777 : NEW_FILE_MODE);
-    await giveOwner(handle, owner, name, current !== null);
+    await handle.writeFile(content, "utf8");
     await handle.close();
     handle = undefined;
     await rename(tmp, target);

@@ -15,6 +15,12 @@ function debounce<T extends unknown[]>(fn: (...args: T) => void, ms: number) {
 
 const SHOW_HIDDEN_KEY = "anpan.files.showHidden";
 
+/**
+ * The first load of Files while it runs (see `initialize`), with the folder last asked
+ * for that it has yet to show. Held here, not in the store: nothing renders from it.
+ */
+let firstLoad: { requested?: string } | null = null;
+
 /** Persisted dotfile preference. Defaults to hiding them, as every file manager does. */
 function readShowHidden(): boolean {
   try {
@@ -317,11 +323,23 @@ export const useFileStore = create<FileState>((set, get) => ({
     // opened before. Passed in rather than navigated to after this returns: the first load
     // below ends later, and its own navigation would land last and replace it.
     if (get().initialized) {
-      if (startPath) void get().navigateTo(startPath);
+      if (!startPath) return;
+      // Asked for again while that first load still runs: going there now would be undone
+      // by it, so it is told instead, and goes there in place of (or after) its own choice.
+      if (firstLoad) firstLoad.requested = startPath;
+      else void get().navigateTo(startPath);
       return;
     }
     set({ initialized: true });
 
+    const load: { requested?: string } = { requested: startPath };
+    firstLoad = load;
+    /** The folder asked for and not yet shown, if any; taking it marks it shown. */
+    const takeRequested = (): string | undefined => {
+      const path = load.requested;
+      load.requested = undefined;
+      return path;
+    };
     const store = get();
 
     api.api.files.home.get()
@@ -330,7 +348,8 @@ export const useFileStore = create<FileState>((set, get) => ({
         set({ homePath });
 
         await store.loadFileBrowserConfig();
-        if (startPath) return get().navigateTo(startPath);
+        const asked = takeRequested();
+        if (asked) return get().navigateTo(asked);
         const cfg = get().fileBrowserConfig;
 
         // Validate configured paths before navigating: attempt to list the
@@ -350,7 +369,13 @@ export const useFileStore = create<FileState>((set, get) => ({
         }
         return get().navigateTo(homePath);
       })
-      .catch(() => get().navigateTo(startPath ?? "/"));
+      .catch(() => get().navigateTo(takeRequested() ?? "/"))
+      .finally(() => {
+        if (firstLoad === load) firstLoad = null;
+        // Asked for once this load had chosen where to go: shown after it, so it lands last.
+        const late = takeRequested();
+        if (late) void get().navigateTo(late);
+      });
 
     void get().loadShares();
     void get().checkSambaSetup();

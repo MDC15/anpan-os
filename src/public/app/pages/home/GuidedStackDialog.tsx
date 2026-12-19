@@ -176,6 +176,12 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
   const [yamlContent,          setYamlContent]          = useState(startYaml);
   const [envContent,           setEnvContent]           = useState("");
   const [envTouched,           setEnvTouched]           = useState(false);
+  // Whether `.env` is known: read, or found missing. Editing a stack, it is not until the
+  // read answers, and while it is not there is no editor for it and a deploy leaves the
+  // file alone: shown empty, it would be saved empty over the real one.
+  const [envLoaded,            setEnvLoaded]            = useState(mode !== "edit");
+  // Why `.env` could not be read, when it could not.
+  const [envLoadError,         setEnvLoadError]         = useState("");
   // Env files other than .env. `extraEnv` holds those loaded or edited here, `touched`
   // marking the ones a deploy must write; `serverEnvFiles` those known to exist on the
   // server (listed, or read); `addedEnv` those added with "New file".
@@ -298,6 +304,30 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
     }
   }, [mode, stack]);
 
+  /**
+   * Read the stack's `.env` (edit mode). A 404 is a stack with no `.env` yet, offered empty;
+   * any other failure is kept, so the tab shows it with a retry instead of an editor.
+   */
+  const loadDotEnv = useCallback(async () => {
+    if (mode !== "edit" || !stack) return;
+    setEnvLoadError("");
+    try {
+      const { data, error: err } = await api.api.compose.stacks({ name: stack.name }).envfile.get();
+      const content = (data as { content?: string } | null)?.content;
+      // Widened: the route's own type does not list the 404 it sets for a missing file.
+      const status: number | undefined = err?.status;
+      if (content !== undefined || status === 404) {
+        if (content !== undefined) setEnvContent(content);
+        setEnvLoaded(true);
+        return;
+      }
+      setEnvLoadError((err?.value as { error?: string } | null)?.error ?? `Could not read ${DEFAULT_ENV_FILE}`);
+    } catch {
+      // The request or its body failed (network, a reply that is not JSON).
+      setEnvLoadError(`Could not read ${DEFAULT_ENV_FILE}`);
+    }
+  }, [mode, stack]);
+
   // Edit mode: load existing YAML + env file on mount. Not after this dialog's own install:
   // the draft it holds is the point, and loading would replace it.
   useEffect(() => {
@@ -323,9 +353,7 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
           formsBaseRef.current = loaded;
         } catch { /* ignore parse errors on load */ }
 
-        const envRes  = await api.api.compose.stacks({ name: stack.name }).envfile.get();
-        const envData = envRes.data as { content?: string } | null;
-        if (envData?.content !== undefined) setEnvContent(envData.content);
+        await loadDotEnv();
 
         // The other env files are only listed here; each is read when it is first opened.
         await loadEnvList();
@@ -338,7 +366,7 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
         setLoading(false);
       }
     })();
-  }, [mode, stack, loadEnvList]);
+  }, [mode, stack, loadEnvList, loadDotEnv]);
 
   // ── Env files ─────────────────────────────────────────────────────────────
 
@@ -413,12 +441,20 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
     return () => { cancelled = true; };
   }, [mode, stack, selectedEnv, extraEnv, extraEnvErrors, addedEnv]);
 
-  /** Read the selected file again after a failure: clearing the error is what starts it. */
-  const retryEnvRead = () => setExtraEnvErrors(prev => without(prev, selectedEnv));
+  /**
+   * Read the selected file again after a failure. For a file other than .env, clearing the
+   * error is what starts it.
+   */
+  const retryEnvRead = () => {
+    if (selectedEnv === DEFAULT_ENV_FILE) void loadDotEnv();
+    else setExtraEnvErrors(prev => without(prev, selectedEnv));
+  };
 
   /** An edit in the Env Files tab, to whichever file is selected. */
   const handleEnvChange = (v: string) => {
     if (selectedEnv === DEFAULT_ENV_FILE) {
+      // No editor is shown for an unread .env; this only makes sure.
+      if (!envLoaded) return;
       setEnvContent(v);
       setEnvTouched(true);
     } else {
@@ -444,7 +480,7 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
 
   /** What the selected file's editor shows: null until a file of the stack being edited is read. */
   const selectedEnvValue = selectedEnv === DEFAULT_ENV_FILE
-    ? envContent
+    ? (envLoaded ? envContent : null)
     : extraEnv[selectedEnv]?.content ?? (mode === "edit" ? null : "");
 
   // ── Sync helpers ──────────────────────────────────────────────────────────
@@ -685,8 +721,9 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
       const sentDraft = draftOf(yaml);
       const { data, error: err } = await api.api.compose.stacks({ name: target! }).file.put({
         content: yaml,
-        // Omitted keeps the stack's current .env on the server.
-        env:     envTouched ? envContent : undefined,
+        // Omitted keeps the stack's current .env on the server, as it must when it was
+        // never read here.
+        env:     envTouched && envLoaded ? envContent : undefined,
         envFiles,
         meta:    appMeta(),
       });
@@ -889,7 +926,7 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
                 selected={selectedEnv}
                 onSelect={setPickedEnv}
                 value={selectedEnvValue}
-                error={selectedEnv === DEFAULT_ENV_FILE ? undefined : extraEnvErrors[selectedEnv]}
+                error={selectedEnv === DEFAULT_ENV_FILE ? envLoadError || undefined : extraEnvErrors[selectedEnv]}
                 onRetry={retryEnvRead}
                 listError={envListError || undefined}
                 onRetryList={() => void loadEnvList()}
