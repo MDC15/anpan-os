@@ -208,6 +208,42 @@ async function deleteRefusal(path: string): Promise<string | null> {
   return null;
 }
 
+/**
+ * The Files bookmarks as stored; a malformed value reads as none. A read that fails throws:
+ * the list is saved whole, so answering "none" would let the next save erase it.
+ */
+async function storedBookmarks(): Promise<{ name: string; path: string }[]> {
+  const raw = await SettingsStore.get("files_bookmarks");
+  try {
+    const parsed: unknown = JSON.parse(raw ?? "[]");
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is { name: string; path: string } =>
+        typeof item?.name === "string" && typeof item?.path === "string",
+    );
+  } catch {
+    return [];
+  }
+}
+
+async function saveBookmarks(bookmarks: { name: string; path: string }[]) {
+  await SettingsStore.set("files_bookmarks", JSON.stringify(bookmarks));
+  return { bookmarks };
+}
+
+const bookmarkBody = t.Object({ name: t.String({ minLength: 1 }), path: t.String({ minLength: 1 }) });
+/** For a rename: any stored path, an empty one included, so that such a row can be mended. */
+const storedBookmarkBody = t.Object({ name: t.String({ minLength: 1 }), path: t.String() });
+
+/** The Files settings saves, one after another. */
+let configSaves: Promise<unknown> = Promise.resolve();
+
+function inConfigTurn<T>(job: () => Promise<T>): Promise<T> {
+  const result = configSaves.then(job, job);
+  configSaves = result;
+  return result;
+}
+
 function forbidden()   { return Response.json({ error: "Access denied" },     { status: 403 }); }
 function notFound()    { return Response.json({ error: "Not found" },          { status: 404 }); }
 function tooLarge()    { return Response.json({ error: "File too large" },     { status: 413 }); }
@@ -1408,25 +1444,12 @@ export function filesPlugin(jwtSecret: string) {
 
     // GET /api/files/config — returns file browser configuration
     .get("/config", async () => {
-      const [startPath, persistRaw, lastPath, bookmarksRaw] = await Promise.all([
+      const [startPath, persistRaw, lastPath, bookmarks] = await Promise.all([
         SettingsStore.get("files_start_path"),
         SettingsStore.get("files_persist_last_path"),
         SettingsStore.get("files_last_path"),
-        SettingsStore.get("files_bookmarks"),
+        storedBookmarks(),
       ]);
-
-      let bookmarks: { name: string; path: string }[] = [];
-      try {
-        const parsed: unknown = JSON.parse(bookmarksRaw ?? "[]");
-        if (Array.isArray(parsed)) {
-          bookmarks = parsed.filter(
-            (item): item is { name: string; path: string } =>
-              typeof item?.name === "string" && typeof item?.path === "string",
-          );
-        }
-      } catch {
-        bookmarks = [];
-      }
 
       return {
         startPath:       startPath       ?? "",
@@ -1437,35 +1460,44 @@ export function filesPlugin(jwtSecret: string) {
     })
 
     // PATCH /api/files/config — update file browser configuration (all fields optional)
-    .patch("/config", async ({ body, set: s }) => {
-      const tasks: Promise<void>[] = [];
-
-      if (body.startPath !== undefined) {
-        // Empty string resets to default — only validate non-empty paths.
-        if (body.startPath !== "") {
-          try { guardPath(body.startPath); } catch { s.status = 400; return { error: "startPath is outside the allowed root" }; }
-        }
-        tasks.push(SettingsStore.set("files_start_path", body.startPath));
+    // Saves run one at a time: what the bookmark check read is then still what is stored
+    // when the list is written, so an overlapping save cannot put a removed entry back.
+    .patch("/config", ({ body, set: s }) => inConfigTurn(async () => {
+      // Everything is checked before anything is written: a refused save changes nothing.
+      // Empty string resets a path to default — only validate non-empty ones.
+      for (const key of ["startPath", "lastPath"] as const) {
+        const path = body[key];
+        if (!path) continue;
+        try { guardPath(path); } catch { s.status = 400; return { error: `${key} is outside the allowed root` }; }
       }
+      if (body.bookmarks !== undefined) {
+        // Only a path not already stored is checked. The list is saved whole, so checking the
+        // stored ones too would refuse every change, the removal of a bad one included, once
+        // two of them no longer resolve (files.root narrowed, a folder gone). Keeping one
+        // grants nothing: opening it goes through the path guard like any other path.
+        const refused = body.bookmarks.filter((bm) => {
+          try { guardPath(bm.path); return false; } catch { return true; }
+        });
+        // The stored list is read only when it can make a difference, so a list of allowed
+        // paths can still replace one that cannot be read.
+        if (refused.length > 0) {
+          const stored = new Set((await storedBookmarks()).map(b => b.path));
+          const bad = refused.find(bm => !stored.has(bm.path));
+          if (bad) { s.status = 400; return { error: `Bookmark path "${bad.path}" is outside the allowed root` }; }
+        }
+      }
+
+      const tasks: Promise<void>[] = [];
+      if (body.startPath !== undefined) tasks.push(SettingsStore.set("files_start_path", body.startPath));
       if (body.persistLastPath !== undefined) {
         tasks.push(SettingsStore.set("files_persist_last_path", body.persistLastPath ? "1" : "0"));
       }
-      if (body.lastPath !== undefined) {
-        if (body.lastPath !== "") {
-          try { guardPath(body.lastPath); } catch { s.status = 400; return { error: "lastPath is outside the allowed root" }; }
-        }
-        tasks.push(SettingsStore.set("files_last_path", body.lastPath));
-      }
-      if (body.bookmarks !== undefined) {
-        for (const bm of body.bookmarks) {
-          try { guardPath(bm.path); } catch { s.status = 400; return { error: `Bookmark path "${bm.path}" is outside the allowed root` }; }
-        }
-        tasks.push(SettingsStore.set("files_bookmarks", JSON.stringify(body.bookmarks)));
-      }
+      if (body.lastPath !== undefined) tasks.push(SettingsStore.set("files_last_path", body.lastPath));
+      if (body.bookmarks !== undefined) tasks.push(SettingsStore.set("files_bookmarks", JSON.stringify(body.bookmarks)));
 
       await Promise.all(tasks);
       return { ok: true };
-    }, {
+    }), {
       body: t.Object({
         startPath:       t.Optional(t.String()),
         persistLastPath: t.Optional(t.Boolean()),
@@ -1475,5 +1507,26 @@ export function filesPlugin(jwtSecret: string) {
           path: t.String(),
         }))),
       }),
-    });
+    })
+
+    // One bookmark at a time, applied to the list as stored: a browser holding an older
+    // list (another tab has changed it, or an answer was lost) then undoes nothing. Each
+    // answers with the list as it now is.
+    .post("/config/bookmarks", ({ body, set: s }) => inConfigTurn(async () => {
+      const stored = await storedBookmarks();
+      if (stored.some(b => b.path === body.path)) return { bookmarks: stored };
+      try { guardPath(body.path); } catch { s.status = 400; return { error: `Bookmark path "${body.path}" is outside the allowed root` }; }
+      return saveBookmarks([...stored, { name: body.name, path: body.path }]);
+    }), { body: bookmarkBody })
+
+    // Rename. One that is gone by now stays gone.
+    .patch("/config/bookmarks", ({ body }) => inConfigTurn(async () => {
+      const stored = await storedBookmarks();
+      return saveBookmarks(stored.map(b => b.path === body.path ? { ...b, name: body.name } : b));
+    }), { body: storedBookmarkBody })
+
+    .delete("/config/bookmarks", ({ query }) => inConfigTurn(async () => {
+      const stored = await storedBookmarks();
+      return saveBookmarks(stored.filter(b => b.path !== query.path));
+    }), { query: t.Object({ path: t.String() }) });
 }
