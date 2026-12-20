@@ -99,3 +99,22 @@ test("bookmarks that cannot be read fail the read instead of reading as none", a
   expect(data).toBeNull();
 });
 
+test("a refused save writes none of its settings", async () => {
+  const inside  = join(root, "inside3");
+  const outside = join(root, "outside3");
+  mkdirSync(inside, { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  await SettingsStore.set("files_bookmarks", "[]");
+  const before = await SettingsStore.get("files_start_path");
+  const spy = spyOn(config, "filesRoot", "get").mockReturnValue(inside);
+  restoreRoot = () => spy.mockRestore();
+
+  const files = createTestClient().api.files as unknown as {
+    config: { patch: (b: unknown, o: unknown) => Promise<{ status: number }> };
+  };
+  const { status } = await files.config.patch(
+    { startPath: inside, bookmarks: [{ name: "out", path: outside }] }, { headers: { cookie } });
+  expect(status).toBe(400);
+  expect(await SettingsStore.get("files_start_path")).toBe(before);
+});
+

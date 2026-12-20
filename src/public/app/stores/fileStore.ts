@@ -58,7 +58,8 @@ let wantedPath: string | null = null;
 let configRequest: Promise<void> | null = null;
 
 /**
- * Settings saves run one at a time. `confirmedConfig` is what the server last had and
+ * Settings saves and reads take turns, one at a time: a read cannot then answer with less
+ * than a save already made, and replace it. `confirmedConfig` is what the server last had and
  * `pendingChanges` the saves not yet answered, oldest first; the settings on screen are
  * the one with the others applied. Each save is worked out from the confirmed settings
  * when its turn comes, so a refused one just drops out: it is not carried along by a later
@@ -66,7 +67,17 @@ let configRequest: Promise<void> | null = null;
  */
 let confirmedConfig: FileBrowserConfig;
 const pendingChanges: ConfigChange[] = [];
-let saveQueue: Promise<unknown> = Promise.resolve();
+let configQueue: Promise<unknown> = Promise.resolve();
+
+/** Run `job`, which must not reject, after the settings reads and saves ahead of it. */
+function inTurn<T>(job: () => Promise<T>): Promise<T> {
+  const result = configQueue.then(job);
+  configQueue = result;
+  return result;
+}
+
+/** The read of the home folder on its way, if any (see `loadHomePath`). */
+let homeRequest: Promise<void> | null = null;
 
 /**
  * Listings still running, counted by folder. `loadingDir` stays on while the wanted (or
@@ -127,6 +138,9 @@ interface FileState {
   navError:     string;
   navHistory:   NavHistory;
   homePath:     string;
+  /** Whether `homePath` has been read; until then it is only the "/" it starts as. */
+  homeLoaded:   boolean;
+  loadHomePath: () => Promise<void>;
 
   // ── Preview ───────────────────────────────────────────────────────────────
   drawerEntry:  FileEntry | null;
@@ -423,6 +437,20 @@ export const useFileStore = create<FileState>((set, get) => ({
   navError:     "",
   navHistory:   { stack: [], idx: -1 },
   homePath:     "/",
+  homeLoaded:   false,
+
+  loadHomePath: () => {
+    homeRequest ??= (async () => {
+      try {
+        const { data } = await api.api.files.home.get();
+        const path = (data as { path?: string } | null)?.path;
+        if (path) set({ homePath: path, homeLoaded: true });
+      } finally {
+        homeRequest = null;
+      }
+    })();
+    return homeRequest;
+  },
 
   drawerEntry:  null,
   fileContent:  "",
@@ -505,10 +533,9 @@ export const useFileStore = create<FileState>((set, get) => ({
     const startedAt = listings.mark();
     const userMoved = () => !listings.current(startedAt);
 
-    api.api.files.home.get()
-      .then(async ({ data }) => {
-        const homePath = (data as { path: string })?.path ?? "/";
-        set({ homePath });
+    store.loadHomePath()
+      .then(async () => {
+        const { homePath } = get();
 
         await store.loadFileBrowserConfig();
         const asked = takeRequested();
@@ -630,32 +657,27 @@ export const useFileStore = create<FileState>((set, get) => ({
     }
   },
 
-  navigateTo: async (path) => {
-    const trimmed = normalizePath(path.trim());
-    // Overtaken, it is not where the user is: kept out of the history and the last path.
-    if (await get().loadDirContent(trimmed, { navigation: true }) !== "shown") return;
-    set((state) => {
-      const { stack, idx } = state.navHistory;
-      if (stack[idx] === trimmed) return state;
-      const newStack = [...stack.slice(0, idx + 1), trimmed];
-      return { navHistory: { stack: newStack, idx: newStack.length - 1 } };
-    });
-    get().updateLastPath(trimmed);
-  },
+  navigateTo: async (path) => { await openFolder(path); },
 
   goHome: async () => {
-    // Before the settings have loaded the start path is not known yet. Wait for them (the first load's own request, if it
-    // is still running); if they cannot be read, Home is the home folder.
-    if (!get().configLoaded) {
-      // Home takes the navigation before it waits: the first load then leaves the folder
-      // to it, and a folder opened while it waits wins over it.
-      listings.navigate();
-      const mine = listings.mark();
-      await get().loadFileBrowserConfig();
+    // Home takes the navigation before it waits for anything: the first load then leaves
+    // the folder to it, and a folder opened while it waits wins over it.
+    listings.navigate();
+    let mine = listings.mark();
+    // Before the settings have loaded the start path is not known yet. The first load's own
+    // request is waited on if it is still running.
+    if (!get().configLoaded) await get().loadFileBrowserConfig();
+    const startPath = get().fileBrowserConfig.startPath.trim();
+    if (startPath) {
       if (!listings.current(mine)) return;
+      // A start path that is gone, or no longer allowed, leaves Home at the home folder.
+      if (await openFolder(startPath) !== "failed") return;
+      useToastStore.getState().push(`Configured start path "${startPath}" is inaccessible — returning to home`, "error");
+      mine = listings.mark();
     }
-    const { fileBrowserConfig, homePath } = get();
-    return get().navigateTo(homeFolder(fileBrowserConfig.startPath, homePath));
+    if (!get().homeLoaded) await get().loadHomePath().catch(() => {});
+    if (!listings.current(mine)) return;
+    return get().navigateTo(get().homePath);
   },
 
   goBack: () => {
@@ -1027,18 +1049,19 @@ export const useFileStore = create<FileState>((set, get) => ({
   loadFileBrowserConfig: () => {
     // Asked for again while a read is on its way (Home pressed during the first load), the
     // same read is waited on rather than a second one sent.
-    configRequest ??= (async () => {
+    configRequest ??= inTurn(async () => {
       try {
         const { data } = await (api.api.files as unknown as { config: { get: () => Promise<{ data: unknown }> } }).config.get();
         if (data) {
           const read = data as FileBrowserConfig;
-          if (pendingChanges.length > 0) confirmedConfig = read;
+          // Saves asked for since have yet to be sent: they stay on top of what was read.
+          confirmedConfig = read;
           set({ fileBrowserConfig: withChanges(read, pendingChanges), configLoaded: true });
         }
       } catch { /* ignore */ } finally {
         configRequest = null;
       }
-    })();
+    });
     return configRequest;
   },
 
@@ -1232,14 +1255,36 @@ export const useFileStore = create<FileState>((set, get) => ({
 
 export type { FileState };
 
+/** Open `path`, keeping it in the history and as the last path once it is shown. */
+async function openFolder(path: string): Promise<ListingResult> {
+  const trimmed = normalizePath(path.trim());
+  const { loadDirContent, updateLastPath } = useFileStore.getState();
+  const outcome = await loadDirContent(trimmed, { navigation: true });
+  // Overtaken, it is not where the user is: kept out of the history and the last path.
+  if (outcome !== "shown") return outcome;
+  useFileStore.setState((state) => {
+    const { stack, idx } = state.navHistory;
+    if (stack[idx] === trimmed) return state;
+    const newStack = [...stack.slice(0, idx + 1), trimmed];
+    return { navHistory: { stack: newStack, idx: newStack.length - 1 } };
+  });
+  updateLastPath(trimmed);
+  return outcome;
+}
+
+/** Ask the browser to confirm before a reload or close drops saves not yet answered. */
+if (typeof window !== "undefined") {
+  window.addEventListener("beforeunload", (event) => {
+    if (pendingChanges.length > 0) event.preventDefault();
+  });
+}
+
 /** Show `change` at once, save it after the saves ahead of it, and give why it failed. */
 function commitConfigChange(change: ConfigChange): Promise<string | null> {
   if (pendingChanges.length === 0) confirmedConfig = useFileStore.getState().fileBrowserConfig;
   pendingChanges.push(change);
   useFileStore.setState({ fileBrowserConfig: withChanges(confirmedConfig, pendingChanges) });
-  const result = saveQueue.then(() => sendConfigChange(change));
-  saveQueue = result;
-  return result;
+  return inTurn(() => sendConfigChange(change));
 }
 
 /** Save the oldest pending change. Never rejects, so the queue behind it always runs. */

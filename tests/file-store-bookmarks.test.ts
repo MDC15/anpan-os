@@ -38,6 +38,7 @@ beforeEach(() => {
     const url = new URL(request.url);
     if (url.pathname === "/api/files/list") {
       listed.push(url.searchParams.get("path") ?? "");
+      if (url.searchParams.get("path") === "/srv/gone") return Response.json({ error: "Not found" }, { status: 404 });
       return Response.json([]);
     }
     if (url.pathname === "/api/files/config" && request.method === "PATCH") {
@@ -269,3 +270,53 @@ test("Home pressed during the first load wins over the remembered last folder", 
   expect(store().currentPath).toBe("/srv/start");
   expect(listed).not.toContain("/srv/last");
 });
+
+test("a save made while the settings are being read is not undone by the answer", async () => {
+  const old = { name: "old", path: "/srv/old" };
+  configReply = { bookmarks: [old] };
+  configDelay = 100;
+  withConfig({ bookmarks: [old] });
+
+  const read = store().loadFileBrowserConfig();
+  const add = store().addBookmark("/srv/a");
+  await Bun.sleep(20);
+  // The save waits for the read, so the read cannot answer with a list older than it.
+  expect(saved).toHaveLength(0);
+  await read;
+  expect(await add).toBeNull();
+  const both = [old, { name: "a", path: "/srv/a" }];
+  expect(saved.at(-1)?.bookmarks).toEqual(both);
+  expect(store().fileBrowserConfig.bookmarks).toEqual(both);
+});
+
+test("Home with no start path waits for the home folder to be known", async () => {
+  configReply = {};
+  const fake = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const raw = input instanceof Request ? input.url : String(input);
+    if (raw.includes("/api/files/home")) {
+      await Bun.sleep(100);
+      return Response.json({ path: "/home/u" });
+    }
+    return fake(input, init);
+  }) as unknown as typeof fetch;
+
+  store().initialize();
+  await store().goHome();
+
+  await Bun.sleep(50);
+  expect(store().currentPath).toBe("/home/u");
+  expect(listed).not.toContain("/");
+});
+
+test("Home goes to the home folder when the start path is gone", async () => {
+  useFileStore.setState({ homePath: "/home/u", homeLoaded: true, configLoaded: true });
+  withConfig({ startPath: "/srv/gone" });
+
+  await store().goHome();
+  expect(store().currentPath).toBe("/home/u");
+  expect(useToastStore.getState().toasts.map(toast => toast.message)).toContain(
+    'Configured start path "/srv/gone" is inaccessible — returning to home',
+  );
+});
+

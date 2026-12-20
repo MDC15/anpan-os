@@ -226,6 +226,15 @@ async function storedBookmarks(): Promise<{ name: string; path: string }[]> {
   }
 }
 
+/** The Files settings saves, one after another. */
+let configSaves: Promise<unknown> = Promise.resolve();
+
+function inConfigTurn<T>(job: () => Promise<T>): Promise<T> {
+  const result = configSaves.then(job, job);
+  configSaves = result;
+  return result;
+}
+
 function forbidden()   { return Response.json({ error: "Access denied" },     { status: 403 }); }
 function notFound()    { return Response.json({ error: "Not found" },          { status: 404 }); }
 function tooLarge()    { return Response.json({ error: "File too large" },     { status: 413 }); }
@@ -1442,24 +1451,15 @@ export function filesPlugin(jwtSecret: string) {
     })
 
     // PATCH /api/files/config — update file browser configuration (all fields optional)
-    .patch("/config", async ({ body, set: s }) => {
-      const tasks: Promise<void>[] = [];
-
-      if (body.startPath !== undefined) {
-        // Empty string resets to default — only validate non-empty paths.
-        if (body.startPath !== "") {
-          try { guardPath(body.startPath); } catch { s.status = 400; return { error: "startPath is outside the allowed root" }; }
-        }
-        tasks.push(SettingsStore.set("files_start_path", body.startPath));
-      }
-      if (body.persistLastPath !== undefined) {
-        tasks.push(SettingsStore.set("files_persist_last_path", body.persistLastPath ? "1" : "0"));
-      }
-      if (body.lastPath !== undefined) {
-        if (body.lastPath !== "") {
-          try { guardPath(body.lastPath); } catch { s.status = 400; return { error: "lastPath is outside the allowed root" }; }
-        }
-        tasks.push(SettingsStore.set("files_last_path", body.lastPath));
+    // Saves run one at a time: what the bookmark check read is then still what is stored
+    // when the list is written, so an overlapping save cannot put a removed entry back.
+    .patch("/config", ({ body, set: s }) => inConfigTurn(async () => {
+      // Everything is checked before anything is written: a refused save changes nothing.
+      // Empty string resets a path to default — only validate non-empty ones.
+      for (const key of ["startPath", "lastPath"] as const) {
+        const path = body[key];
+        if (!path) continue;
+        try { guardPath(path); } catch { s.status = 400; return { error: `${key} is outside the allowed root` }; }
       }
       if (body.bookmarks !== undefined) {
         // Only a path not already stored is checked. The list is saved whole, so checking the
@@ -1471,12 +1471,19 @@ export function filesPlugin(jwtSecret: string) {
           if (stored.has(bm.path)) continue;
           try { guardPath(bm.path); } catch { s.status = 400; return { error: `Bookmark path "${bm.path}" is outside the allowed root` }; }
         }
-        tasks.push(SettingsStore.set("files_bookmarks", JSON.stringify(body.bookmarks)));
       }
+
+      const tasks: Promise<void>[] = [];
+      if (body.startPath !== undefined) tasks.push(SettingsStore.set("files_start_path", body.startPath));
+      if (body.persistLastPath !== undefined) {
+        tasks.push(SettingsStore.set("files_persist_last_path", body.persistLastPath ? "1" : "0"));
+      }
+      if (body.lastPath !== undefined) tasks.push(SettingsStore.set("files_last_path", body.lastPath));
+      if (body.bookmarks !== undefined) tasks.push(SettingsStore.set("files_bookmarks", JSON.stringify(body.bookmarks)));
 
       await Promise.all(tasks);
       return { ok: true };
-    }, {
+    }), {
       body: t.Object({
         startPath:       t.Optional(t.String()),
         persistLastPath: t.Optional(t.Boolean()),
