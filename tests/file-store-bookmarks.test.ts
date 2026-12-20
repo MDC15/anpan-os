@@ -12,6 +12,9 @@ import type { FileBrowserConfig } from "../src/public/app/pages/files/types";
 
 /** Every folder listed, in order. */
 const listed: string[] = [];
+/** The bookmarks as the server holds them, and every change asked of it, in order. */
+let stored: FileBrowserConfig["bookmarks"] = [];
+const ops: string[] = [];
 /** The body of every settings save, in order. */
 const saved: Partial<FileBrowserConfig>[] = [];
 /** When set, a settings save is refused with this message, as the server does a bad path. */
@@ -27,6 +30,8 @@ const realFetch = globalThis.fetch;
 beforeEach(() => {
   listed.length = 0;
   saved.length = 0;
+  stored = [];
+  ops.length = 0;
   refuseSave = null;
   savePlan.length = 0;
   configReply = null;
@@ -40,6 +45,19 @@ beforeEach(() => {
       listed.push(url.searchParams.get("path") ?? "");
       if (url.searchParams.get("path") === "/srv/gone") return Response.json({ error: "Not found" }, { status: 404 });
       return Response.json([]);
+    }
+    if (url.pathname === "/api/files/config/bookmarks") {
+      const body = request.method === "DELETE" ? null : await request.json() as { name: string; path: string };
+      const path = body?.path ?? url.searchParams.get("path") ?? "";
+      ops.push(`${request.method} ${path}`);
+      const plan = savePlan.shift();
+      if (plan) await Bun.sleep(plan.delay);
+      const refusal = plan ? plan.refuse : refuseSave;
+      if (refusal) return Response.json({ error: refusal }, { status: 400 });
+      if (request.method === "DELETE") stored = stored.filter(b => b.path !== path);
+      else if (request.method === "PATCH") stored = stored.map(b => b.path === path ? { ...b, name: body!.name } : b);
+      else if (!stored.some(b => b.path === path)) stored = [...stored, body!];
+      return Response.json({ bookmarks: stored });
     }
     if (url.pathname === "/api/files/config" && request.method === "PATCH") {
       saved.push(await request.json() as Partial<FileBrowserConfig>);
@@ -66,6 +84,7 @@ const store = () => useFileStore.getState();
 
 /** Set the loaded settings, as if read from the server. */
 function withConfig(patch: Partial<FileBrowserConfig>) {
+  if (patch.bookmarks) stored = patch.bookmarks;
   useFileStore.setState({ fileBrowserConfig: { ...store().fileBrowserConfig, ...patch } });
 }
 
@@ -106,8 +125,8 @@ test("a bookmark is added under its folder name, or the name given, and only onc
     { name: "/",      path: "/" },
   ]);
   // The repeat changed nothing, so nothing was saved for it.
-  expect(saved).toHaveLength(3);
-  expect(saved.at(-1)?.bookmarks).toEqual(store().fileBrowserConfig.bookmarks);
+  expect(ops).toHaveLength(3);
+  expect(stored).toEqual(store().fileBrowserConfig.bookmarks);
   expect(bookmarkLabel("/a/b/")).toBe("b");
 });
 
@@ -116,11 +135,12 @@ test("a bookmark is removed and saved, leaving the others", async () => {
 
   await store().removeBookmark("/srv/a");
   expect(store().fileBrowserConfig.bookmarks).toEqual([{ name: "b", path: "/srv/b" }]);
-  expect(saved).toEqual([{ bookmarks: [{ name: "b", path: "/srv/b" }] }]);
+  expect(ops).toEqual(["DELETE /srv/a"]);
+  expect(stored).toEqual([{ name: "b", path: "/srv/b" }]);
 
   // One that is not there saves nothing.
   await store().removeBookmark("/srv/missing");
-  expect(saved).toHaveLength(1);
+  expect(ops).toHaveLength(1);
 });
 
 test("a bookmark is renamed; a blank or unchanged name saves nothing", async () => {
@@ -128,11 +148,11 @@ test("a bookmark is renamed; a blank or unchanged name saves nothing", async () 
 
   await store().renameBookmark("/srv/a", "   ");
   await store().renameBookmark("/srv/a", "a");
-  expect(saved).toHaveLength(0);
+  expect(ops).toHaveLength(0);
 
   await store().renameBookmark("/srv/a", " Archive ");
   expect(store().fileBrowserConfig.bookmarks).toEqual([{ name: "Archive", path: "/srv/a" }]);
-  expect(saved).toEqual([{ bookmarks: [{ name: "Archive", path: "/srv/a" }] }]);
+  expect(stored).toEqual([{ name: "Archive", path: "/srv/a" }]);
 });
 
 test("a save the server refuses is undone and reported", async () => {
@@ -176,7 +196,7 @@ test("a refused bookmark save is not carried along by a later one", async () => 
   expect(store().fileBrowserConfig.bookmarks.map(b => b.path)).toEqual(["/srv/a", "/srv/b"]);
   expect(await first).toContain("denied");
   expect(await second).toBeNull();
-  expect(saved.at(-1)?.bookmarks).toEqual([{ name: "b", path: "/srv/b" }]);
+  expect(stored).toEqual([{ name: "b", path: "/srv/b" }]);
   expect(store().fileBrowserConfig.bookmarks).toEqual([{ name: "b", path: "/srv/b" }]);
 });
 
@@ -190,7 +210,7 @@ test("a failed removal is not saved by a rename made while it was on its way", a
   expect(await removal).toContain("denied");
   expect(await rename).toBeNull();
   const kept = [a, { name: "B", path: "/srv/b" }];
-  expect(saved.at(-1)?.bookmarks).toEqual(kept);
+  expect(stored).toEqual(kept);
   expect(store().fileBrowserConfig.bookmarks).toEqual(kept);
 });
 
@@ -281,11 +301,11 @@ test("a save made while the settings are being read is not undone by the answer"
   const add = store().addBookmark("/srv/a");
   await Bun.sleep(20);
   // The save waits for the read, so the read cannot answer with a list older than it.
-  expect(saved).toHaveLength(0);
+  expect(ops).toHaveLength(0);
   await read;
   expect(await add).toBeNull();
   const both = [old, { name: "a", path: "/srv/a" }];
-  expect(saved.at(-1)?.bookmarks).toEqual(both);
+  expect(stored).toEqual(both);
   expect(store().fileBrowserConfig.bookmarks).toEqual(both);
 });
 
@@ -315,8 +335,23 @@ test("Home goes to the home folder when the start path is gone", async () => {
 
   await store().goHome();
   expect(store().currentPath).toBe("/home/u");
+  // Recovered from, so the "Cannot open path" dialog is not left up.
+  expect(store().navError).toBe("");
   expect(useToastStore.getState().toasts.map(toast => toast.message)).toContain(
     'Configured start path "/srv/gone" is inaccessible — returning to home',
   );
+});
+
+test("a change made here keeps what another tab changed meanwhile", async () => {
+  const a = { name: "a", path: "/srv/a" };
+  withConfig({ bookmarks: [a] });
+  // Another tab has added one since this one read the list.
+  const other = { name: "other", path: "/srv/other" };
+  stored = [a, other];
+
+  expect(await store().addBookmark("/srv/b")).toBeNull();
+  const all = [a, other, { name: "b", path: "/srv/b" }];
+  expect(stored).toEqual(all);
+  expect(store().fileBrowserConfig.bookmarks).toEqual(all);
 });
 

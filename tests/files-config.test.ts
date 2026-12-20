@@ -118,3 +118,56 @@ test("a refused save writes none of its settings", async () => {
   expect(await SettingsStore.get("files_start_path")).toBe(before);
 });
 
+type Answer = Promise<{ data: unknown; error: { value: unknown } | null; status: number }>;
+function bookmarkApi() {
+  return (createTestClient().api.files as unknown as { config: {
+    patch: (b: unknown, o: unknown) => Answer;
+    bookmarks: {
+      post:   (b: Bookmark, o: unknown) => Answer;
+      patch:  (b: Bookmark, o: unknown) => Answer;
+      delete: (b: undefined, o: unknown) => Answer;
+    };
+  } }).config;
+}
+
+test("one bookmark is added, renamed and removed, leaving the rest of the stored list", async () => {
+  const inside  = join(root, "inside4");
+  const outside = join(root, "outside4");
+  mkdirSync(join(inside, "new"), { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  // One that no longer resolves must not stand in the way.
+  const gone  = { name: "gone", path: outside };
+  const added = { name: "new", path: join(inside, "new") };
+  await SettingsStore.set("files_bookmarks", JSON.stringify([gone]));
+  const spy = spyOn(config, "filesRoot", "get").mockReturnValue(inside);
+  restoreRoot = () => spy.mockRestore();
+  const api = bookmarkApi();
+  const auth = { headers: { cookie } };
+
+  expect((await api.bookmarks.post(added, auth)).data).toEqual({ bookmarks: [gone, added] });
+  const refused = await api.bookmarks.post({ name: "x", path: join(outside, "x") }, auth);
+  expect(refused.status).toBe(400);
+  expect(errMsg(refused.error?.value)).toContain("outside the allowed root");
+
+  await api.bookmarks.patch({ ...added, name: "New" }, auth);
+  expect(await stored()).toEqual([gone, { ...added, name: "New" }]);
+  await api.bookmarks.delete(undefined, { ...auth, query: { path: gone.path } });
+  expect(await stored()).toEqual([{ ...added, name: "New" }]);
+});
+
+test("a list of allowed paths replaces one that cannot be read", async () => {
+  await SettingsStore.set("files_bookmarks", "[]");
+  const real = SettingsStore.get.bind(SettingsStore);
+  const spy = spyOn(SettingsStore, "get").mockImplementation(async (key: string) => {
+    if (key === "files_bookmarks") throw new Error("database is locked");
+    return real(key);
+  });
+  restoreRoot = () => spy.mockRestore();
+
+  const list = [{ name: "root", path: root }];
+  const { status } = await bookmarkApi().patch({ bookmarks: list }, { headers: { cookie } });
+  expect(status).toBe(200);
+  spy.mockRestore();
+  expect(await stored()).toEqual(list);
+});
+

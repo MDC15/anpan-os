@@ -226,6 +226,13 @@ async function storedBookmarks(): Promise<{ name: string; path: string }[]> {
   }
 }
 
+async function saveBookmarks(bookmarks: { name: string; path: string }[]) {
+  await SettingsStore.set("files_bookmarks", JSON.stringify(bookmarks));
+  return { bookmarks };
+}
+
+const bookmarkBody = t.Object({ name: t.String({ minLength: 1 }), path: t.String({ minLength: 1 }) });
+
 /** The Files settings saves, one after another. */
 let configSaves: Promise<unknown> = Promise.resolve();
 
@@ -1466,10 +1473,15 @@ export function filesPlugin(jwtSecret: string) {
         // stored ones too would refuse every change, the removal of a bad one included, once
         // two of them no longer resolve (files.root narrowed, a folder gone). Keeping one
         // grants nothing: opening it goes through the path guard like any other path.
-        const stored = new Set((await storedBookmarks()).map(b => b.path));
-        for (const bm of body.bookmarks) {
-          if (stored.has(bm.path)) continue;
-          try { guardPath(bm.path); } catch { s.status = 400; return { error: `Bookmark path "${bm.path}" is outside the allowed root` }; }
+        const refused = body.bookmarks.filter((bm) => {
+          try { guardPath(bm.path); return false; } catch { return true; }
+        });
+        // The stored list is read only when it can make a difference, so a list of allowed
+        // paths can still replace one that cannot be read.
+        if (refused.length > 0) {
+          const stored = new Set((await storedBookmarks()).map(b => b.path));
+          const bad = refused.find(bm => !stored.has(bm.path));
+          if (bad) { s.status = 400; return { error: `Bookmark path "${bad.path}" is outside the allowed root` }; }
         }
       }
 
@@ -1493,5 +1505,26 @@ export function filesPlugin(jwtSecret: string) {
           path: t.String(),
         }))),
       }),
-    });
+    })
+
+    // One bookmark at a time, applied to the list as stored: a browser holding an older
+    // list (another tab has changed it, or an answer was lost) then undoes nothing. Each
+    // answers with the list as it now is.
+    .post("/config/bookmarks", ({ body, set: s }) => inConfigTurn(async () => {
+      const stored = await storedBookmarks();
+      if (stored.some(b => b.path === body.path)) return { bookmarks: stored };
+      try { guardPath(body.path); } catch { s.status = 400; return { error: `Bookmark path "${body.path}" is outside the allowed root` }; }
+      return saveBookmarks([...stored, { name: body.name, path: body.path }]);
+    }), { body: bookmarkBody })
+
+    // Rename. One that is gone by now stays gone.
+    .patch("/config/bookmarks", ({ body }) => inConfigTurn(async () => {
+      const stored = await storedBookmarks();
+      return saveBookmarks(stored.map(b => b.path === body.path ? { ...b, name: body.name } : b));
+    }), { body: bookmarkBody })
+
+    .delete("/config/bookmarks", ({ query }) => inConfigTurn(async () => {
+      const stored = await storedBookmarks();
+      return saveBookmarks(stored.filter(b => b.path !== query.path));
+    }), { query: t.Object({ path: t.String({ minLength: 1 }) }) });
 }
