@@ -13,6 +13,7 @@ import { createApp } from "../src/app";
 import { TEST_JWT, loginAs } from "./helpers";
 import { DEFAULT_ENV_FILE, envFileRefs, isEnvFileName, sortEnvFiles } from "../src/constants/env-file";
 import { EnvFileError, listEnvFiles, readEnvFile, writeEnvFile } from "../src/lib/env-files";
+import { writeEnvFileAsOwner } from "../src/lib/file-worker/as-owner";
 import { stackDir } from "../src/lib/stack-ops";
 import { config } from "../src/config";
 import { commands } from "../src/lib/commands";
@@ -223,6 +224,18 @@ describe("writing", () => {
     expect(await Bun.file(path).text()).toBe("OLD=1\n");
   });
 
+  test("saves of one file at once are taken one at a time, so it ends as one whole value", async () => {
+    const path = join(dir, "busy.env");
+    await writeFile(path, "OLD=1\n");
+    const values = Array.from({ length: 12 }, (_, i) => `V${i}=${"x".repeat((i * 37) % 200)}\n`);
+    await Promise.all(values.map(v => writeEnvFileAsOwner(dir, "busy.env", v)));
+    expect(values).toContain(await Bun.file(path).text());
+    // A new file too: one creates it, the rest write it in place after.
+    const fresh = join(dir, "fresh.env");
+    await Promise.all(values.map(v => writeEnvFileAsOwner(dir, "fresh.env", v)));
+    expect(values).toContain(await Bun.file(fresh).text());
+  });
+
   test("a new file that cannot be written is removed again", async () => {
     const spy = spyOn(fileHandleProto, "write").mockImplementation(async function () {
       throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
@@ -395,6 +408,63 @@ describe("routes", () => {
       letWrite();
       for (const spy of spies) spy.mockRestore();
     }
+  });
+
+  test("a redeploy whose env write fails midway still puts that file back as it was", async () => {
+    await writeFile(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
+    await writeFile(join(dir, "oidc.env"), "OLD=1\n");
+    // The write lands, then fails, and so does its own attempt to undo itself: what a worker
+    // killed midway leaves. Later truncates (the rollback's) work.
+    const realTruncate = fileHandleProto.truncate;
+    let calls = 0;
+    const spies = [
+      spyOn(fileHandleProto, "truncate").mockImplementation(async function (this: FileHandle, len?: number) {
+        if (calls++ < 2) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+        return realTruncate.call(this, len);
+      }),
+      spyOn(commands, "isAvailable").mockResolvedValue(true),
+      spyOn(processRunner, "capture").mockResolvedValue({ code: 1, stdout: "", stderr: "rejected" }),
+    ];
+    try {
+      const deploy = await call("PUT", `${base}/file`, {
+        content: "services:\n  web:\n    image: nginx\n", envFiles: { "oidc.env": "DEPLOY=a much longer value\n" },
+      });
+      expect(deploy.status).toBe(202);
+      const id = (deploy.body.job as { id: string }).id;
+      for (let i = 0; i < 400 && jobs.get(id)?.job.status === "running"; i++) await Bun.sleep(5);
+      expect(jobs.get(id)?.job.status).toBe("failed");
+      expect(calls).toBeGreaterThan(2);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    expect(await Bun.file(join(dir, "oidc.env")).text()).toBe("OLD=1\n");
+  });
+
+  test("a redeploy whose env write is refused leaves that name out of its rollback", async () => {
+    await writeFile(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
+    // Readable, so the redeploy takes its snapshot; refused when written, before a byte goes in.
+    await link(outside, join(dir, "linked.env"));
+    const spies = [
+      spyOn(commands, "isAvailable").mockResolvedValue(true),
+      spyOn(processRunner, "capture").mockResolvedValue({ code: 1, stdout: "", stderr: "rejected" }),
+    ];
+    let log: string[];
+    try {
+      const deploy = await call("PUT", `${base}/file`, {
+        content: "services:\n  web:\n    image: nginx\n", envFiles: { "linked.env": "PWNED=1\n" },
+      });
+      const id = (deploy.body.job as { id: string }).id;
+      for (let i = 0; i < 400 && jobs.get(id)?.job.status === "running"; i++) await Bun.sleep(5);
+      expect(jobs.get(id)?.job.status).toBe("failed");
+      expect(jobs.get(id)?.job.error).toMatch(/other hard links/);
+      log = jobs.get(id)?.log ?? [];
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    // The rollback put back the compose file only; it did not try the refused env file again.
+    expect(log.some(line => line.includes("linked.env") && line.startsWith("Restored"))).toBe(false);
+    expect(log.some(line => line.startsWith("Could not put back"))).toBe(false);
+    expect(await Bun.file(outside).text()).toBe("SECRET=outside\n");
   });
 
   test("PUT into a stack with no folder is 404, and makes no folder", async () => {

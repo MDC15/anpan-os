@@ -82,10 +82,14 @@ async function perform(request: WorkerRequest, reporter: WorkerReporter): Promis
       return extractArchive(reporter, request.archive, request.destDir, request.limits, request.root);
     case "compress":
       return compressToZip(reporter, request.sources, request.destDir, request.limits, request.root);
+    // The server may have gone (or given up) while the identity was checked; an env file
+    // change it can no longer hear about is not started. One under way is not interrupted.
     case "write-env":
+      reporter.throwIfCancelled();
       await writeEnvFile(request.dir, request.name, request.content);
       return null;
     case "remove-env":
+      reporter.throwIfCancelled();
       await removeEnvFile(request.dir, request.name);
       return null;
   }

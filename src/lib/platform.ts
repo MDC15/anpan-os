@@ -74,6 +74,12 @@ export const EXTRA_BIN_DIRS: string[] = IS_MACOS
     ]
   : ["/usr/sbin", "/sbin", "/usr/local/sbin", "/usr/local/bin"];
 
+/**
+ * The only folders a tool that runs as root on another user's behalf (setpriv, id) is looked
+ * up in, and the PATH a file worker is given: system folders that only root can change.
+ */
+export const SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
+
 // ─── Filesystem layout ───────────────────────────────────────────────────────
 
 /**

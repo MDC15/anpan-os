@@ -1,5 +1,5 @@
 import { test, expect, describe, beforeEach, afterEach } from "bun:test";
-import { chmodSync, chownSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, existsSync, realpathSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_ARCHIVE_LIMITS, listZip } from "../src/lib/archives";
@@ -8,7 +8,7 @@ import { JobError } from "../src/lib/jobs";
 import { currentIdentity, identityProblem, lookupIdentity } from "../src/lib/file-worker/identity";
 import { fileWorkerPolicy, launchCommand, runInWorker, workerCommand, workerTimings } from "../src/lib/file-worker/client";
 import {
-  compressAsOwner, extractAsOwner, holdFolder, onlyOwnerCanChange, removeEnvFileAsOwner, writeEnvFileAsOwner, type ArchiveJob,
+  compressAsOwner, extractAsOwner, holdFolder, removeEnvFileAsOwner, trustedPathTo, writeEnvFileAsOwner, type ArchiveJob,
 } from "../src/lib/file-worker/as-owner";
 import { MAX_LINE_BYTES, parseHello, parseWorkerMessage, readLines, type Identity, type WorkerRequest } from "../src/lib/file-worker/protocol";
 import { makeZip } from "./archive-fixtures";
@@ -77,6 +77,34 @@ describe("protocol", () => {
     expect(parseWorkerMessage('{"type":"error","kind":"root","message":"no"}')).toBeNull();
     expect(parseWorkerMessage('{"type":"result","path":7}')).toBeNull();
     expect(parseWorkerMessage("🔧 Run mode: binary")).toBeNull();
+  });
+
+  /** A stream that hands over exactly these chunks. */
+  const chunks = (...parts: string[]) => new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const part of parts) controller.enqueue(new TextEncoder().encode(part));
+      controller.close();
+    },
+  });
+
+  test("a finished line over the limit is refused too, not only an unfinished one", async () => {
+    const seen: string[] = [];
+    await expect(readLines(chunks("x".repeat(MAX_LINE_BYTES), "xxxxxxxxxx\nok\n"), line => seen.push(line))).rejects.toThrow("longer than");
+    expect(seen).toEqual([]);
+    // Exactly at the limit is fine.
+    await readLines(chunks("x".repeat(MAX_LINE_BYTES - 1), "x\n"), line => seen.push(line));
+    expect(seen.map(l => l.length)).toEqual([MAX_LINE_BYTES]);
+  });
+
+  test("the limit counts bytes: a line of three-byte characters is cut at a third as many", async () => {
+    const third = Math.floor(MAX_LINE_BYTES / 3);
+    await expect(readLines(chunks("€".repeat(third + 1)), () => {})).rejects.toThrow("longer than");
+    const seen: string[] = [];
+    // Split mid-character across chunks, and still decoded whole.
+    await readLines(chunks("a€", "€b\n").pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) { for (const byte of chunk) controller.enqueue(Uint8Array.of(byte)); },
+    })), line => seen.push(line));
+    expect(seen).toEqual(["a€€b"]);
   });
 
   test("a line longer than the protocol allows ends the read", async () => {
@@ -148,7 +176,7 @@ describe("holding a folder", () => {
 
   test("a folder of root's is worked in only where no one else can change it or a folder above", async () => {
     // As root sees it, with this user standing in for root.
-    const check = async (dir: string) => onlyOwnerCanChange(dir, statSync(dir), me.uid);
+    const check = async (dir: string) => (await trustedPathTo(dir, statSync(dir), me.uid)) !== null;
     // tmpdir is root's and sticky; above it, root's. Only a run with an unusual TMPDIR
     // has anything else above, and then this proves nothing either way.
     if (!(await check(root))) return;
@@ -166,7 +194,27 @@ describe("holding a folder", () => {
     const held = statSync(dest);
     renameSync(dest, `${dest}-moved`);
     mkdirSync(dest);
-    expect(await onlyOwnerCanChange(dest, held, me.uid)).toBe(false);
+    expect(await trustedPathTo(dest, held, me.uid)).toBeNull();
+  });
+
+  test("the path worked through is the canonical one checked, never a link someone could replace", async () => {
+    const real = realpathSync(root);
+    if ((await trustedPathTo(root, statSync(root), me.uid)) === null) return;   // see above
+    chmodSync(dest, 0o755);
+    const alias = join(root, "alias");
+    symlinkSync(dest, alias);
+    expect(await trustedPathTo(alias, statSync(alias), me.uid)).toBe(join(real, "dest"));
+  });
+
+  test("a folder with an ACL is not trusted, whatever its mode bits say", async () => {
+    if ((await trustedPathTo(root, statSync(root), me.uid)) === null) return;   // see above
+    chmodSync(dest, 0o755);
+    const setfacl = Bun.which("setfacl");
+    if (!setfacl || process.platform !== "linux") return;
+    // A named entry with no write bit: the mode stays 0755, the ACL is there all the same.
+    if (Bun.spawnSync([setfacl, "-m", "u:65534:r-x", dest]).exitCode !== 0) return;   // a filesystem without ACLs
+    expect(statSync(dest).mode & 0o777).toBe(0o755);
+    expect(await trustedPathTo(dest, statSync(dest), me.uid)).toBeNull();
   });
 });
 
@@ -191,6 +239,20 @@ describe("env files through the worker", () => {
     expect(readFileSync(outside, "utf8")).toBe("SECRET=1\n");
     // A bad name is refused before any worker starts.
     await expect(writeEnvFileAsOwner(dest, "../x.env", "X=1\n")).rejects.toMatchObject({ status: 422 });
+  });
+
+  test("a worker whose server is gone before the change starts leaves the file alone", async () => {
+    const { argv, cwd } = workerCommand();
+    const proc = Bun.spawn(argv, { cwd, env: { PATH: process.env.PATH ?? "" }, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+    const hello = { as: me, drop: false, request: { op: "write-env", dir: dest, name: ".env", content: "A=1\n" } };
+    proc.stdin.write(`${JSON.stringify(hello)}\n`);
+    // The end of its input, as when the server exits or gives up: read while the worker
+    // still checks its identity, and taken as a cancel.
+    proc.stdin.end();
+    const out = await new Response(proc.stdout).text();
+    await proc.exited;
+    expect(out).toContain('"message":"Cancelled"');
+    expect(existsSync(join(dest, ".env"))).toBe(false);
   });
 
   test("a worker that overruns its time is killed, and the call fails", async () => {

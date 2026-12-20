@@ -161,20 +161,41 @@ export function encodeLine(message: WorkerHello | ParentMessage | WorkerMessage)
 
 /**
  * Calls `onLine` for each line of `stream`, without its newline. A line longer than
- * {@link MAX_LINE_BYTES} ends the read with an error rather than being buffered whole.
+ * {@link MAX_LINE_BYTES}, finished or not, ends the read with an error rather than being
+ * buffered whole or delivered.
+ *
+ * Lines are found and measured in bytes, before decoding: a newline byte never occurs
+ * inside a multibyte UTF-8 character, and a length in UTF-16 units would let a line of
+ * three-byte characters run to three times the limit.
  */
 export async function readLines(stream: ReadableStream<Uint8Array>, onLine: (line: string) => void): Promise<void> {
   const decoder = new TextDecoder();
-  let rest = "";
+  const tooLong = () => new Error("A line was longer than the file worker protocol allows");
+  /** The current line's bytes so far, and how many there are. */
+  let parts: Uint8Array[] = [];
+  let size = 0;
+  const add = (piece: Uint8Array) => {
+    if (size + piece.length > MAX_LINE_BYTES) throw tooLong();
+    // Copied: the stream may reuse a chunk's memory for the next one.
+    if (piece.length > 0) parts.push(piece.slice());
+    size += piece.length;
+  };
+  const take = (): string => {
+    const line = new Uint8Array(size);
+    let at = 0;
+    for (const part of parts) { line.set(part, at); at += part.length; }
+    parts = [];
+    size = 0;
+    return decoder.decode(line);
+  };
   for await (const chunk of stream) {
-    rest += decoder.decode(chunk, { stream: true });
-    let nl: number;
-    while ((nl = rest.indexOf("\n")) >= 0) {
-      onLine(rest.slice(0, nl));
-      rest = rest.slice(nl + 1);
+    let start = 0;
+    for (let nl = chunk.indexOf(0x0a); nl >= 0; nl = chunk.indexOf(0x0a, start)) {
+      add(chunk.subarray(start, nl));
+      onLine(take());
+      start = nl + 1;
     }
-    if (rest.length > MAX_LINE_BYTES) throw new Error("A line was longer than the file worker protocol allows");
+    add(chunk.subarray(start));
   }
-  rest += decoder.decode();
-  if (rest !== "") onLine(rest);
+  if (size > 0) onLine(take());
 }

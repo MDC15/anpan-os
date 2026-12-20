@@ -44,10 +44,12 @@ Still done in-process, and kept safe this way:
   folders above it. The archive workspace is pinned the same way. This binds the
   destination at publication too.
 - **macOS** (no such path): an archive job goes ahead only if nobody but root can change the
-  destination or any folder above it (each owned by root and not group/other-writable, or
-  sticky). Otherwise it is refused: "choose a folder a user owns". Only mode bits are read;
-  a macOS ACL granting write to others is not seen. Env files in a root stack folder are
-  written in-process with the link-refusing opens below.
+  destination's canonical path or any folder above it: each owned by root, not
+  group/other-writable unless sticky, and carrying **no ACL at all** (`ls -lde`; an ACL could
+  let another user rename names whatever the mode bits say). The job then works through that
+  canonical path, never the path as given, which may be a link someone else can replace.
+  Otherwise it is refused: "choose a folder a user owns". Env files in a root stack folder
+  are written in-process with the link-refusing opens below.
 
 ## How identity is dropped
 
@@ -58,7 +60,8 @@ Still done in-process, and kept safe this way:
   capability sets. `--groups` with the list from `id -G` rather than `--init-groups` so the
   worker can verify the exact list. `setpriv` ships in util-linux on Debian/Ubuntu/Fedora/
   Arch; on Alpine it is `apk add setpriv`. Missing, a job in another user's folder is
-  refused with that hint (fail closed); `anpan-os --doctor` lists it.
+  refused with that hint (fail closed); `anpan-os --doctor` lists it, looked up on the same
+  system PATH the launcher uses (`/usr/bin:/bin:/usr/sbin:/sbin`).
 - **macOS: in the worker.** No setpriv. The worker starts as root, reads its first line,
   then calls `initgroups(name, gid)` (or `setgroups([gid])` for an unknown uid),
   `setgid(gid)`, `setuid(uid)` before doing anything else. On macOS credentials belong to
@@ -107,7 +110,7 @@ with its 404/422), so routes and the job system are unchanged. Requests: `extrac
 
 The worker runs as a user who may signal or (where ptrace is allowed) tamper with it, so the
 server treats everything it says as untrusted: every message is shape-checked, lines are
-capped at 8 MiB and texts at 4,000 characters, non-protocol stdout lines are only logged,
+capped at 8 MiB (counted in bytes, finished or not) and texts at 4,000 characters, non-protocol stdout lines are only logged,
 and a result path outside the destination folder fails the job. Nothing the worker says
 decides anything beyond the job's log, its commit and its outcome.
 
@@ -135,8 +138,13 @@ Removed, because it existed only since root did the writing everywhere:
   place** through an `O_RDWR|O_NOFOLLOW|O_NONBLOCK|O_NOCTTY` handle on a regular file with
   `nlink == 1` (a second hard link is refused), so owner, mode, ACLs and xattrs stay. The new
   content is written over the old, cut to length and fsynced; if that fails midway the old
-  content is written back. The cost: a concurrent reader could see a half-written file for a
-  moment (the job system already keeps anpan-os's own Compose runs off a stack while its
+  content is written back. Changes to one env file are serialised in the server (a lock
+  keyed by the held folder and the name, held until the worker has exited), so two saves
+  cannot interleave. A deploy records each env file in its rollback set *before* writing it,
+  so a write that fails midway (a worker killed for overrunning its time cannot undo itself)
+  is put back from the deploy's snapshot; only a refusal (`EnvFileError`, decided before a
+  byte is written) is taken out again. The cost: an outside reader could see a half-written
+  file for a moment (the job system keeps anpan-os's own Compose runs off a stack while its
   files are written). The "owner cannot be kept, refuse" path is gone with the rename.
 
 Kept as cheap defence in depth (they also still protect root's own folders):

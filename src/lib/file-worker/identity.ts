@@ -10,8 +10,9 @@
 import { readdir } from "node:fs/promises";
 import type { Identity } from "./protocol";
 
-/** The only PATH system tools are looked up on, and the PATH a worker is given. */
-export const SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
+import { SYSTEM_PATH } from "../platform";
+
+export { SYSTEM_PATH };
 
 /** This process's own identity. */
 export function currentIdentity(): Identity {

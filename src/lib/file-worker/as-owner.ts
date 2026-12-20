@@ -12,7 +12,7 @@
  * opened once and every path below it goes through /proc/self/fd/N, which leads to the
  * folder opened whatever happens to its name or the folders above it since. Elsewhere
  * (macOS) there is no such path, and an archive job goes ahead only when nobody but root
- * can change the folder or any folder above it.
+ * can change the folder or any folder above it, working through its canonical path.
  */
 import { constants, type Stats } from "node:fs";
 import { lstat, open, realpath, stat, type FileHandle } from "node:fs/promises";
@@ -20,11 +20,16 @@ import { basename, dirname, join, resolve } from "node:path";
 import { compressToZip, extractArchive, workspaceOptions, type ArchiveLimits, type ArchiveReporter } from "../archives";
 import { removeEnvFile, writeEnvFile, assertEnvFileName } from "../env-files";
 import { JobError } from "../jobs";
+import { KeyedLock } from "../keyed-lock";
+import { SYSTEM_PATH } from "../platform";
 import { runInWorker, workerIdentityFor, type WorkerHost } from "./client";
 import type { WorkerRequest } from "./protocol";
 
 /** The longest an env file write may take in a worker before it is killed. */
 const ENV_WRITE_TIMEOUT_MS = 30_000;
+
+/** Serialises changes to one env file; see envAsOwner. */
+const envFileLock = new KeyedLock();
 
 /** A folder held open: its stat as opened, and the path to reach it by from now on. */
 export interface HeldFolder {
@@ -62,23 +67,49 @@ export async function holdFolder(dir: string): Promise<HeldFolder> {
 }
 
 /**
- * Whether no one but `trustedUid` (root, outside tests) can change the folder `dir`, held
- * as `held`, or any folder above it: each is owned by root or `trustedUid` and writable by
- * no one else, unless sticky (as /tmp is), where others may add names but not rename or
- * remove what is not theirs. Its name must still lead to the folder held.
- *
- * Only mode bits are read. A macOS ACL that lets others write is not seen; see
- * docs/per-user-worker.md.
+ * Whether any of `paths` carries an access control list. An ACL can let another user add,
+ * rename or remove names in a folder whose mode bits say only root may, so a folder that
+ * has one is not trusted, whatever the entries say: reading them right is more than this
+ * check needs to be safe. On macOS the ACL entries are listed by `ls -le` (the "+" after
+ * the mode is hidden behind "@" when there are extended attributes too); on Linux the "+"
+ * after the mode marks one. Anything unexpected, ls included, counts as an ACL.
  */
-export async function onlyOwnerCanChange(dir: string, held: Stats, trustedUid = 0): Promise<boolean> {
+async function anyAcl(paths: string[]): Promise<boolean> {
+  const ls = Bun.which("ls", { PATH: SYSTEM_PATH });
+  if (!ls) return true;
+  const macos = process.platform === "darwin";
+  const proc = Bun.spawn([ls, macos ? "-ldne" : "-ldn", "--", ...paths], {
+    env: { PATH: SYSTEM_PATH, LC_ALL: "C" }, stdin: "ignore", stdout: "pipe", stderr: "ignore",
+  });
+  const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+  if (code !== 0) return true;
+  const lines = out.split("\n").filter(line => line !== "");
+  if (macos) return lines.some(line => /^\s*\d+: /.test(line));
+  return lines.some(line => /^\S{10}\+/.test(line));
+}
+
+/**
+ * The canonical path of the folder `dir`, held as `held`, when no one but `trustedUid`
+ * (root, outside tests) can change it or any folder above it; null otherwise.
+ *
+ * Each folder from the canonical path up must be owned by root or `trustedUid`, writable by
+ * no one else unless sticky (as /tmp is, where others may add names but not rename or remove
+ * what is not theirs), and carry no ACL (see anyAcl). The canonical path must lead to the
+ * folder held. The caller then works through that path, never `dir` itself: `dir` may be a
+ * link someone else can replace, which no check of where it led a moment ago can stop.
+ */
+export async function trustedPathTo(dir: string, held: Stats, trustedUid = 0): Promise<string | null> {
   const real = await realpath(dir).catch(() => null);
-  if (!real || !sameFile(held, await lstat(real).catch(() => null))) return false;
+  if (!real || !sameFile(held, await lstat(real).catch(() => null))) return null;
+  const chain: string[] = [];
   for (let path = real; ; path = dirname(path)) {
     const info = await lstat(path).catch(() => null);
-    if (!info?.isDirectory() || (info.uid !== 0 && info.uid !== trustedUid)) return false;
-    if ((info.mode & 0o022) !== 0 && (info.mode & 0o1000) === 0) return false;
-    if (path === dirname(path)) return true;
+    if (!info?.isDirectory() || (info.uid !== 0 && info.uid !== trustedUid)) return null;
+    if ((info.mode & 0o022) !== 0 && (info.mode & 0o1000) === 0) return null;
+    chain.push(path);
+    if (path === dirname(path)) break;
   }
+  return (await anyAcl(chain)) ? null : real;
 }
 
 /** An archive job as these functions need it: a JobContext, or a stand-in in tests. */
@@ -120,13 +151,18 @@ async function archiveAsOwner(
       if (path === null || dirname(path) !== resolve(destDir)) throw new JobError("The file worker reported a result outside the destination folder");
       return path;
     }
-    if (!held.pinned && process.geteuid?.() === 0 && !(await onlyOwnerCanChange(destDir, held.stat))) {
-      throw new JobError(
-        "This folder belongs to root, and other users can change it or a folder above it; "
-        + "anpan-os does not extract or compress into it on this system. Choose a folder a user owns.",
-      );
+    let workIn = held.path;
+    if (!held.pinned && process.geteuid?.() === 0) {
+      const trusted = await trustedPathTo(destDir, held.stat);
+      if (!trusted) {
+        throw new JobError(
+          "This folder belongs to root, and other users can change it or a folder above it; "
+          + "anpan-os does not extract or compress into it on this system. Choose a folder a user owns.",
+        );
+      }
+      workIn = trusted;
     }
-    return join(destDir, basename(await here(held.path)));
+    return join(destDir, basename(await here(workIn)));
   } finally {
     await held.close();
   }
@@ -152,16 +188,24 @@ export function compressAsOwner(
  * Run an env file operation in the stack folder `dir`: in a worker as the folder's owner,
  * or in this process, through the held folder, for a folder of root's.
  */
-async function envAsOwner(dir: string, request: WorkerRequest, here: (dir: string) => Promise<void>): Promise<void> {
+async function envAsOwner(
+  dir: string, name: string, request: WorkerRequest, here: (dir: string) => Promise<void>,
+): Promise<void> {
   const held = await holdFolder(dir);
   try {
-    const who = await workerIdentityFor(held.stat);
-    if (who) {
-      await held.close();
-      await runInWorker(who, request, { timeoutMs: ENV_WRITE_TIMEOUT_MS });
-      return;
-    }
-    await here(held.path);
+    // One change to a file at a time, from the open to the last byte, worker included (it
+    // has exited, or been killed, when runInWorker returns). A save writes in place, so two
+    // at once could leave the end of one behind the other, or a run of NULs. Keyed by the
+    // folder held rather than its spelling, so two names for one folder share the lock.
+    await envFileLock.run(`${held.stat.dev}:${held.stat.ino}/${name}`, async () => {
+      const who = await workerIdentityFor(held.stat);
+      if (who) {
+        await held.close();
+        await runInWorker(who, request, { timeoutMs: ENV_WRITE_TIMEOUT_MS });
+        return;
+      }
+      await here(held.path);
+    });
   } finally {
     await held.close();
   }
@@ -171,11 +215,11 @@ async function envAsOwner(dir: string, request: WorkerRequest, here: (dir: strin
 export async function writeEnvFileAsOwner(dir: string, name: string, content: string): Promise<void> {
   // Refused here too, so a bad name never costs a worker.
   assertEnvFileName(name);
-  return envAsOwner(dir, { op: "write-env", dir, name, content }, held => writeEnvFile(held, name, content));
+  return envAsOwner(dir, name, { op: "write-env", dir, name, content }, held => writeEnvFile(held, name, content));
 }
 
 /** {@link removeEnvFile}, done as the stack folder's owner. */
 export async function removeEnvFileAsOwner(dir: string, name: string): Promise<void> {
   assertEnvFileName(name);
-  return envAsOwner(dir, { op: "remove-env", dir, name }, held => removeEnvFile(held, name));
+  return envAsOwner(dir, name, { op: "remove-env", dir, name }, held => removeEnvFile(held, name));
 }

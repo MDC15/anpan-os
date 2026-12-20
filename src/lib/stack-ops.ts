@@ -124,6 +124,26 @@ function asJobError(err: unknown): never {
 }
 
 /**
+ * Write the env file `name` for a deploy, recorded in `wrote` before it is tried.
+ *
+ * A write that fails may still have changed the file: a worker killed for overrunning its
+ * time, say, never gets to put the old content back itself. So the file stays in `wrote`,
+ * and the deploy's rollback puts back what it held before (through the same checks as any
+ * write). Only a refusal is taken out again: an EnvFileError (a link, not a regular file,
+ * another hard link, no permission) is decided before a byte is written, and a rollback
+ * must not then touch what the deploy never changed.
+ */
+async function writeForDeploy(dir: string, name: string, content: string, wrote: string[]): Promise<void> {
+  wrote.push(name);
+  try {
+    await writeEnvFileAsOwner(dir, name, content);
+  } catch (err) {
+    if (err instanceof EnvFileError) wrote.splice(wrote.lastIndexOf(name), 1);
+    asJobError(err);
+  }
+}
+
+/**
  * The compose file must parse and define at least one service, and a top-level `name:`, if
  * present, must be the stack's own.
  *
@@ -400,9 +420,8 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
     const { env, added } = withPlatformDefaults(baseEnv, req.compose, req.name);
 
     let resolved: unknown;
-    // What this deploy wrote, so a failure puts back exactly that.
-    let wroteEnv = false;
-    const wroteExtras: string[] = [];
+    // The env files this deploy wrote, or tried to, so a failure puts back exactly those.
+    const wrote: string[] = [];
     try {
       // Inside the restore boundary: a redeploy whose .env write fails after the compose
       // write must not leave the new, unchecked compose file beside the old .env.
@@ -411,17 +430,14 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
       // it, when its content changed. Unchanged, it is left alone: a .env that is a link
       // keeps working as before, since only a write is refused through one.
       if ((env || (previous && previous.env !== null)) && env !== previous?.env) {
-        await writeEnvFileAsOwner(dir, DEFAULT_ENV_FILE, env).catch(asJobError);
-        wroteEnv = true;
+        await writeForDeploy(dir, DEFAULT_ENV_FILE, env, wrote);
       }
       if (added.length > 0) ctx.log(`Added to .env: ${added.join(", ")}`);
       // Before the check: Compose reads every env_file: while resolving the configuration,
       // and refuses a missing one that is required.
       for (const [name, content] of extras) {
         if (previousExtras.get(name) === content) continue;
-        // Recorded once written: a refused write changed nothing there to put back.
-        await writeEnvFileAsOwner(dir, name, content).catch(asJobError);
-        wroteExtras.push(name);
+        await writeForDeploy(dir, name, content, wrote);
         ctx.log(`Wrote ${name}`);
       }
 
@@ -436,8 +452,8 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
     } catch (err) {
       if (previous) {
         const envBefore = new Map(previousExtras);
-        if (wroteEnv) envBefore.set(DEFAULT_ENV_FILE, previous.env);
-        await restoreFiles(ctx, dir, previous.compose, [...(wroteEnv ? [DEFAULT_ENV_FILE] : []), ...wroteExtras], envBefore);
+        if (wrote.includes(DEFAULT_ENV_FILE)) envBefore.set(DEFAULT_ENV_FILE, previous.env);
+        await restoreFiles(ctx, dir, previous.compose, wrote, envBefore);
       }
       throw err;
     }
