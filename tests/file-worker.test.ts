@@ -205,7 +205,8 @@ describe("archives through the worker", () => {
     expect(readdirSync(join(dest, "photos")).sort()).toEqual(["a.txt", "b.txt"]);
     expect(job.commits).toBe(1);
     expect(job.lines).toContain("step: Reading the archive's index");
-    expect(job.lines.some(l => l.startsWith("Working as "))).toBe(true);
+    // Run as root, the folder is root's own and the work stays in this process, unannounced.
+    expect(job.lines.some(l => l.startsWith("Working as "))).toBe(process.geteuid?.() !== 0);
     expect(readdirSync(dest).sort()).toEqual(["photos", "photos.zip"]);
   });
 
