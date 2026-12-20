@@ -13,3 +13,11 @@ reviews:
         Report security, permission and data-loss problems in full.
         Leave out races that need two admins changing the same item within moments,
         unless they lose data or cross a permission boundary.
+        Also leave out, as decided in earlier reviews:
+        - Path checks that can be raced: a file or symlink swapped for another inside the files
+          root between the guardPath check and the open. That needs another process with write
+          access to the folder, which is outside what this project defends against.
+        - A file replaced by another writer between two requests of one action, such as tags and
+          then artwork saved as two calls, asking for revision or ETag checks.
+        - Embedded pictures beyond the first: node-id3 0.2.9 reads and writes one picture per
+          file, so a back cover is lost on any tag save. A known limit of the library.
