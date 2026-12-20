@@ -13,6 +13,7 @@ import { SambaShareProvider }    from "./samba-provider";
 import { ShareError, type ShareProvider } from "./types";
 
 export * from "./types";
+export * from "./service-state";
 export { AppleShareProvider, SambaShareProvider };
 
 /**

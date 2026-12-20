@@ -2,6 +2,7 @@ import { useState } from "react";
 import Editor from "@monaco-editor/react";
 import { FolderOpen, Loader2, Plus, RotateCw } from "lucide-react";
 import { DEFAULT_ENV_FILE, isEnvFileName } from "../../../../../constants/env-file";
+import { useMonacoTheme } from "../../../stores/themeStore";
 
 /** One file the switcher offers. */
 export interface EnvFileEntry {
@@ -61,6 +62,7 @@ const mono = "font-mono text-gray-400";
  * Save & Deploy, with the compose file, so a refused deploy puts every file back.
  */
 export function EnvFilesTab({ files, selected, onSelect, value, error, onRetry, listError, onRetryList, onChange, onAdd, onOpenFolder }: Props) {
+  const monacoTheme = useMonacoTheme();
   const [adding, setAdding]     = useState(false);
   const [newName, setNewName]   = useState("");
   const [nameError, setNameError] = useState("");
@@ -212,7 +214,7 @@ export function EnvFilesTab({ files, selected, onSelect, value, error, onRetry, 
 
       <div className="flex-1 min-h-0 rounded-lg overflow-hidden border border-gray-700">
         {error ? (
-          <div className="h-full bg-[#1e1e1e] flex flex-col items-center justify-center gap-3 px-6 text-center text-red-400 text-sm">
+          <div className="h-full bg-(--editor-bg) flex flex-col items-center justify-center gap-3 px-6 text-center text-red-400 text-sm">
             <span>{error}</span>
             <button
               type="button"
@@ -223,7 +225,7 @@ export function EnvFilesTab({ files, selected, onSelect, value, error, onRetry, 
             </button>
           </div>
         ) : value === null ? (
-          <div className="h-full bg-[#1e1e1e] flex items-center justify-center text-gray-600 text-sm">
+          <div className="h-full bg-(--editor-bg) flex items-center justify-center text-gray-600 text-sm">
             <Loader2 size={14} className="animate-spin mr-2" /> Loading {selected}…
           </div>
         ) : (
@@ -234,11 +236,11 @@ export function EnvFilesTab({ files, selected, onSelect, value, error, onRetry, 
             key={selected}
             height="100%"
             defaultLanguage="ini"
-            theme="vs-dark"
+            theme={monacoTheme}
             value={value}
             onChange={val => onChange(val ?? "")}
             loading={
-              <div className="h-full bg-[#1e1e1e] flex items-center justify-center text-gray-600 text-sm">
+              <div className="h-full bg-(--editor-bg) flex items-center justify-center text-gray-600 text-sm">
                 Loading editor…
               </div>
             }

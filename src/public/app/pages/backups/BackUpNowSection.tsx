@@ -127,7 +127,7 @@ export function BackUpNowSection({ busy, onStart }: {
                     // would let the first to finish release that wait early.
                     disabled={saving !== null}
                     onClick={() => void setLive(stack, !live)}
-                    className={`relative inline-flex w-9 h-5 shrink-0 rounded-full transition-colors disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 ${live ? "bg-amber-500" : "bg-gray-700"}`}
+                    className={`relative inline-flex w-9 h-5 shrink-0 rounded-full transition-colors disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 ${live ? "bg-switch-on" : "bg-switch-off"}`}
                   >
                     <span className={`inline-block w-3.5 h-3.5 rounded-full bg-white shadow transition-transform mt-[3px] ${live ? "translate-x-[18px]" : "translate-x-[3px]"}`} />
                   </button>
