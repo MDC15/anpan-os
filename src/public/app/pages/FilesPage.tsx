@@ -1,5 +1,5 @@
 import { useRef, useEffect, useState, useMemo } from "react";
-import { homeFolder, useFileStore, visibleEntries }  from "../stores/fileStore";
+import { bookmarkLabel, homeFolder, useFileStore, visibleEntries }  from "../stores/fileStore";
 import { useStacksStore } from "../stores/stacksStore";
 import { useSystemStore } from "../stores/systemStore";
 import { TopBar }        from "./home/TopBar";
@@ -7,7 +7,7 @@ import { ChevronLeft, ChevronRight, FolderUp, House, LayoutGrid, List,
          FolderOpen, FolderInput, Pencil, Download, Archive, PackageOpen, ShieldCheck, Info,
          Trash2, FolderPlus, Upload, Network, Share2, FolderMinus,
          Copy, Scissors, ClipboardPaste, PanelLeft, FolderSearch, RefreshCw,
-         X, Settings2, Eye, EyeOff, AudioLines, Search } from "lucide-react";
+         Bookmark, X, Settings2, Check, Eye, EyeOff, AudioLines, Search } from "lucide-react";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Dialog }        from "../components/Dialog";
 import { SidePanel, useSidePanel } from "../components/SidePanel";
@@ -69,8 +69,8 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
     clipboard, setClipboard, pasteClipboard, calculateFolderSize,
     // Samba
     shares, sambaSetupPresent, setRemoveShareTarget, removeShare,
-    // Config
-    fileBrowserConfig,
+    // Config / bookmarks
+    fileBrowserConfig, addBookmark, removeBookmark,
   } = useFileStore();
 
   const version = useStacksStore(s => s.version);
@@ -85,7 +85,11 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
   const info = useSidePanel("files-panel-open");
   const panelOpen = info.open;
 
-  const [configOpen, setConfigOpen] = useState(false);
+  const [configOpen,          setConfigOpen]          = useState(false);
+  const [showBookmarkPopover, setShowBookmarkPopover] = useState(false);
+  const [bookmarkName,        setBookmarkName]        = useState("");
+
+  const isBookmarked = fileBrowserConfig.bookmarks.some(b => b.path === currentPath);
 
   /** Where Home goes: the configured start path, else the user's home folder. */
   const homeTarget = homeFolder(fileBrowserConfig.startPath, homePath);
@@ -108,7 +112,19 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
     useStacksStore.getState().initialize();
   }, []);
 
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const fileInputRef       = useRef<HTMLInputElement>(null);
+  const bookmarkPopoverRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!showBookmarkPopover) return;
+    const handler = (e: MouseEvent) => {
+      if (bookmarkPopoverRef.current && !bookmarkPopoverRef.current.contains(e.target as Node)) {
+        setShowBookmarkPopover(false);
+      }
+    };
+    document.addEventListener("mousedown", handler);
+    return () => document.removeEventListener("mousedown", handler);
+  }, [showBookmarkPopover]);
 
   const canBack    = navHistory.idx > 0;
   const canForward = navHistory.idx < navHistory.stack.length - 1;
@@ -245,6 +261,64 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
           className="px-3 py-1.5 rounded-lg text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white transition-colors disabled:opacity-50 shrink-0">
           Go
         </button>
+
+        {/* Bookmark toggle + popover: the quick way to bookmark this folder; the list is in the side panel. */}
+        <div className="relative shrink-0">
+          <button
+            onClick={() => {
+              if (isBookmarked) {
+                void removeBookmark(currentPath);
+              } else {
+                setBookmarkName(bookmarkLabel(currentPath));
+                setShowBookmarkPopover(true);
+              }
+            }}
+            title={isBookmarked ? "Remove bookmark" : "Bookmark this path"}
+            aria-label={isBookmarked ? "Remove bookmark" : "Bookmark this path"}
+            className={`p-1.5 rounded-lg transition-colors shrink-0 ${isBookmarked ? "text-amber-400 hover:text-amber-300" : "text-gray-400 hover:text-white hover:bg-gray-800"}`}
+          >
+            <Bookmark size={16} fill={isBookmarked ? "currentColor" : "none"} />
+          </button>
+          {showBookmarkPopover && (
+            <div ref={bookmarkPopoverRef} className="absolute top-full left-0 mt-1 z-50 w-64 bg-gray-800 border border-gray-700 rounded-lg shadow-xl p-3 flex gap-2">
+              <input
+                autoFocus
+                aria-label="Bookmark name"
+                value={bookmarkName}
+                onChange={(e) => setBookmarkName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    void addBookmark(currentPath, bookmarkName);
+                    setShowBookmarkPopover(false);
+                  } else if (e.key === "Escape") {
+                    setShowBookmarkPopover(false);
+                  }
+                }}
+                placeholder="Bookmark name"
+                className="flex-1 bg-gray-700 border border-gray-600 rounded px-2 py-1 text-sm text-white outline-none focus:border-blue-500 transition-colors"
+              />
+              <button
+                onClick={() => {
+                  void addBookmark(currentPath, bookmarkName);
+                  setShowBookmarkPopover(false);
+                }}
+                className="p-1.5 rounded text-green-400 hover:text-green-300 hover:bg-gray-700 transition-colors"
+                title="Add bookmark"
+                aria-label="Add bookmark"
+              >
+                <Check size={14} />
+              </button>
+              <button
+                onClick={() => setShowBookmarkPopover(false)}
+                className="p-1.5 rounded text-gray-400 hover:text-white hover:bg-gray-700 transition-colors"
+                title="Cancel"
+                aria-label="Cancel"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
+        </div>
 
         <span aria-hidden="true" className="text-gray-800 hidden sm:inline">|</span>
 
