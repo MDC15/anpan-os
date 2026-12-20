@@ -8,15 +8,18 @@
  * - refuses a name that is a symbolic link, or anything but a regular file. A link in a
  *   stack folder (planted there by whoever can write to it) would otherwise turn "save this
  *   env file" into "overwrite whatever the link points at" with root's rights;
- * - reads with O_NOFOLLOW, so a link swapped in after a check is still not followed, and
- *   writes to a new file beside the target and renames it over, which replaces the entry
- *   itself and never writes through one.
+ * - opens with O_NOFOLLOW, so a link swapped in after a check is still not followed, and
+ *   writes only into a regular file with no other hard link, or one it created itself.
  *
- * Env files hold secrets, so a save keeps the file's mode and owner, and a new one is 0600,
- * owned by the stack folder's owner.
+ * Env files hold secrets, so a save writes the file in place, keeping its owner, mode and
+ * ACLs, and a new one is 0600, owned by the stack folder's owner.
+ *
+ * Writes and removals in a folder that belongs to another user run in a file worker as that
+ * user (see file-worker/as-owner), so the kernel holds them to that user's rights. These
+ * functions are what the worker, and the server in a folder of root's, run.
  */
 import { constants, type Stats } from "node:fs";
-import { lstat, open, readdir, rename, rm, stat, type FileHandle } from "node:fs/promises";
+import { lstat, open, readdir, rm, stat, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { parse } from "yaml";
 import { COMPOSE_FILE } from "./compose-cmd";
@@ -27,8 +30,8 @@ const NEW_FILE_MODE = 0o600;
 
 /** A refusal with the status a route should answer with. */
 export class EnvFileError extends Error {
-  constructor(message: string, readonly status: 404 | 422) {
-    super(message);
+  constructor(message: string, readonly status: 404 | 422, options?: ErrorOptions) {
+    super(message, options);
     this.name = "EnvFileError";
   }
 }
@@ -76,87 +79,163 @@ export async function readEnvFile(dir: string, name: string): Promise<string | n
 /**
  * Write `content` to the env file `name` in `dir`, which must exist.
  *
- * Written to a temporary file in the same folder and renamed over the target: the rename
- * replaces the directory entry, so a link put there after the check below is replaced, not
- * written through, and a reader never sees half a file. An existing file's mode and owner
- * are carried over; without them a save by root would leave the user's 0600 file owned by
- * root, unreadable to the person who made it. A new file is 0600 and owned by whoever
- * owns the stack folder, for the same reason: created by root as root's, the user whose
- * folder it is could not read it from their own shell.
+ * An existing file is written in place, through a handle opened with O_NOFOLLOW on what
+ * must be a regular file with no other hard link. The file stays the same file, so its
+ * owner, mode, ACLs and other extended attributes all stay as they were; a save used to
+ * write a new file and rename it over, which kept owner and mode by hand and lost the rest.
+ * O_NOFOLLOW refuses a link even one swapped in a moment ago, and a second hard link,
+ * which a link to a file elsewhere would be, is refused: writing through it would change
+ * that other file. The new content is written over the old and the file cut to its length,
+ * then synced; should that fail midway, the old content is put back.
  *
- * The temporary file is created, given its owner and mode, and written all through one open
- * handle (fchown, fchmod), never by its path. Whoever can write to the stack folder can
- * swap the temporary entry for a link once it exists; a chmod or chown by path would then
- * change the link's target, any file on the host, with root's rights. The rename that
- * follows can still move such a link into place, which grants nothing: that writer could
- * have put the link there itself.
+ * A new file is created with O_CREAT|O_EXCL|O_NOFOLLOW, which fails on anything already at
+ * that name, a link included, so the handle is on a file this call made. It is 0600, and
+ * given to the stack folder's owner where this process may do that (see giveOwner).
  *
- * When an existing file's owner cannot be carried over (anpan-os not running as root, and
- * the file someone else's), the save is refused: going ahead would hand the file to
- * anpan-os's user. A new file that cannot be given the folder's owner stays the writer's:
- * nobody's file changes hands, and a writer able to create files there has rights in that
- * folder anyway.
+ * In a folder of another user's this runs in a file worker as that user (see
+ * file-worker/as-owner), so whatever a trick in the folder could make it do, its author
+ * could have done.
  */
 export async function writeEnvFile(dir: string, name: string, content: string): Promise<void> {
   assertEnvFileName(name);
   const target = join(dir, name);
+  const bytes = Buffer.from(content, "utf8");
+  // A name that is created or removed between the two opens below is tried again, a few
+  // times; a folder where that keeps happening is someone's doing, and the save gives up.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const existing = await openExisting(target, name);
+    if (existing) return replaceInPlace(existing, name, bytes);
+    const created = await createNew(dir, target, name);
+    if (created) return fillNew(created, target, bytes);
+  }
+  throw new EnvFileError(`${name} kept changing while it was saved; it was not saved`, 422);
+}
+
+/** Opening flags shared by both ways of writing: no link followed, no FIFO waited on, no tty taken. */
+const SAFE_OPEN = constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_NOCTTY;
+
+/** A refusal for want of permission, saying so in a person's words. */
+function permissionDenied(name: string, err: unknown): EnvFileError {
+  return new EnvFileError(`${name} cannot be written: permission denied`, 422, { cause: err });
+}
+
+/** The existing env file at `target`, opened to read and write, or null when there is none. */
+async function openExisting(target: string, name: string): Promise<FileHandle | null> {
+  // A look first, so a link or a special file is refused without being opened at all.
   const current = await lstat(target).catch((err: unknown) => {
     if (errnoOf(err) === "ENOENT") return null;
     throw err;
   });
-  if (current && !current.isFile()) throw notRegular(name);
-  // A new file's owner comes from the folder. stat, not lstat: `dir` is the stack folder
-  // anpan-os itself resolved, and only its owner's ids are read from it.
-  const owner = current ?? await stat(dir);
-
-  // Starts with a dot and does not end in .env, so a listing never offers it as a file.
-  const tmp = join(dir, `.${name}.${crypto.randomUUID()}.tmp`);
-  let handle: FileHandle | undefined;
+  if (!current) return null;
+  if (!current.isFile()) throw notRegular(name);
   try {
-    // O_CREAT|O_EXCL fails on anything already at that name, a link included, so the
-    // handle is on a file this call made. O_NOFOLLOW says the same for systems that would
-    // otherwise follow a dangling link with O_EXCL.
-    handle = await open(tmp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, NEW_FILE_MODE);
-    // Owner, then mode, then contents. Still 0600 when its group changes, the file is never
-    // open to a group it was not meant for, as it would be given the old mode first; and
-    // the contents go in only once both are final. chown before chmod also because a chown
-    // may clear mode bits.
-    await giveOwner(handle, owner, name, current !== null);
-    // The mode given to open is masked by the umask; this sets it exactly.
-    await handle.chmod(current ? current.mode & 0o777 : NEW_FILE_MODE);
-    await handle.writeFile(content, "utf8");
-    await handle.close();
-    handle = undefined;
-    await rename(tmp, target);
+    return await open(target, constants.O_RDWR | SAFE_OPEN);
   } catch (err) {
-    await handle?.close().catch(() => {});
-    // rm acts on the entry, so a link swapped in for the temporary file is removed, not its target.
-    await rm(tmp, { force: true });
+    const code = errnoOf(err);
+    if (code === "ENOENT") return null;
+    if (code === "ELOOP" || code === "EMLINK" || code === "EISDIR" || code === "ENXIO") throw notRegular(name);
+    if (code === "EACCES" || code === "EPERM") throw permissionDenied(name, err);
     throw err;
   }
 }
 
+/** Write `bytes` over the file open as `handle`, which is closed after. */
+async function replaceInPlace(handle: FileHandle, name: string, bytes: Buffer): Promise<void> {
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) throw notRegular(name);
+    if (info.nlink > 1) {
+      throw new EnvFileError(`${name} has other hard links; anpan-os does not change another file through one, so it was not saved`, 422);
+    }
+    const before = await handle.readFile();
+    try {
+      await writeAll(handle, bytes);
+    } catch (err) {
+      await writeAll(handle, before).catch(() => {});
+      throw err;
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Make `bytes` the whole content of the file open as `handle`, and sync it. */
+async function writeAll(handle: FileHandle, bytes: Buffer): Promise<void> {
+  for (let done = 0; done < bytes.length;) {
+    const { bytesWritten } = await handle.write(bytes, done, bytes.length - done, done);
+    done += bytesWritten;
+  }
+  await handle.truncate(bytes.length);
+  await handle.sync();
+}
+
+/** Create the env file `target` as a new 0600 file; null when something took the name first. */
+async function createNew(dir: string, target: string, name: string): Promise<FileHandle | null> {
+  // A new file's owner comes from the folder. stat, not lstat: `dir` is the stack folder
+  // anpan-os itself resolved, and only its owner's ids are read from it.
+  const folder = await stat(dir);
+  let handle: FileHandle;
+  try {
+    handle = await open(target, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | SAFE_OPEN, NEW_FILE_MODE);
+  } catch (err) {
+    const code = errnoOf(err);
+    if (code === "EEXIST") return null;
+    if (code === "EACCES" || code === "EPERM") throw permissionDenied(name, err);
+    throw err;
+  }
+  try {
+    // Owner, then mode: still 0600 when its group changes, so the file is never open to a
+    // group it was not meant for, and a chown may clear mode bits. The mode given to open is
+    // masked by the umask; this sets it exactly.
+    await giveOwner(handle, folder);
+    await handle.chmod(NEW_FILE_MODE);
+    return handle;
+  } catch (err) {
+    await removeIfOurs(target, handle);
+    await handle.close().catch(() => {});
+    throw err;
+  }
+}
+
+/** Fill the new file open as `handle` with `bytes`; on failure, remove it again. */
+async function fillNew(handle: FileHandle, target: string, bytes: Buffer): Promise<void> {
+  try {
+    await writeAll(handle, bytes);
+  } catch (err) {
+    await removeIfOurs(target, handle);
+    throw err;
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
 /**
- * Give the file behind `handle` the owner of `owner` (the file it replaces, or for a new
- * file the stack folder), when it differs.
+ * Remove `target` if it is still the file open as `handle`. Once the handle is closed its
+ * stat is gone, so this is called with it open, or after a failed close, when it may no
+ * longer answer: then nothing is removed.
+ */
+async function removeIfOurs(target: string, handle: FileHandle): Promise<void> {
+  const mine = await handle.stat().catch(() => null);
+  const now = await lstat(target).catch(() => null);
+  if (mine && now && mine.dev === now.dev && mine.ino === now.ino) await rm(target, { force: true });
+}
+
+/**
+ * Give the new file behind `handle` the owner of the stack folder `folder`, when it differs.
  *
  * Compared with the new file, not with this process's ids: a folder with the setgid bit
- * gives new files its group. Only root may give a file away. Run as anyone else, a
- * replaced file of another user or group cannot be kept theirs, and when `required` that
- * is an error rather than a silent change of owner; otherwise the file stays the writer's.
+ * gives new files its group. Only root may give a file away, and a user only to a group
+ * they are in; when this process may not, the file stays the writer's. Nobody's file
+ * changes hands that way, and a writer able to create files there has rights in that
+ * folder anyway.
  */
-async function giveOwner(handle: FileHandle, owner: Stats, name: string, required: boolean): Promise<void> {
+async function giveOwner(handle: FileHandle, folder: Stats): Promise<void> {
   const made = await handle.stat();
-  if (made.uid === owner.uid && made.gid === owner.gid) return;
+  if (made.uid === folder.uid && made.gid === folder.gid) return;
   try {
-    await handle.chown(owner.uid, owner.gid);
+    await handle.chown(folder.uid, folder.gid);
   } catch (err) {
     if (errnoOf(err) !== "EPERM") throw err;
-    if (!required) return;
-    throw new EnvFileError(
-      `${name} belongs to ${owner.uid}:${owner.gid}, and anpan-os (running as ${made.uid}:${made.gid}) cannot keep that owner on the saved file; it was not saved`,
-      422,
-    );
   }
 }
 

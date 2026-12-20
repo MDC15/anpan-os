@@ -8,7 +8,7 @@
 import { test, expect, describe, beforeAll, beforeEach, afterAll, spyOn } from "bun:test";
 import { join, resolve } from "node:path";
 import type { Stats } from "node:fs";
-import { chown, lstat, mkdir, open, readdir, rm, stat, symlink, chmod, writeFile, type FileHandle } from "node:fs/promises";
+import { chown, link, lstat, mkdir, open, readdir, rm, stat, symlink, chmod, writeFile, type FileHandle } from "node:fs/promises";
 import { createApp } from "../src/app";
 import { TEST_JWT, loginAs } from "./helpers";
 import { DEFAULT_ENV_FILE, envFileRefs, isEnvFileName, sortEnvFiles } from "../src/constants/env-file";
@@ -185,44 +185,54 @@ describe("writing", () => {
     expect(await readdir(dir)).toEqual([".env"]);
   });
 
-  test("mode and owner go to the file written, even when its entry is swapped for a link", async () => {
-    await writeFile(join(dir, "shared.env"), "OLD=1\n");
-    await chmod(join(dir, "shared.env"), 0o640);
-    await chmod(outside, 0o604);
-    const before = await stat(outside);
-    // Once the content is written, someone with write access to the folder replaces the
-    // temporary file's entry with a link to a file outside it.
-    const realWrite = fileHandleProto.writeFile;
-    const write = spyOn(fileHandleProto, "writeFile").mockImplementation(async function (this: FileHandle, data, options) {
-      await realWrite.call(this, data, options);
-      const tmp = (await readdir(dir)).find(n => n.endsWith(".tmp"))!;
-      await rm(join(dir, tmp));
-      await symlink(outside, join(dir, tmp));
-    });
-    try {
-      await writeEnvFile(dir, "shared.env", "NEW=1\n");
-    } finally {
-      write.mockRestore();
-    }
-    const after = await stat(outside);
-    expect(after.mode & 0o777).toBe(0o604);
+  test("an existing file is written in place: the same file, so its owner, mode and ACLs stay", async () => {
+    const path = join(dir, "shared.env");
+    await writeFile(path, "OLD=1\nLONGER=old content\n");
+    await chmod(path, 0o640);
+    const before = await stat(path);
+    await writeEnvFile(dir, "shared.env", "NEW=1\n");
+    const after = await stat(path);
+    expect(await Bun.file(path).text()).toBe("NEW=1\n");
+    expect([after.dev, after.ino]).toEqual([before.dev, before.ino]);
+    expect(after.mode & 0o777).toBe(0o640);
     expect([after.uid, after.gid]).toEqual([before.uid, before.gid]);
+    expect(await readdir(dir)).toEqual(["shared.env"]);
+  });
+
+  test("a file with another hard link is refused, and neither name changes", async () => {
+    await writeFile(outside, "SECRET=outside\n");
+    await link(outside, join(dir, "linked.env"));
+    await expect(writeEnvFile(dir, "linked.env", "PWNED=1\n")).rejects.toThrow(/other hard links/);
     expect(await Bun.file(outside).text()).toBe("SECRET=outside\n");
   });
 
-  test("an owner that cannot be kept fails the save, and leaves the file and no temporary one", async () => {
-    await writeFile(join(dir, "theirs.env"), "OLD=1\n");
-    // As if the new file came out with another owner than the old one, which only root may change.
-    const { statSpy, chownSpy } = ownerCannotBeGiven();
+  test("a write that fails midway puts the old content back", async () => {
+    const path = join(dir, "half.env");
+    await writeFile(path, "OLD=1\n");
+    const realTruncate = fileHandleProto.truncate;
+    let calls = 0;
+    const spy = spyOn(fileHandleProto, "truncate").mockImplementation(async function (this: FileHandle, len?: number) {
+      if (calls++ === 0) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+      return realTruncate.call(this, len);
+    });
     try {
-      await expect(writeEnvFile(dir, "theirs.env", "NEW=1\n")).rejects.toThrow(/cannot keep that owner/);
-      expect(chownSpy).toHaveBeenCalled();
+      await expect(writeEnvFile(dir, "half.env", "NEW=a longer value\n")).rejects.toThrow("ENOSPC");
     } finally {
-      statSpy.mockRestore();
-      chownSpy.mockRestore();
+      spy.mockRestore();
     }
-    expect(await Bun.file(join(dir, "theirs.env")).text()).toBe("OLD=1\n");
-    expect(await readdir(dir)).toEqual(["theirs.env"]);
+    expect(await Bun.file(path).text()).toBe("OLD=1\n");
+  });
+
+  test("a new file that cannot be written is removed again", async () => {
+    const spy = spyOn(fileHandleProto, "write").mockImplementation(async function () {
+      throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+    } as FileHandle["write"]);
+    try {
+      await expect(writeEnvFile(dir, "fresh.env", "A=1\n")).rejects.toThrow("ENOSPC");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await readdir(dir)).toEqual([]);
   });
 
   test("a new file takes the stack folder's owner, and stays 0600", async () => {
@@ -356,13 +366,13 @@ describe("routes", () => {
     const started = new Promise<void>(r => { writing = r; });
     let letWrite!: () => void;
     const gate = new Promise<void>(r => { letWrite = r; });
-    const realWrite = fileHandleProto.writeFile;
+    const realWrite = fileHandleProto.write;
     const spies = [
-      spyOn(fileHandleProto, "writeFile").mockImplementation(async function (this: FileHandle, data, options) {
+      spyOn(fileHandleProto, "write").mockImplementation(async function (this: FileHandle, ...args: Parameters<FileHandle["write"]>) {
         writing();
         await gate;
-        await realWrite.call(this, data, options);
-      }),
+        return (realWrite as (...a: Parameters<FileHandle["write"]>) => ReturnType<FileHandle["write"]>).apply(this, args);
+      } as FileHandle["write"]),
       // Docker faked: there, and refusing the new files, so the redeploy rolls back.
       spyOn(commands, "isAvailable").mockResolvedValue(true),
       spyOn(processRunner, "capture").mockResolvedValue({ code: 1, stdout: "", stderr: "rejected" }),

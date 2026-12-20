@@ -32,7 +32,8 @@ import { PROJECT_NAME_RE } from "../constants/stack";
 import { invalidateOriginCache } from "../plugins/routeDocker";
 import { buildComposeSourceReport, adoptComposeFile, findOrphanServices } from "./compose-source";
 import { updateChecker } from "./update-checker";
-import { EnvFileError, readEnvFile, removeEnvFile, writeEnvFile } from "./env-files";
+import { EnvFileError, readEnvFile } from "./env-files";
+import { removeEnvFileAsOwner, writeEnvFileAsOwner } from "./file-worker/as-owner";
 import { DEFAULT_ENV_FILE, isEnvFileName } from "../constants/env-file";
 
 /** Stack metadata a deploy may set: what the home tile and its links show. */
@@ -410,7 +411,7 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
       // it, when its content changed. Unchanged, it is left alone: a .env that is a link
       // keeps working as before, since only a write is refused through one.
       if ((env || (previous && previous.env !== null)) && env !== previous?.env) {
-        await writeEnvFile(dir, DEFAULT_ENV_FILE, env).catch(asJobError);
+        await writeEnvFileAsOwner(dir, DEFAULT_ENV_FILE, env).catch(asJobError);
         wroteEnv = true;
       }
       if (added.length > 0) ctx.log(`Added to .env: ${added.join(", ")}`);
@@ -419,7 +420,7 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
       for (const [name, content] of extras) {
         if (previousExtras.get(name) === content) continue;
         // Recorded once written: a refused write changed nothing there to put back.
-        await writeEnvFile(dir, name, content).catch(asJobError);
+        await writeEnvFileAsOwner(dir, name, content).catch(asJobError);
         wroteExtras.push(name);
         ctx.log(`Wrote ${name}`);
       }
@@ -491,9 +492,9 @@ async function restoreFiles(
   const created = wrote.filter(name => (before.get(name) ?? null) === null);
   const replaced = wrote.filter(name => (before.get(name) ?? null) !== null);
 
-  for (const name of created) await attempt(name, () => removeEnvFile(dir, name));
+  for (const name of created) await attempt(name, () => removeEnvFileAsOwner(dir, name));
   if (compose !== null) await attempt(COMPOSE_FILE, () => Bun.write(join(dir, COMPOSE_FILE), compose));
-  for (const name of replaced) await attempt(name, () => writeEnvFile(dir, name, before.get(name)!));
+  for (const name of replaced) await attempt(name, () => writeEnvFileAsOwner(dir, name, before.get(name)!));
 
   if (failures.length > 0) {
     ctx.log(`Could not put back every file as it was; check these by hand:`);

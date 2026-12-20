@@ -20,7 +20,8 @@ import { loadDockerCredentials } from "../lib/docker-credentials";
 import { HOST_LINKS_BODY } from "./routeDocker";
 import { checkHostLinks } from "../lib/host-links";
 import { isWithinAny } from "../lib/path-guard";
-import { EnvFileError, listEnvFiles, readEnvFile, writeEnvFile } from "../lib/env-files";
+import { EnvFileError, listEnvFiles, readEnvFile } from "../lib/env-files";
+import { writeEnvFileAsOwner } from "../lib/file-worker/as-owner";
 import { DEFAULT_ENV_FILE } from "../constants/env-file";
 import { MAX_ENV_FILES } from "../lib/stack-ops";
 
@@ -95,7 +96,7 @@ async function writeStackEnvFile(
     return { error: `"${held.busyWith.title}" is still running for this stack`, job: held.busyWith };
   }
   try {
-    await writeEnvFile(dir, file, content);
+    await writeEnvFileAsOwner(dir, file, content);
     return { ok: true };
   } catch (err) {
     if (err instanceof EnvFileError) return envFileRefusal(set, err);
