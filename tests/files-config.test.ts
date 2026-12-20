@@ -171,3 +171,15 @@ test("a list of allowed paths replaces one that cannot be read", async () => {
   expect(await stored()).toEqual(list);
 });
 
+test("a stored bookmark with an empty path can be renamed and removed, not added", async () => {
+  await SettingsStore.set("files_bookmarks", JSON.stringify([{ name: "legacy", path: "" }]));
+  const api = bookmarkApi();
+  const auth = { headers: { cookie } };
+
+  expect((await api.bookmarks.post({ name: "x", path: "" }, auth)).status).toBe(422);
+  expect((await api.bookmarks.patch({ name: "Legacy", path: "" }, auth)).status).toBe(200);
+  expect(await stored()).toEqual([{ name: "Legacy", path: "" }]);
+  expect((await api.bookmarks.delete(undefined, { ...auth, query: { path: "" } })).status).toBe(200);
+  expect(await stored()).toEqual([]);
+});
+

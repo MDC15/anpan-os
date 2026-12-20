@@ -1338,6 +1338,11 @@ async function sendConfigChange(change: ConfigChange): Promise<string | null> {
   }
   pendingChanges.shift();
   useFileStore.setState({ fileBrowserConfig: withChanges(confirmedConfig, pendingChanges) });
-  if (failure !== null) useToastStore.getState().push(failure, "error");
+  if (failure !== null) {
+    useToastStore.getState().push(failure, "error");
+    // The server may have written part of it, or all of it with the answer lost: what is
+    // stored is read again, after the saves still waiting.
+    void useFileStore.getState().loadFileBrowserConfig();
+  }
   return failure;
 }

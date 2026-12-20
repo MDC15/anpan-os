@@ -232,6 +232,8 @@ async function saveBookmarks(bookmarks: { name: string; path: string }[]) {
 }
 
 const bookmarkBody = t.Object({ name: t.String({ minLength: 1 }), path: t.String({ minLength: 1 }) });
+/** For a rename: any stored path, an empty one included, so that such a row can be mended. */
+const storedBookmarkBody = t.Object({ name: t.String({ minLength: 1 }), path: t.String() });
 
 /** The Files settings saves, one after another. */
 let configSaves: Promise<unknown> = Promise.resolve();
@@ -1521,10 +1523,10 @@ export function filesPlugin(jwtSecret: string) {
     .patch("/config/bookmarks", ({ body }) => inConfigTurn(async () => {
       const stored = await storedBookmarks();
       return saveBookmarks(stored.map(b => b.path === body.path ? { ...b, name: body.name } : b));
-    }), { body: bookmarkBody })
+    }), { body: storedBookmarkBody })
 
     .delete("/config/bookmarks", ({ query }) => inConfigTurn(async () => {
       const stored = await storedBookmarks();
       return saveBookmarks(stored.filter(b => b.path !== query.path));
-    }), { query: t.Object({ path: t.String({ minLength: 1 }) }) });
+    }), { query: t.Object({ path: t.String() }) });
 }

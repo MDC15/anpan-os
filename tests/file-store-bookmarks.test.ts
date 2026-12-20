@@ -355,3 +355,15 @@ test("a change made here keeps what another tab changed meanwhile", async () => 
   expect(store().fileBrowserConfig.bookmarks).toEqual(all);
 });
 
+test("after a failed save the settings are read again, keeping what did get stored", async () => {
+  // The server wrote the start path and then failed: it answers with an error all the same.
+  withConfig({ startPath: "/srv/old" });
+  configReply = { startPath: "/srv/new" };
+  refuseSave = "disk is full";
+
+  expect(await store().saveFileBrowserConfig({ startPath: "/srv/new", persistLastPath: true })).toContain("disk is full");
+  await store().loadFileBrowserConfig();
+  expect(store().fileBrowserConfig.startPath).toBe("/srv/new");
+  expect(store().fileBrowserConfig.persistLastPath).toBe(false);
+});
+
