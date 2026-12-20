@@ -2,6 +2,7 @@ import { useState } from "react";
 import { X, FolderSearch } from "lucide-react";
 import { useFileStore } from "../../stores/fileStore";
 import { DrivesPanel } from "./DrivesPanel";
+import { BookmarksPanel } from "./BookmarksPanel";
 import type { FileEntry } from "./types";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -157,8 +158,8 @@ interface FileInfoPanelProps {
 }
 
 /**
- * Collapsible right sidebar panel showing disk usage, clipboard state,
- * selection summary, and single-item properties.
+ * The Files side panel, on the left: bookmarks and drives to go to, then the clipboard,
+ * the selection summary and a single item's properties.
  */
 export function FileInfoPanel({ currentPath, entries, selectedPaths }: FileInfoPanelProps) {
   const { clipboard, folderSizes, calculateFolderSize } = useFileStore();
@@ -169,6 +170,7 @@ export function FileInfoPanel({ currentPath, entries, selectedPaths }: FileInfoP
 
   return (
     <div className="space-y-3 p-3">
+      <BookmarksPanel currentPath={currentPath} />
       <DrivesPanel currentPath={currentPath} />
       {clipboard && <ClipboardWidget />}
       {selectedPaths.size > 0 && (

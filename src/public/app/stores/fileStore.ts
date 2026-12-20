@@ -14,6 +14,49 @@ function debounce<T extends unknown[]>(fn: (...args: T) => void, ms: number) {
   };
 }
 
+/**
+ * Where Home goes in Files: the configured start path when one is set, else the user's
+ * home folder. The start path is where Files opens, so Home returning there keeps the two
+ * the same place.
+ */
+export function homeFolder(startPath: string, homePath: string): string {
+  return startPath.trim() || homePath;
+}
+
+type Bookmark = FileBrowserConfig["bookmarks"][number];
+type ConfigAnswer = Promise<{ data: unknown; error: { value: unknown } | null }>;
+
+/** The Files settings routes, as far as they are used here. */
+function configApi() {
+  return (api.api.files as unknown as { config: {
+    get:   () => ConfigAnswer;
+    patch: (body: Partial<FileBrowserConfig>) => ConfigAnswer;
+    bookmarks: {
+      post:   (body: Bookmark) => ConfigAnswer;
+      patch:  (body: Bookmark) => ConfigAnswer;
+      delete: (body: undefined, options: { query: { path: string } }) => ConfigAnswer;
+    };
+  } }).config;
+}
+
+/** A change to the Files settings. */
+export interface ConfigChange {
+  /** What it does to the settings, for showing it before the server has answered. */
+  apply: (config: FileBrowserConfig) => FileBrowserConfig;
+  send:  () => ConfigAnswer;
+}
+
+/** `config` with each of `changes` applied in turn. */
+function withChanges(config: FileBrowserConfig, changes: readonly ConfigChange[]): FileBrowserConfig {
+  return changes.reduce((result, change) => change.apply(result), config);
+}
+
+/** A bookmark's default name: the folder's own name, or the path itself for "/". */
+export function bookmarkLabel(path: string): string {
+  const segments = path.split("/").filter(Boolean);
+  return segments[segments.length - 1] ?? path;
+}
+
 const SHOW_HIDDEN_KEY = "anpan.files.showHidden";
 
 /**
@@ -30,6 +73,31 @@ let firstLoad: { requested?: string } | null = null;
  * folder already shown; any other answer is stale and dropped.
  */
 let wantedPath: string | null = null;
+
+/** The read of the Files settings on its way, if any (see `loadFileBrowserConfig`). */
+let configRequest: Promise<boolean> | null = null;
+
+/**
+ * Settings saves and reads take turns, one at a time: a read cannot then answer with less
+ * than a save already made, and replace it. `confirmedConfig` is what the server last had and
+ * `pendingChanges` the saves not yet answered, oldest first; the settings on screen are
+ * the one with the others applied. A refused save just drops out, and undoing it cannot
+ * undo anything else. Bookmarks are saved one at a time, never as a whole list, and each
+ * answer brings the stored list, changes made in other tabs included.
+ */
+let confirmedConfig: FileBrowserConfig;
+const pendingChanges: ConfigChange[] = [];
+let configQueue: Promise<unknown> = Promise.resolve();
+
+/** Run `job`, which must not reject, after the settings reads and saves ahead of it. */
+function inTurn<T>(job: () => Promise<T>): Promise<T> {
+  const result = configQueue.then(job);
+  configQueue = result;
+  return result;
+}
+
+/** The read of the home folder on its way, if any (see `loadHomePath`). */
+let homeRequest: Promise<void> | null = null;
 
 /**
  * Listings still running, counted by folder. `loadingDir` stays on while the wanted (or
@@ -90,6 +158,9 @@ interface FileState {
   navError:     string;
   navHistory:   NavHistory;
   homePath:     string;
+  /** Whether `homePath` has been read; until then it is only the "/" it starts as. */
+  homeLoaded:   boolean;
+  loadHomePath: () => Promise<void>;
 
   // ── Preview ───────────────────────────────────────────────────────────────
   drawerEntry:  FileEntry | null;
@@ -171,9 +242,23 @@ interface FileState {
   // ── File browser config ───────────────────────────────────────────────────
   fileBrowserConfig:     FileBrowserConfig;
   configLoaded:          boolean;
-  loadFileBrowserConfig: () => Promise<void>;
-  saveFileBrowserConfig: (patch: Partial<FileBrowserConfig>) => Promise<void>;
-  toggleBookmark:        (path: string, name?: string) => Promise<void>;
+  /** Whether the settings were read. */
+  loadFileBrowserConfig: () => Promise<boolean>;
+  /**
+   * Apply `patch` at once and save it. Refused, the fields it changed are put back (those
+   * not changed again meanwhile) and a toast says so. Resolves to the reason it failed, or
+   * null when it was saved.
+   */
+  saveFileBrowserConfig: (patch: Partial<FileBrowserConfig>) => Promise<string | null>;
+  /**
+   * Bookmark `path` as `name` (its folder name when blank); a path already bookmarked is
+   * left as it is. Like the two below, resolves to why the save failed, or null.
+   */
+  addBookmark:           (path: string, name?: string) => Promise<string | null>;
+  /** Remove the bookmark for `path`. The folder itself is untouched. */
+  removeBookmark:        (path: string) => Promise<string | null>;
+  /** Rename the bookmark for `path`; a blank name keeps the old one. */
+  renameBookmark:        (path: string, name: string) => Promise<string | null>;
   updateLastPath:        (path: string) => void;
 
   // ── Init ──────────────────────────────────────────────────────────────────
@@ -192,6 +277,8 @@ interface FileState {
    */
   loadDirContent:   (path: string, opts?: { navigation?: boolean; background?: boolean }) => Promise<ListingResult>;
   navigateTo:       (path: string) => Promise<void>;
+  /** Go to the Home folder: the configured start path when set, else the user's home (see `homeFolder`). */
+  goHome:           () => Promise<void>;
   goBack:           () => void;
   goForward:        () => void;
 
@@ -371,6 +458,20 @@ export const useFileStore = create<FileState>((set, get) => ({
   navError:     "",
   navHistory:   { stack: [], idx: -1 },
   homePath:     "/",
+  homeLoaded:   false,
+
+  loadHomePath: () => {
+    homeRequest ??= (async () => {
+      try {
+        const { data } = await api.api.files.home.get();
+        const path = (data as { path?: string } | null)?.path;
+        if (path) set({ homePath: path, homeLoaded: true });
+      } finally {
+        homeRequest = null;
+      }
+    })();
+    return homeRequest;
+  },
 
   drawerEntry:  null,
   fileContent:  "",
@@ -453,10 +554,9 @@ export const useFileStore = create<FileState>((set, get) => ({
     const startedAt = listings.mark();
     const userMoved = () => !listings.current(startedAt);
 
-    api.api.files.home.get()
-      .then(async ({ data }) => {
-        const homePath = (data as { path: string })?.path ?? "/";
-        set({ homePath });
+    store.loadHomePath()
+      .then(async () => {
+        const { homePath } = get();
 
         await store.loadFileBrowserConfig();
         const asked = takeRequested();
@@ -470,6 +570,7 @@ export const useFileStore = create<FileState>((set, get) => ({
         const tryNavigate = async (path: string, label: string): Promise<boolean> => {
           const result = await get().loadDirContent(path, { navigation: true });
           if (result === "failed") {
+            set({ navError: "" });
             useToastStore.getState().push(`Configured ${label} "${path}" is inaccessible — returning to home`, "error");
           }
           return result !== "failed";
@@ -578,17 +679,28 @@ export const useFileStore = create<FileState>((set, get) => ({
     }
   },
 
-  navigateTo: async (path) => {
-    const trimmed = normalizePath(path.trim());
-    // Overtaken, it is not where the user is: kept out of the history and the last path.
-    if (await get().loadDirContent(trimmed, { navigation: true }) !== "shown") return;
-    set((state) => {
-      const { stack, idx } = state.navHistory;
-      if (stack[idx] === trimmed) return state;
-      const newStack = [...stack.slice(0, idx + 1), trimmed];
-      return { navHistory: { stack: newStack, idx: newStack.length - 1 } };
-    });
-    get().updateLastPath(trimmed);
+  navigateTo: async (path) => { await openFolder(path); },
+
+  goHome: async () => {
+    // Home takes the navigation before it waits for anything: the first load then leaves
+    // the folder to it, and a folder opened while it waits wins over it.
+    listings.navigate();
+    let mine = listings.mark();
+    // Before the settings have loaded the start path is not known yet. The first load's own
+    // request is waited on if it is still running.
+    if (!get().configLoaded) await get().loadFileBrowserConfig();
+    const startPath = get().fileBrowserConfig.startPath.trim();
+    if (startPath) {
+      if (!listings.current(mine)) return;
+      // A start path that is gone, or no longer allowed, leaves Home at the home folder.
+      if (await openFolder(startPath) !== "failed") return;
+      set({ navError: "" });
+      useToastStore.getState().push(`Configured start path "${startPath}" is inaccessible — returning to home`, "error");
+      mine = listings.mark();
+    }
+    if (!get().homeLoaded) await get().loadHomePath().catch(() => {});
+    if (!listings.current(mine)) return;
+    return get().navigateTo(get().homePath);
   },
 
   goBack: () => {
@@ -957,38 +1069,59 @@ export const useFileStore = create<FileState>((set, get) => ({
 
   // ── File browser config ───────────────────────────────────────────────────
 
-  loadFileBrowserConfig: async () => {
-    try {
-      const { data } = await (api.api.files as unknown as { config: { get: () => Promise<{ data: unknown }> } }).config.get();
-      if (data) {
-        set({ fileBrowserConfig: data as FileBrowserConfig, configLoaded: true });
+  loadFileBrowserConfig: () => {
+    // Asked for again while a read is on its way (Home pressed during the first load), the
+    // same read is waited on rather than a second one sent.
+    configRequest ??= inTurn(async () => {
+      try {
+        const { data } = await configApi().get();
+        if (data) {
+          const read = data as FileBrowserConfig;
+          // Saves asked for since have yet to be sent: they stay on top of what was read.
+          confirmedConfig = read;
+          set({ fileBrowserConfig: withChanges(read, pendingChanges), configLoaded: true });
+          return true;
+        }
+      } catch { /* told by the answer */ } finally {
+        configRequest = null;
       }
-    } catch { /* ignore */ }
+      return false;
+    });
+    return configRequest;
   },
 
-  saveFileBrowserConfig: async (patch) => {
-    const prev = get().fileBrowserConfig;
-    set((s) => ({ fileBrowserConfig: { ...s.fileBrowserConfig, ...patch } }));
-    try {
-      await (api.api.files as unknown as { config: { patch: (b: Partial<FileBrowserConfig>) => Promise<{ data: unknown }> } }).config.patch(patch);
-    } catch {
-      set({ fileBrowserConfig: prev });
-      useToastStore.getState().push("Failed to save file browser settings", "error");
-    }
+  saveFileBrowserConfig: (patch) => commitConfigChange({
+    apply: (config) => ({ ...config, ...patch }),
+    send:  () => configApi().patch(patch),
+  }),
+
+  addBookmark: async (path, name) => {
+    if (get().fileBrowserConfig.bookmarks.some(b => b.path === path)) return null;
+    const added = { name: name?.trim() || bookmarkLabel(path), path };
+    return commitConfigChange({
+      apply: (config) => config.bookmarks.some(b => b.path === path)
+        ? config
+        : { ...config, bookmarks: [...config.bookmarks, added] },
+      send: () => configApi().bookmarks.post(added),
+    });
   },
 
-  toggleBookmark: async (path, name) => {
-    const { fileBrowserConfig, saveFileBrowserConfig } = get();
-    const exists = fileBrowserConfig.bookmarks.some(b => b.path === path);
-    let bookmarks: FileBrowserConfig["bookmarks"];
-    if (exists) {
-      bookmarks = fileBrowserConfig.bookmarks.filter(b => b.path !== path);
-    } else {
-      const segments = path.split("/").filter(Boolean);
-      const label = name ?? (segments[segments.length - 1] ?? path);
-      bookmarks = [...fileBrowserConfig.bookmarks, { name: label, path }];
-    }
-    await saveFileBrowserConfig({ bookmarks });
+  removeBookmark: async (path) => {
+    if (!get().fileBrowserConfig.bookmarks.some(b => b.path === path)) return null;
+    return commitConfigChange({
+      apply: (config) => ({ ...config, bookmarks: config.bookmarks.filter(b => b.path !== path) }),
+      send:  () => configApi().bookmarks.delete(undefined, { query: { path } }),
+    });
+  },
+
+  renameBookmark: async (path, name) => {
+    const trimmed = name.trim();
+    const current = get().fileBrowserConfig.bookmarks.find(b => b.path === path);
+    if (!trimmed || !current || current.name === trimmed) return null;
+    return commitConfigChange({
+      apply: (config) => ({ ...config, bookmarks: config.bookmarks.map(b => b.path === path ? { ...b, name: trimmed } : b) }),
+      send:  () => configApi().bookmarks.patch({ name: trimmed, path }),
+    });
   },
 
   updateLastPath: debounce((path: string) => {
@@ -1156,3 +1289,67 @@ export const useFileStore = create<FileState>((set, get) => ({
 }));
 
 export type { FileState };
+
+/** Open `path`, keeping it in the history and as the last path once it is shown. */
+async function openFolder(path: string): Promise<ListingResult> {
+  const trimmed = normalizePath(path.trim());
+  const { loadDirContent, updateLastPath } = useFileStore.getState();
+  const outcome = await loadDirContent(trimmed, { navigation: true });
+  // Overtaken, it is not where the user is: kept out of the history and the last path.
+  if (outcome !== "shown") return outcome;
+  useFileStore.setState((state) => {
+    const { stack, idx } = state.navHistory;
+    if (stack[idx] === trimmed) return state;
+    const newStack = [...stack.slice(0, idx + 1), trimmed];
+    return { navHistory: { stack: newStack, idx: newStack.length - 1 } };
+  });
+  updateLastPath(trimmed);
+  return outcome;
+}
+
+/** Ask the browser to confirm before a reload or close drops saves not yet answered. */
+if (typeof window !== "undefined") {
+  window.addEventListener("beforeunload", (event) => {
+    if (pendingChanges.length > 0) event.preventDefault();
+  });
+}
+
+/** Show `change` at once, save it after the saves ahead of it, and give why it failed. */
+function commitConfigChange(change: ConfigChange): Promise<string | null> {
+  if (pendingChanges.length === 0) confirmedConfig = useFileStore.getState().fileBrowserConfig;
+  pendingChanges.push(change);
+  useFileStore.setState({ fileBrowserConfig: withChanges(confirmedConfig, pendingChanges) });
+  return inTurn(() => sendConfigChange(change));
+}
+
+/** Save the oldest pending change. Never rejects, so the queue behind it always runs. */
+async function sendConfigChange(change: ConfigChange): Promise<string | null> {
+  let failure: string | null = null;
+  const failed = (detail?: string): string =>
+    detail ? `Failed to save file browser settings: ${detail}` : "Failed to save file browser settings";
+  try {
+    // A refusal (a path outside the allowed root, say) comes back as `error`, not a throw.
+    const { data, error } = await change.send();
+    if (error) {
+      failure = failed((error.value as { error?: string } | null)?.error);
+    } else {
+      const stored = (data as { bookmarks?: Bookmark[] } | null)?.bookmarks;
+      confirmedConfig = { ...change.apply(confirmedConfig), ...(stored ? { bookmarks: stored } : {}) };
+    }
+  } catch {
+    failure = failed();
+  }
+  pendingChanges.shift();
+  useFileStore.setState({ fileBrowserConfig: withChanges(confirmedConfig, pendingChanges) });
+  if (failure !== null) {
+    useToastStore.getState().push(failure, "error");
+    // The server may have written part of it, or all of it with the answer lost: what is
+    // stored is read again, after the saves still waiting.
+    void useFileStore.getState().loadFileBrowserConfig().then((read) => {
+      if (read) return;
+      useToastStore.getState().push(
+        "The file browser settings could not be read back: what is shown may differ from what is saved. Reload the page to check.", "error");
+    });
+  }
+  return failure;
+}
