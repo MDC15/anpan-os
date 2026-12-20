@@ -172,8 +172,16 @@ function SignedInPlayer({ username }: { username: string }) {
       ["error", () => { if (audio.getAttribute("src")) void s().onError(); }],
     ];
     for (const [name, fn] of on) audio.addEventListener(name, fn);
+    // One player at a time: Files opens in its own tab, which has a player of its own, so
+    // a tab that starts playing tells the others to pause rather than talk over them.
+    const others = "BroadcastChannel" in window ? new BroadcastChannel("anpan-music") : null;
+    const announce = () => others?.postMessage("playing");
+    audio.addEventListener("play", announce);
+    if (others) others.onmessage = () => audio.pause();
     return () => {
       for (const [name, fn] of on) audio.removeEventListener(name, fn);
+      audio.removeEventListener("play", announce);
+      others?.close();
       audio.pause();
       attachAudioEngine(null);
     };
