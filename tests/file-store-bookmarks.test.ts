@@ -24,6 +24,8 @@ const savePlan: { delay: number; refuse?: string }[] = [];
 /** The settings a read gives, and how long it takes; null answers as offline. */
 let configReply: Partial<FileBrowserConfig> | null = null;
 let configDelay = 0;
+/** How many times the settings have been asked for. */
+let configReads = 0;
 
 const realFetch = globalThis.fetch;
 
@@ -36,6 +38,7 @@ beforeEach(() => {
   savePlan.length = 0;
   configReply = null;
   configDelay = 0;
+  configReads = 0;
   useFileStore.setState(useFileStore.getInitialState(), true);
   useToastStore.setState(useToastStore.getInitialState(), true);
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -67,6 +70,7 @@ beforeEach(() => {
       if (refusal) return Response.json({ error: refusal }, { status: 400 });
       return Response.json({ ok: true });
     }
+    if (url.pathname === "/api/files/config" && request.method === "GET") configReads++;
     if (url.pathname === "/api/files/config" && configReply) {
       await Bun.sleep(configDelay);
       return Response.json({ startPath: "", persistLastPath: false, lastPath: "", bookmarks: [], ...configReply });
@@ -158,6 +162,7 @@ test("a bookmark is renamed; a blank or unchanged name saves nothing", async () 
 test("a save the server refuses is undone and reported", async () => {
   withConfig({ bookmarks: [{ name: "a", path: "/srv/a" }] });
   refuseSave = 'Bookmark path "/etc" is outside the allowed root';
+  configReply = { bookmarks: [{ name: "a", path: "/srv/a" }] };
 
   expect(await store().addBookmark("/etc")).toBe('Failed to save file browser settings: Bookmark path "/etc" is outside the allowed root');
   expect(store().fileBrowserConfig.bookmarks).toEqual([{ name: "a", path: "/srv/a" }]);
@@ -362,8 +367,19 @@ test("after a failed save the settings are read again, keeping what did get stor
   refuseSave = "disk is full";
 
   expect(await store().saveFileBrowserConfig({ startPath: "/srv/new", persistLastPath: true })).toContain("disk is full");
-  await store().loadFileBrowserConfig();
+  // Read by the failure itself: nothing here asks for it.
+  for (let i = 0; i < 100 && store().fileBrowserConfig.startPath !== "/srv/new"; i++) await Bun.sleep(5);
+  expect(configReads).toBe(1);
   expect(store().fileBrowserConfig.startPath).toBe("/srv/new");
   expect(store().fileBrowserConfig.persistLastPath).toBe(false);
+});
+
+test("a failed save whose reread also fails says the settings shown may be wrong", async () => {
+  refuseSave = "disk is full";
+
+  await store().saveFileBrowserConfig({ startPath: "/srv/new" });
+  const warned = () => useToastStore.getState().toasts.some(t => t.message.includes("could not be read back"));
+  for (let i = 0; i < 100 && !warned(); i++) await Bun.sleep(5);
+  expect(warned()).toBe(true);
 });
 

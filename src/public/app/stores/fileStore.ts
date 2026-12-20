@@ -75,7 +75,7 @@ let firstLoad: { requested?: string } | null = null;
 let wantedPath: string | null = null;
 
 /** The read of the Files settings on its way, if any (see `loadFileBrowserConfig`). */
-let configRequest: Promise<void> | null = null;
+let configRequest: Promise<boolean> | null = null;
 
 /**
  * Settings saves and reads take turns, one at a time: a read cannot then answer with less
@@ -242,7 +242,8 @@ interface FileState {
   // ── File browser config ───────────────────────────────────────────────────
   fileBrowserConfig:     FileBrowserConfig;
   configLoaded:          boolean;
-  loadFileBrowserConfig: () => Promise<void>;
+  /** Whether the settings were read. */
+  loadFileBrowserConfig: () => Promise<boolean>;
   /**
    * Apply `patch` at once and save it. Refused, the fields it changed are put back (those
    * not changed again meanwhile) and a toast says so. Resolves to the reason it failed, or
@@ -1079,10 +1080,12 @@ export const useFileStore = create<FileState>((set, get) => ({
           // Saves asked for since have yet to be sent: they stay on top of what was read.
           confirmedConfig = read;
           set({ fileBrowserConfig: withChanges(read, pendingChanges), configLoaded: true });
+          return true;
         }
-      } catch { /* ignore */ } finally {
+      } catch { /* told by the answer */ } finally {
         configRequest = null;
       }
+      return false;
     });
     return configRequest;
   },
@@ -1342,7 +1345,11 @@ async function sendConfigChange(change: ConfigChange): Promise<string | null> {
     useToastStore.getState().push(failure, "error");
     // The server may have written part of it, or all of it with the answer lost: what is
     // stored is read again, after the saves still waiting.
-    void useFileStore.getState().loadFileBrowserConfig();
+    void useFileStore.getState().loadFileBrowserConfig().then((read) => {
+      if (read) return;
+      useToastStore.getState().push(
+        "The file browser settings could not be read back: what is shown may differ from what is saved. Reload the page to check.", "error");
+    });
   }
   return failure;
 }
