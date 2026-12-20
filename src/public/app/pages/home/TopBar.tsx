@@ -160,12 +160,12 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
         aria-label="Go to dashboard"
       >
         <AnpanLogo size={24} />
-        {/* The logo alone on the narrowest phones, or the right end of the bar is cut off. */}
-        <span className="font-bold text-amber-400 tracking-wide hidden min-[430px]:inline">anpan-os</span>
+        {/* The logo alone on narrow screens, or the right end of the bar is cut off. */}
+        <span className="font-bold text-amber-400 tracking-wide hidden min-[480px]:inline">anpan-os</span>
       </button>
 
       {/* Separator */}
-      <div className="mx-2 sm:mx-3 h-5 w-px bg-gray-800 shrink-0" />
+      <div className="mx-1 min-[400px]:mx-2 sm:mx-3 h-5 w-px bg-gray-800 shrink-0" />
 
       {/* Menu button */}
       <button
@@ -221,7 +221,8 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
         }`}
       >
         <Avatar url={avatarUrl} username={username} size={24} alt="" />
-        {username && <span className="hidden sm:inline text-xs max-w-32 truncate">{username}</span>}
+        {/* From md: at sm the labels of Menu and Jobs appear, and there is no room for both. */}
+        {username && <span className="hidden md:inline text-xs max-w-32 truncate">{username}</span>}
         <ChevronDown size={12} aria-hidden="true" className={`transition-transform ${userMenuOpen ? "rotate-180" : ""}`} />
       </button>
 

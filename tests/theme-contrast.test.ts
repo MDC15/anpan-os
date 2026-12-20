@@ -28,6 +28,14 @@ describe.each(["dark", "light"] as Theme[])("%s theme", theme => {
   });
 });
 
+test("a light switch's white thumb stands out from its track, on and off", () => {
+  const blue = color("light", "--color-blue-600");
+  for (const track of [color("light", "--switch-off"), color("light", "--switch-on"), blue]) {
+    // WCAG 1.4.11: 3:1 for a control's parts, here the thumb and the track on a white card.
+    expect(contrast("#ffffff", track)).toBeGreaterThanOrEqual(3);
+  }
+});
+
 test("dark states every variable light does, so a dark part of a light page is fully dark", () => {
   expect([...themes.light.keys()].filter(k => !themes.dark.has(k))).toEqual([]);
 });

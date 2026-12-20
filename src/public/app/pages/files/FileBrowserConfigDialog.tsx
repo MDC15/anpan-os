@@ -98,7 +98,7 @@ export function FileBrowserConfigDialog({ open, onClose }: Props) {
             aria-checked={persistLastPath}
             aria-labelledby={persistId}
             className={`relative inline-flex w-11 h-6 shrink-0 rounded-full transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
-              persistLastPath ? "bg-blue-600" : "bg-gray-700"
+              persistLastPath ? "bg-blue-600" : "bg-switch-off"
             }`}
           >
             <span

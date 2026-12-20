@@ -79,6 +79,10 @@
   /* `border-gray-900` is a faint line on the page, but `--color-gray-900` is white in the
      light theme, so lines have their own token. */
   --border-color-gray-900: var(--line-gray-900);
+
+  /* Switch tracks under their white thumb: `bg-switch-off`, and `bg-switch-on` for amber. */
+  --color-switch-off: var(--switch-off);
+  --color-switch-on: var(--switch-on);
   --divide-color-gray-900: var(--line-gray-900);
 }
 
@@ -164,6 +168,9 @@
 
   --line-gray-900: theme(--color-gray-900);
 
+  --switch-off: theme(--color-gray-700);
+  --switch-on: theme(--color-amber-500);
+
   --scrollbar-thumb: theme(--color-gray-700);
   --scrollbar-thumb-hover: theme(--color-gray-500);
   /* Behind the Monaco editor while it loads: its own background. */
@@ -196,6 +203,10 @@
   --color-purple-950: theme(--color-purple-50);
 
   --line-gray-900: #e5e7eb;
+
+  /* The surface grays and amber-500 are too pale for a white thumb (WCAG asks 3:1). */
+  --switch-off: #7c8494;
+  --switch-on: theme(--color-amber-600);
 
   --ink-white: #101828;
   --ink-gray-50: #101828;
