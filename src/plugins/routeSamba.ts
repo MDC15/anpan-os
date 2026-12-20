@@ -16,9 +16,10 @@ import { stat }      from "node:fs/promises";
 import { authGuard } from "./authGuard";
 import { SambaShareStore } from "../stores/samba-share-store";
 import {
-  ShareError, requireShareProvider, shareProvider, statusFor,
+  ShareError, requireShareProvider, shareProvider, shareServiceState, statusFor,
   type DiscoveredShare, type ShareDefinition, type ShareProvider,
 } from "../lib/providers/shares";
+import { service } from "../lib/providers/service";
 
 /** Re-exported for callers that still speak in this shape. */
 export type SambaShare = DiscoveredShare;
@@ -278,15 +279,18 @@ export function sambaPlugin(jwtSecret: string) {
     })
 
     /**
-     * GET /api/samba/setup-status — what backend is in charge and whether it is ready.
+     * GET /api/samba/setup-status — what backend is in charge, whether it is ready, and
+     * whether its server is installed and running.
      *
      * `capabilities` is the field the UI needs most: it decides which inputs to render, so
      * a backend that cannot store a comment is never offered one to discard.
      */
     .get("/setup-status", async () => {
       const provider = await shareProvider();
+      const running  = await shareServiceState(provider, service);
       if (!provider) {
         return {
+          ...running,
           provider: null,
           present:  false,
           ready:    false,
@@ -296,6 +300,7 @@ export function sambaPlugin(jwtSecret: string) {
       }
       const status = await provider.status();
       return {
+        ...running,
         provider:     provider.id,
         providerName: provider.label,
         capabilities: provider.capabilities,

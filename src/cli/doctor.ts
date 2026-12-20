@@ -125,7 +125,7 @@ export async function runDoctor(): Promise<never> {
 
   const runMark = svc.active ? `${GREEN}running${RESET}` : `${YELLOW}not running${RESET}`;
   const pidPart = svc.pid !== null ? ` ${DIM}(pid ${svc.pid})${RESET}` : "";
-  const bootPart = svc.enabled ? "" : ` ${DIM}· not enabled at boot${RESET}`;
+  const bootPart = svc.enabled !== false ? "" : ` ${DIM}· not enabled at boot${RESET}`;
   console.log(`  ${BOLD}Service${RESET}  ${runMark}${pidPart}${bootPart}  ${DIM}via ${service.label}${RESET}`);
 
   if (!server.exists) {
