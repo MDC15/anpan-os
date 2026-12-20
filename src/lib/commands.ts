@@ -177,6 +177,16 @@ const TOOLS = {
       darwin: "Built-in",
     },
   },
+  setpriv: {
+    name:        "setpriv",
+    description: "Run a command as another user, with that user's groups",
+    feature:     "file manager and stacks — archives and env files in a folder another user owns",
+    binary:      { linux: "setpriv" }, // macOS: the worker drops to the user itself
+    installHint: {
+      linux:  "Part of util-linux (apt install util-linux  /  apk add setpriv)",
+      darwin: "Not applicable — the file worker changes user itself on macOS",
+    },
+  },
   ffmpeg: {
     name:        "ffmpeg",
     description: "Audio and video transcoding",

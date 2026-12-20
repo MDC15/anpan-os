@@ -6,6 +6,7 @@ import { AppRepoStore }  from "./stores/app-repo-store";
 import { createApp } from "./app";
 import { appPlugin } from "./plugins/routeApp";
 import { parseCli, printHelp } from "./cli-parser";
+import { runFileWorker } from "./lib/file-worker/serve";
 
 // launchd gives a macOS agent a minimal PATH with neither Homebrew nor Docker on it.
 // Repair it before anything shells out — including --doctor, whose whole job is to
@@ -50,6 +51,11 @@ switch (cli.type) {
     await runUpgrade(cli.checkOnly); // exits internally
     break;
   }
+  case "file-worker":
+    // Before config.load(): the worker reads no settings, and as an ordinary user it could
+    // not read root's. Statically imported, like everything this file starts.
+    await runFileWorker(); // exits internally
+    break;
   case "invalid":
     console.error(`Error: ${cli.message}\n`);
     console.error("Run 'anpan-os --help' for the list of commands.");

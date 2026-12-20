@@ -21,16 +21,22 @@ import { abandonInstructions, applyPendingRestore } from "../lib/pending-restore
  * permission problem the user can fix, and "unable to open database file" does not say
  * which file or why.
  */
-const databasePath = config.databasePath;
-try {
-  mkdirSync(dirname(databasePath), { recursive: true });
-} catch (err) {
-  const reason = err instanceof Error ? err.message : String(err);
-  console.error(
-    `❌ Cannot create the runtime directory ${envConfig.RUNTIME_CONFIG_DIR}: ${reason}\n` +
-    `   Create it and make it writable, or point RUNTIME_CONFIG_DIR somewhere else.`,
-  );
-  process.exit(1);
+// A file worker (anpan-os --file-worker) runs as an ordinary user and never touches the
+// database, which it could not open anyway: it gets an empty one in memory instead, so the
+// modules it shares with the server load without reaching root's files.
+const isFileWorker = parseCli().type === "file-worker";
+const databasePath = isFileWorker ? ":memory:" : config.databasePath;
+if (!isFileWorker) {
+  try {
+    mkdirSync(dirname(databasePath), { recursive: true });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    console.error(
+      `❌ Cannot create the runtime directory ${envConfig.RUNTIME_CONFIG_DIR}: ${reason}\n` +
+      `   Create it and make it writable, or point RUNTIME_CONFIG_DIR somewhere else.`,
+    );
+    process.exit(1);
+  }
 }
 
 // A system restore staged by a restore job goes in place before the database is opened:

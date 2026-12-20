@@ -11,6 +11,8 @@ export type CliResult =
   | { type: "compose-repair"; stacks: string[]; all: boolean }
   | { type: "reset-user" }
   | { type: "upgrade"; checkOnly: boolean }
+  /** Internal: one file operation as a folder's owner, started by the server (see lib/file-worker). */
+  | { type: "file-worker" }
   | { type: "serve" }
   | { type: "invalid"; message: string };
 
@@ -57,6 +59,9 @@ const COMMANDS = [
   "--compose-repair", "--reset-user", "--upgrade",
 ] as const;
 
+/** The hidden option the server starts a file worker with. */
+export const FILE_WORKER = "--file-worker";
+
 /** Options that only modify a command, and the commands they belong to. */
 const MODIFIERS: Record<string, readonly string[]> = {
   "--all":   ["--compose-doctor", "--compose-repair"],
@@ -75,6 +80,14 @@ const MODIFIERS: Record<string, readonly string[]> = {
  * starts the server now, which is how every installed service runs it.
  */
 export function parseCli(args: readonly string[] = Bun.argv.slice(2)): CliResult {
+  // Not in the help: the server starts it, never a person. Alone or not at all, so it can
+  // never be mistaken for, or combined with, a command that does something else.
+  if (args.includes(FILE_WORKER)) {
+    return args.length === 1
+      ? { type: "file-worker" }
+      : { type: "invalid", message: `${FILE_WORKER} is internal and takes no other options.` };
+  }
+
   const repairIdx = args.indexOf("--compose-repair");
 
   for (const [i, arg] of args.entries()) {
