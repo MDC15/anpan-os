@@ -24,7 +24,8 @@ export function SambaPanel({ currentPath, onOpen }: { currentPath: string; onOpe
 
   const status = sambaStatus(backend, failed);
   const blocked = loaded && !isRoot ? "Managing shares requires root."
-    : status === "not-installed" ? "Samba is not installed — see System Doctor."
+    // From the last answer, not the badge: a later failed check does not install Samba.
+    : backend?.provider === null ? "Samba is not installed — see System Doctor."
     : null;
   const shared = shares.find(s => s.path === currentPath);
   const hint = blocked ?? (shared ? `This folder is shared as “${shared.name}”.` : null);

@@ -33,17 +33,19 @@ export async function shareServiceState(
 ): Promise<ShareServiceState> {
   if (!provider) return { installed: false, active: false, enabled: null };
 
+  // Homebrew renames its daemon, because "smbd" on a Mac is Apple's own server.
+  const homebrew = !linux && provider.id === "samba";
   // The unit is "smbd" on Debian and Ubuntu, "smb" on the Red Hat family.
-  const units = linux ? ["smbd", "smb"] : ["smbd"];
+  const units = linux ? ["smbd", "smb"] : [homebrew ? "samba-dot-org-smbd" : "smbd"];
   const states = await Promise.all(units.map(unit => manager.state(unit)));
 
-  // Homebrew's Samba is not the launchd job "smbd" maps to (that one is Apple's), so
-  // whether it starts at boot cannot be told from here.
-  const knowsBoot = linux || provider.id === "apple";
+  // Homebrew's Samba has no launchd job this can name, so whether it starts at boot
+  // cannot be told from here. A "no" from either unit counts only if neither said yes.
+  const boot = homebrew ? [] : states.map(s => s.enabled);
 
   return {
     installed: true,
     active:    states.some(s => s.active),
-    enabled:   knowsBoot ? states.some(s => s.enabled) : null,
+    enabled:   boot.includes(true) ? true : boot.includes(false) ? false : null,
   };
 }

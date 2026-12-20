@@ -1,6 +1,8 @@
 import { test, expect, describe } from "bun:test";
 import { shareServiceState } from "../src/lib/providers/shares/service-state";
 import type { ServiceState } from "../src/lib/providers/service/types";
+import { bootState } from "../src/lib/providers/service/systemd";
+import { pgrepArgs } from "../src/lib/providers/service/launchd";
 import { sambaStatus } from "../src/public/app/pages/files/samba-status";
 import type { ShareBackend } from "../src/public/app/pages/files/types";
 
@@ -41,15 +43,45 @@ describe("shareServiceState", () => {
   });
 
   test("Homebrew's Samba on macOS: running can be told, starting at boot cannot", async () => {
-    const services = manager({ smbd: { active: true, enabled: true } });
+    const services = manager({ "samba-dot-org-smbd": { active: true, enabled: true } });
     expect(await shareServiceState({ id: "samba" }, services, false))
       .toEqual({ installed: true, active: true, enabled: null });
-    expect(services.asked).toEqual(["smbd"]);
+    expect(services.asked).toEqual(["samba-dot-org-smbd"]);
+  });
+
+  test("Apple's running server does not make Homebrew's Samba running", async () => {
+    expect((await shareServiceState({ id: "samba" }, manager({ smbd: { active: true } }), false)).active)
+      .toBe(false);
+  });
+
+  test("starting at boot is unknown when neither unit answered", async () => {
+    const silent = manager({ smbd: { enabled: null }, smb: { enabled: null } });
+    expect((await shareServiceState({ id: "samba" }, silent, true)).enabled).toBeNull();
+    // An old systemd says nothing about the unit this host does not have.
+    const debian = manager({ smbd: { enabled: false }, smb: { enabled: null } });
+    expect((await shareServiceState({ id: "samba" }, debian, true)).enabled).toBe(false);
   });
 
   test("Apple's server is the launchd job asked about", async () => {
     expect(await shareServiceState({ id: "apple" }, manager({ smbd: { enabled: true } }), false))
       .toEqual({ installed: true, active: false, enabled: true });
+  });
+});
+
+describe("reading the service manager", () => {
+  test("systemctl saying nothing is no answer, not disabled", () => {
+    expect(bootState("enabled\n")).toBe(true);
+    expect(bootState("disabled\n")).toBe(false);
+    expect(bootState("")).toBeNull();
+  });
+
+  test("a name macOS would cut short is matched on the command line", () => {
+    expect(pgrepArgs("smbd")).toEqual(["-x", "smbd"]);
+    const [flag, pattern] = pgrepArgs("samba-dot-org-smbd");
+    expect(flag).toBe("-f");
+    const matches = new RegExp(pattern ?? "");
+    expect(matches.test("/opt/homebrew/sbin/samba-dot-org-smbd -F")).toBe(true);
+    expect(matches.test("/usr/sbin/smbd")).toBe(false);
   });
 });
 

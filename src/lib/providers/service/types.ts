@@ -13,8 +13,8 @@
 export interface ServiceState {
   /** The service is running now. */
   active:  boolean;
-  /** It is configured to start at boot. */
-  enabled: boolean;
+  /** It is configured to start at boot; null where the manager did not answer. */
+  enabled: boolean | null;
   /**
    * Process id of the running service, where the manager will say.
    *

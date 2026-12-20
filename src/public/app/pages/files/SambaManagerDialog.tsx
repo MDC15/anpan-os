@@ -51,6 +51,14 @@ function SambaManagerDialogInner({ currentPath, onClose }: Omit<Props, "open">) 
   const tabRefs = useRef<Partial<Record<TabId, HTMLButtonElement | null>>>({});
   const addRef  = useRef<HTMLButtonElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  /** Set by a removal: focus goes to Add Share once the button can take it again. */
+  const focusAdd = useRef(false);
+
+  useEffect(() => {
+    if (busy || !focusAdd.current) return;
+    focusAdd.current = false;
+    addRef.current?.focus();
+  }, [busy]);
 
   // Opened on what the machine says now, without an error left over from an earlier visit.
   useEffect(() => {
@@ -92,8 +100,8 @@ function SambaManagerDialogInner({ currentPath, onClose }: Omit<Props, "open">) 
 
   async function confirmRemove(name: string) {
     setRemoving(null);
+    focusAdd.current = true;
     await run(() => removeShare(name));
-    addRef.current?.focus();
   }
 
   const status = sambaStatus(sambaBackend, sambaStatusFailed);
@@ -269,7 +277,9 @@ function SambaManagerDialogInner({ currentPath, onClose }: Omit<Props, "open">) 
           <div className={boxClass}>
             <div className={rowClass}>
               <span className={keyClass}>Status</span>
-              {sambaSetupPresent === null
+              {sambaStatusFailed
+                ? <span className="text-xs text-gray-500">Unknown</span>
+                : sambaSetupPresent === null
                 ? <span className="text-xs text-gray-500">Checking…</span>
                 : sambaSetupPresent ? badge("patched", "text-green-400 border-green-500/30")
                 : badge("not patched", "text-amber-400 border-amber-500/30")}
