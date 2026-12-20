@@ -51,8 +51,8 @@ export type JobEvent =
 
 /** A failure whose message is meant for the user as it stands, with no stack trace. */
 export class JobError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "JobError";
   }
 }

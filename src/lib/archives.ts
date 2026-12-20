@@ -4,7 +4,13 @@
  * Both run as jobs: a large archive takes longer than a reverse proxy holds a request open,
  * and Bun.Archive works off the main thread, so the server keeps answering meanwhile.
  *
- * The server runs as root, so an archive is untrusted input that could write anywhere. What
+ * Who runs this code depends on whose folder the result goes into (see file-worker/as-owner):
+ * in another user's folder, a file worker running as that user, so the kernel holds every
+ * read and write to that user's rights; in a folder of root's, the server itself, as root.
+ * The checks below are written for the second case and kept in the first, where they cost
+ * little and still keep an archive's contents from surprising the user it lands with.
+ *
+ * Run as root, an archive is untrusted input that could write anywhere. What
  * Bun 1.5 does on its own, tried by hand when this was written: it rewrites `../x` and `/x`
  * entries to land inside the target, drops symlinks that are absolute or lead out of it, never
  * writes through such a link, skips hard links, devices and FIFOs, clears setuid and setgid,
@@ -34,15 +40,23 @@
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, readlink, realpath, rename, rm, rmdir, stat, statfs, chmod, link, type FileHandle } from "node:fs/promises";
 import type { Stats } from "node:fs";
-import { tmpdir, totalmem } from "node:os";
+import { totalmem } from "node:os";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
-import { envConfig } from "../env-config";
 import { JobError, type JobContext } from "./jobs";
 import { canonicalOf } from "./path-guard";
 import { renameNoReplace as kernelRenameNoReplace, type RenameNoReplaceResult } from "./rename-noreplace";
 
-/** What a compress or extract reports to: a job's context, or a stand-in in tests. */
-export type ArchiveReporter = Pick<JobContext, "step" | "log" | "throwIfCancelled" | "commit">;
+/**
+ * What a compress or extract reports to: a job's context, a file worker's link back to the
+ * server's job (whose commit is a round trip, hence the promise), or a stand-in in tests.
+ */
+export interface ArchiveReporter {
+  step: JobContext["step"];
+  log: JobContext["log"];
+  throwIfCancelled: JobContext["throwIfCancelled"];
+  /** See {@link JobContext.commit}. */
+  commit(): void | Promise<void>;
+}
 
 export type ArchiveKind = "zip" | "tar" | "tar.gz";
 
@@ -905,7 +919,7 @@ function extractFailure(err: unknown, name: string): JobError {
     case "ERR_ZIP_MISSING_PASSWORD":
     case "ERR_ZIP_INVALID_PASSWORD": return new JobError(`${name} is password-protected, which is not supported`);
     case "ENOSPC": return new JobError("The disk is full");
-    default: return new JobError(`Could not extract ${name}: ${e.message ?? String(err)}`);
+    default: return new JobError(`Could not extract ${name}: ${e.message ?? String(err)}`, { cause: err });
   }
 }
 
@@ -998,7 +1012,7 @@ async function extractOpened(
     // The commit point: a cancel that came before stops the job here, with nothing published;
     // from here on a cancel is refused, so the job never ends "cancelled" with its folder in
     // place. Whatever fails below leaves the files in the workspace, which is cleared.
-    ctx.commit();
+    await ctx.commit();
 
     ctx.step("Moving into place");
     const target = await publishDir(source, destDir, finalName, { log: line => ctx.log(line) });
@@ -1009,12 +1023,13 @@ async function extractOpened(
   }
 }
 
-/** Where archive jobs find a workspace no other writer can take over. Changed only by tests. */
+/** How archive jobs reach their workspace. Changed only by tests. */
 export const workspaceOptions = {
-  /** On Linux, reach the workspace through /proc/self/fd (see makeWorkspace). */
+  /**
+   * On Linux, reach the workspace through /proc/self/fd (see makeWorkspace), and a root-owned
+   * destination too (see file-worker/as-owner).
+   */
   viaProc: true,
-  /** Folders of the service's own to work in where /proc is not available, tried in order. */
-  privateDirs: (): string[] => [join(envConfig.RUNTIME_CONFIG_DIR, "archive-work"), join(tmpdir(), "anpan-os-archive-work")],
 };
 
 /** An archive job's workspace, held open until the job is done with it. */
@@ -1026,64 +1041,24 @@ interface Workspace {
 }
 
 /**
- * Make the workspace for an archive job writing into `destDir`, on the same filesystem so the
- * result can be renamed or linked into place. Open to the service alone (mode 0700): a folder
- * an archive makes may be writable by anyone, and shut, no other user can reach in to swap a
- * checked entry for a link elsewhere before it is changed or removed. And reached so that no
- * writer can rename the workspace, or a folder above it, and put another in its place:
+ * Make the workspace for an archive job writing into `destDir`: a hidden folder in it, so the
+ * result is on the same filesystem and can be renamed or linked into place. Open to this
+ * process's user alone (mode 0700): a folder an archive makes may be writable by anyone, and
+ * shut, no other user can reach in to swap a checked entry for a link before it is changed or
+ * removed. On Linux it is reached through /proc/self/fd/<n>, which leads to the open folder
+ * itself whatever its name holds now; elsewhere by its name.
  *
- *  - Linux: it is made in `destDir` and reached through /proc/self/fd/<n>, which leads to
- *    the open folder itself, whatever its name holds now.
- *  - Elsewhere: in a private folder of the service's on `destDir`'s filesystem, every folder
- *    above which only the service or root can change (see privateParent).
- *
- * Where neither is possible (macOS, writing to another disk than the service's own folders)
- * the job is refused: working by name there would let another writer in that folder swap
- * what is checked, changed and published.
+ * Who could rename it is settled before an archive job gets here (see file-worker/as-owner):
+ * in another user's folder the job runs as that user, who could do anything a swap would do
+ * anyway; root works in a folder of root's only through /proc, or where no one else can
+ * change the folder or any above it. (This once fell back to a private folder of the
+ * service's on the same disk, and refused without one; that existed only because root did
+ * the work in every folder.)
  */
 async function makeWorkspace(destDir: string, prefix: string): Promise<Workspace> {
   const name = `${prefix}${crypto.randomUUID().slice(0, 8)}`;
-  if (workspaceOptions.viaProc && await stat("/proc/self/fd").then(() => true, () => false)) {
-    return openWorkspace(join(destDir, name), true);
-  }
-  const own = await privateParent(destDir);
-  if (!own) {
-    throw new JobError("Archives cannot be extracted or created in this folder: this system has no private place on the same disk to work in");
-  }
-  return openWorkspace(join(own, name), false);
-}
-
-/**
- * The first of the service's private folders that lies on `destDir`'s filesystem and that no
- * other user can tamper with, in its canonical form; null when there is none. The folder is
- * owned by this process and shut to others, and each folder above it is owned by root or this
- * process and writable by no one else, unless it is sticky (as /tmp is), where others still
- * cannot rename what is not theirs.
- */
-async function privateParent(destDir: string): Promise<string | null> {
-  const euid = process.geteuid?.();
-  const trusted = (uid: number) => uid === 0 || euid === undefined || uid === euid;
-  const dest = await stat(destDir).catch(() => null);
-  if (!dest) return null;
-  for (const candidate of workspaceOptions.privateDirs()) {
-    try {
-      await mkdir(candidate, { recursive: true, mode: 0o700 });
-      const dir = await realpath(candidate);
-      const mine = await lstat(dir);
-      if (!mine.isDirectory() || mine.dev !== dest.dev) continue;
-      if ((euid !== undefined && mine.uid !== euid) || (mine.mode & 0o077) !== 0) continue;
-      let safe = true;
-      for (let above = dirname(dir); safe; above = dirname(above)) {
-        const info = await lstat(above);
-        safe = info.isDirectory() && trusted(info.uid) && ((info.mode & 0o022) === 0 || (info.mode & 0o1000) !== 0);
-        if (above === dirname(above)) break;
-      }
-      if (safe) return dir;
-    } catch {
-      // Not usable; try the next.
-    }
-  }
-  return null;
+  const viaProc = workspaceOptions.viaProc && await stat("/proc/self/fd").then(() => true, () => false);
+  return openWorkspace(join(destDir, name), viaProc);
 }
 
 /**
@@ -1197,8 +1172,9 @@ export async function compressToZip(
   const canonicalRoot = canonicalOf(root);
   // The zip is written in a workspace no one else can reach or swap (see makeWorkspace), and
   // published from there; whatever is left of it is removed through the workspace itself.
-  const ws = await makeWorkspace(destDir, ".anpan-zip-");
-  const staged = join(ws.path, "out");
+  // Made only once every file is open: were it there during the walk, a selection holding
+  // the destination folder would list the workspace, and could take it into the zip.
+  let ws: Workspace | null = null;
 
   try {
     // First the walk, which opens nothing. Each file takes its place in `input` now, so the
@@ -1258,20 +1234,22 @@ export async function compressToZip(
     if (skipped) ctx.log(`Skipping ${plural(skipped, "symbolic link or special file", "symbolic links or special files")}`);
 
     const zipName = sources.length === 1 ? `${names[0]}.zip` : "Archive.zip";
+    ws = await makeWorkspace(destDir, ".anpan-zip-");
+    const staged = join(ws.path, "out");
     ctx.step(`Compressing ${plural(count, "item", "items")} (${formatBytes(bytes)}) into ${zipName}`);
     await Bun.Archive.write(staged, Object.fromEntries(input), { format: "zip" });
     // Bun.Archive.write cannot be interrupted; a cancel during it takes effect here, the
     // commit point, after which a cancel is refused (see extractOpened).
-    ctx.commit();
+    await ctx.commit();
     const out = await publishFile(staged, destDir, zipName, ".zip", { log: line => ctx.log(line) });
     ctx.log(`Wrote ${basename(out)} (${formatBytes(Bun.file(out).size)})`);
     return out;
   } catch (err) {
     if (err instanceof JobError) throw err;
     const e = err as NodeJS.ErrnoException;
-    throw new JobError(e.code === "ENOSPC" ? "The disk is full" : `Could not write the zip: ${e.message ?? String(err)}`);
+    throw new JobError(e.code === "ENOSPC" ? "The disk is full" : `Could not write the zip: ${e.message ?? String(err)}`, { cause: err });
   } finally {
     await Promise.all(handles.map(h => h.close().catch(() => {})));
-    await ws.dispose(line => ctx.log(line));
+    await ws?.dispose(line => ctx.log(line));
   }
 }
