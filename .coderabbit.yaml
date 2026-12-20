@@ -1,0 +1,15 @@
+# yaml-language-server: $schema=https://www.coderabbit.ai/integrations/schema.v2.json
+reviews:
+  # "chill" is the default, kept explicit here. Use "quiet" for only the most important findings.
+  profile: chill
+  auto_review:
+    # No automatic re-review on each push. Ask with "@coderabbitai review".
+    auto_incremental_review: false
+  path_instructions:
+    # What matters for this project, so reviews spend less on unlikely cases.
+    - path: "**/*"
+      instructions: |
+        anpan-os is a self-hosted home server OS run by one person or a few trusted admins.
+        Report security, permission and data-loss problems in full.
+        Leave out races that need two admins changing the same item within moments,
+        unless they lose data or cross a permission boundary.
