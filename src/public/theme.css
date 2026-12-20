@@ -1,0 +1,297 @@
+/*
+ * Light and dark themes, done with color tokens so that components keep their ordinary
+ * Tailwind classes (`bg-gray-900`, `text-gray-500`, …) and follow the theme by themselves.
+ *
+ * `data-theme` on <html> picks the theme (stores/themeStore.ts, and the inline script in
+ * index.html before the first paint). The same attribute on any element inside the page
+ * draws that part in that theme: `data-theme="dark"` keeps terminal output dark.
+ *
+ * Text and surfaces share Tailwind's gray scale but need opposite changes, so they are
+ * separate tokens:
+ *   - surfaces and borders: `--color-*`, what `bg-*` and `border-*` read;
+ *   - text: `--ink-*`, which `text-*` reads (the @theme below).
+ *
+ * Text grays up to 700 meet WCAG AA (4.5:1) on the page, card and control surfaces
+ * (gray-950, 900, 800) in both themes; tests/theme-contrast.test.ts holds them to it.
+ *
+ * Every variable set for light must be set for dark too, or a dark part of a light page
+ * would keep the light value (also tested).
+ */
+
+/* `inline`: `text-gray-500` becomes `color: var(--ink-gray-500)`, resolved on the element
+   itself, so a `data-theme` part of the page gets its own theme's ink. */
+@theme inline {
+  --text-color-white: var(--ink-white);
+
+  --text-color-gray-50: var(--ink-gray-50);
+  --text-color-gray-100: var(--ink-gray-100);
+  --text-color-gray-200: var(--ink-gray-200);
+  --text-color-gray-300: var(--ink-gray-300);
+  --text-color-gray-400: var(--ink-gray-400);
+  --text-color-gray-500: var(--ink-gray-500);
+  --text-color-gray-600: var(--ink-gray-600);
+  --text-color-gray-700: var(--ink-gray-700);
+  --text-color-gray-950: var(--ink-gray-950);
+
+  --text-color-red-100: var(--ink-red-100);
+  --text-color-red-200: var(--ink-red-200);
+  --text-color-red-300: var(--ink-red-300);
+  --text-color-red-400: var(--ink-red-400);
+  --text-color-red-500: var(--ink-red-500);
+  --text-color-red-600: var(--ink-red-600);
+  --text-color-amber-100: var(--ink-amber-100);
+  --text-color-amber-200: var(--ink-amber-200);
+  --text-color-amber-300: var(--ink-amber-300);
+  --text-color-amber-400: var(--ink-amber-400);
+  --text-color-amber-500: var(--ink-amber-500);
+  --text-color-amber-600: var(--ink-amber-600);
+  --text-color-yellow-100: var(--ink-yellow-100);
+  --text-color-yellow-200: var(--ink-yellow-200);
+  --text-color-yellow-300: var(--ink-yellow-300);
+  --text-color-yellow-400: var(--ink-yellow-400);
+  --text-color-yellow-500: var(--ink-yellow-500);
+  --text-color-yellow-600: var(--ink-yellow-600);
+  --text-color-yellow-700: var(--ink-yellow-700);
+  --text-color-green-100: var(--ink-green-100);
+  --text-color-green-200: var(--ink-green-200);
+  --text-color-green-300: var(--ink-green-300);
+  --text-color-green-400: var(--ink-green-400);
+  --text-color-green-500: var(--ink-green-500);
+  --text-color-green-600: var(--ink-green-600);
+  --text-color-emerald-300: var(--ink-emerald-300);
+  --text-color-emerald-400: var(--ink-emerald-400);
+  --text-color-emerald-500: var(--ink-emerald-500);
+  --text-color-blue-100: var(--ink-blue-100);
+  --text-color-blue-200: var(--ink-blue-200);
+  --text-color-blue-300: var(--ink-blue-300);
+  --text-color-blue-400: var(--ink-blue-400);
+  --text-color-blue-500: var(--ink-blue-500);
+  --text-color-sky-100: var(--ink-sky-100);
+  --text-color-sky-200: var(--ink-sky-200);
+  --text-color-sky-300: var(--ink-sky-300);
+  --text-color-sky-400: var(--ink-sky-400);
+  --text-color-sky-500: var(--ink-sky-500);
+  --text-color-violet-300: var(--ink-violet-300);
+  --text-color-violet-400: var(--ink-violet-400);
+  --text-color-purple-300: var(--ink-purple-300);
+  --text-color-purple-400: var(--ink-purple-400);
+
+  /* `border-gray-900` is a faint line on the page, but `--color-gray-900` is white in the
+     light theme, so lines have their own token. */
+  --border-color-gray-900: var(--line-gray-900);
+
+  /* Switch tracks under their white thumb: `bg-switch-off`, and `bg-switch-on` for amber. */
+  --color-switch-off: var(--switch-off);
+  --color-switch-on: var(--switch-on);
+  --divide-color-gray-900: var(--line-gray-900);
+}
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --color-gray-500: theme(--color-gray-500);
+  --color-gray-600: theme(--color-gray-600);
+  --color-gray-700: theme(--color-gray-700);
+  --color-gray-800: theme(--color-gray-800);
+  --color-gray-900: theme(--color-gray-900);
+  --color-gray-950: theme(--color-gray-950);
+
+  --color-red-900: theme(--color-red-900);
+  --color-red-950: theme(--color-red-950);
+  --color-amber-900: theme(--color-amber-900);
+  --color-amber-950: theme(--color-amber-950);
+  --color-green-900: theme(--color-green-900);
+  --color-green-950: theme(--color-green-950);
+  --color-blue-900: theme(--color-blue-900);
+  --color-blue-950: theme(--color-blue-950);
+  --color-sky-900: theme(--color-sky-900);
+  --color-sky-950: theme(--color-sky-950);
+  --color-purple-900: theme(--color-purple-900);
+  --color-purple-950: theme(--color-purple-950);
+
+  --ink-white: #ffffff;
+  --ink-gray-50: #f9fafb;
+  --ink-gray-100: #f3f4f6;
+  --ink-gray-200: #e5e7eb;
+  --ink-gray-300: #d1d5dc;
+  --ink-gray-400: #b9bfcb;
+  --ink-gray-500: #a7aebc;
+  --ink-gray-600: #959dac;
+  --ink-gray-700: #8b93a3;
+  /* Dark text on a bright fill, such as an amber button: dark in both themes. */
+  --ink-gray-950: #030712;
+
+  --ink-red-100: theme(--color-red-100);
+  --ink-red-200: theme(--color-red-200);
+  --ink-red-300: theme(--color-red-300);
+  --ink-red-400: theme(--color-red-400);
+  /* The 500/600 shades as text fall short on a dark card, so they are drawn a step lighter. */
+  --ink-red-500: theme(--color-red-400);
+  --ink-red-600: theme(--color-red-400);
+  --ink-amber-100: theme(--color-amber-100);
+  --ink-amber-200: theme(--color-amber-200);
+  --ink-amber-300: theme(--color-amber-300);
+  --ink-amber-400: theme(--color-amber-400);
+  --ink-amber-500: theme(--color-amber-500);
+  --ink-amber-600: theme(--color-amber-500);
+  --ink-yellow-100: theme(--color-yellow-100);
+  --ink-yellow-200: theme(--color-yellow-200);
+  --ink-yellow-300: theme(--color-yellow-300);
+  --ink-yellow-400: theme(--color-yellow-400);
+  --ink-yellow-500: theme(--color-yellow-500);
+  --ink-yellow-600: theme(--color-yellow-500);
+  --ink-yellow-700: theme(--color-yellow-500);
+  --ink-green-100: theme(--color-green-100);
+  --ink-green-200: theme(--color-green-200);
+  --ink-green-300: theme(--color-green-300);
+  --ink-green-400: theme(--color-green-400);
+  --ink-green-500: theme(--color-green-500);
+  --ink-green-600: theme(--color-green-500);
+  --ink-emerald-300: theme(--color-emerald-300);
+  --ink-emerald-400: theme(--color-emerald-400);
+  --ink-emerald-500: theme(--color-emerald-500);
+  --ink-blue-100: theme(--color-blue-100);
+  --ink-blue-200: theme(--color-blue-200);
+  --ink-blue-300: theme(--color-blue-300);
+  --ink-blue-400: theme(--color-blue-400);
+  --ink-blue-500: theme(--color-blue-400);
+  --ink-sky-100: theme(--color-sky-100);
+  --ink-sky-200: theme(--color-sky-200);
+  --ink-sky-300: theme(--color-sky-300);
+  --ink-sky-400: theme(--color-sky-400);
+  --ink-sky-500: theme(--color-sky-500);
+  --ink-violet-300: theme(--color-violet-300);
+  --ink-violet-400: theme(--color-violet-400);
+  --ink-purple-300: theme(--color-purple-300);
+  --ink-purple-400: theme(--color-purple-400);
+
+  --line-gray-900: theme(--color-gray-900);
+
+  --switch-off: theme(--color-gray-700);
+  --switch-on: theme(--color-amber-500);
+
+  --scrollbar-thumb: theme(--color-gray-700);
+  --scrollbar-thumb-hover: theme(--color-gray-500);
+  /* Behind the Monaco editor while it loads: its own background. */
+  --editor-bg: #1e1e1e;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* Page 950, cards 900 (white), controls and hairlines 800, borders and buttons 700. */
+  --color-gray-500: #99a1af;
+  --color-gray-600: #bcc2cd;
+  --color-gray-700: #d2d6de;
+  --color-gray-800: #e5e7eb;
+  --color-gray-900: #ffffff;
+  --color-gray-950: #f3f4f6;
+
+  /* Dark tints (badges, toasts, the selected file) become pale ones. */
+  --color-red-900: theme(--color-red-200);
+  --color-red-950: theme(--color-red-50);
+  --color-amber-900: theme(--color-amber-200);
+  --color-amber-950: theme(--color-amber-100);
+  --color-green-900: theme(--color-green-200);
+  --color-green-950: theme(--color-green-50);
+  --color-blue-900: theme(--color-blue-200);
+  --color-blue-950: theme(--color-blue-100);
+  --color-sky-900: theme(--color-sky-100);
+  --color-sky-950: theme(--color-sky-50);
+  --color-purple-900: theme(--color-purple-100);
+  --color-purple-950: theme(--color-purple-50);
+
+  --line-gray-900: #e5e7eb;
+
+  /* The surface grays and amber-500 are too pale for a white thumb (WCAG asks 3:1). */
+  --switch-off: #7c8494;
+  --switch-on: theme(--color-amber-600);
+
+  --ink-white: #101828;
+  --ink-gray-50: #101828;
+  --ink-gray-100: #101828;
+  --ink-gray-200: #1e2939;
+  --ink-gray-300: #2f3a4c;
+  --ink-gray-400: #3f495a;
+  --ink-gray-500: #4a5466;
+  --ink-gray-600: #535c6e;
+  --ink-gray-700: #5b6476;
+  --ink-gray-950: #030712;
+
+  /* Accent text: the pale shades made for a dark page are unreadable on a light one. */
+  --ink-red-100: theme(--color-red-700);
+  --ink-red-200: theme(--color-red-700);
+  --ink-red-300: theme(--color-red-700);
+  --ink-red-400: theme(--color-red-700);
+  --ink-red-500: theme(--color-red-700);
+  --ink-red-600: theme(--color-red-700);
+  --ink-amber-100: theme(--color-amber-800);
+  --ink-amber-200: theme(--color-amber-800);
+  --ink-amber-300: theme(--color-amber-800);
+  --ink-amber-400: theme(--color-amber-800);
+  --ink-amber-500: theme(--color-amber-800);
+  --ink-amber-600: theme(--color-amber-800);
+  --ink-yellow-100: theme(--color-yellow-800);
+  --ink-yellow-200: theme(--color-yellow-800);
+  --ink-yellow-300: theme(--color-yellow-800);
+  --ink-yellow-400: theme(--color-yellow-800);
+  --ink-yellow-500: theme(--color-yellow-800);
+  --ink-yellow-600: theme(--color-yellow-800);
+  --ink-yellow-700: theme(--color-yellow-800);
+  --ink-green-100: theme(--color-green-800);
+  --ink-green-200: theme(--color-green-800);
+  --ink-green-300: theme(--color-green-800);
+  --ink-green-400: theme(--color-green-800);
+  --ink-green-500: theme(--color-green-800);
+  --ink-green-600: theme(--color-green-800);
+  --ink-emerald-300: theme(--color-emerald-800);
+  --ink-emerald-400: theme(--color-emerald-800);
+  --ink-emerald-500: theme(--color-emerald-800);
+  --ink-blue-100: theme(--color-blue-700);
+  --ink-blue-200: theme(--color-blue-700);
+  --ink-blue-300: theme(--color-blue-700);
+  --ink-blue-400: theme(--color-blue-700);
+  --ink-blue-500: theme(--color-blue-700);
+  --ink-sky-100: theme(--color-sky-800);
+  --ink-sky-200: theme(--color-sky-800);
+  --ink-sky-300: theme(--color-sky-800);
+  --ink-sky-400: theme(--color-sky-800);
+  --ink-sky-500: theme(--color-sky-800);
+  --ink-violet-300: theme(--color-violet-700);
+  --ink-violet-400: theme(--color-violet-700);
+  --ink-purple-300: theme(--color-purple-700);
+  --ink-purple-400: theme(--color-purple-700);
+
+  --scrollbar-thumb: #b8beca;
+  --scrollbar-thumb-hover: #8b93a3;
+  --editor-bg: #fffffe;
+}
+
+/* In the light theme `text-white` means "the strongest text", which is dark. On a solid
+   colored fill, and inside it, it stays white. */
+[data-theme="light"] :is(
+  .bg-red-500, .bg-red-500\/90, .bg-red-600, .bg-red-700,
+  .bg-amber-600, .bg-amber-700,
+  .bg-green-600, .bg-green-700,
+  .bg-emerald-600, .bg-emerald-700,
+  .bg-blue-500, .bg-blue-600, .bg-blue-700,
+  .bg-sky-600, .bg-sky-700,
+  .bg-indigo-600, .bg-indigo-700,
+  .bg-violet-600, .bg-violet-700,
+  .bg-purple-600, .bg-purple-700
+) {
+  --ink-white: #ffffff;
+}
+
+/* Placeholders are text too, but `placeholder-gray-*` reads the surface token. */
+.placeholder-gray-500::placeholder { color: var(--ink-gray-500); }
+.placeholder-gray-600::placeholder { color: var(--ink-gray-600); }
+
+/* A `data-theme` part of the page starts from its own theme's text color, not the page's.
+   In the base layer, so any text class on the element wins. */
+@layer base {
+  :where([data-theme]) {
+    color: var(--ink-gray-200);
+  }
+}

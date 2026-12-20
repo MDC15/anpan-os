@@ -23,7 +23,7 @@ export function Switch({ checked, onChange, label, hint, disabled = false }: {
         aria-describedby={hint ? `${id}-hint` : undefined}
         disabled={disabled}
         onClick={() => onChange(!checked)}
-        className={`relative inline-flex w-9 h-5 mt-0.5 shrink-0 rounded-full transition-colors disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 ${checked ? "bg-amber-500" : "bg-gray-700"}`}
+        className={`relative inline-flex w-9 h-5 mt-0.5 shrink-0 rounded-full transition-colors disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 ${checked ? "bg-switch-on" : "bg-switch-off"}`}
       >
         <span className={`inline-block w-3.5 h-3.5 rounded-full bg-white shadow transition-transform mt-[3px] ${checked ? "translate-x-[18px]" : "translate-x-[3px]"}`} />
       </button>

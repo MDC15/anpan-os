@@ -5,6 +5,7 @@ import { Dialog } from "../../components/Dialog";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { api } from "../../lib/api";
 import { useToastStore } from "../../stores/toastStore";
+import { useMonacoTheme } from "../../stores/themeStore";
 import { useFileStore } from "../../stores/fileStore";
 import { useRouter } from "../../router";
 import { useJobsStore, runningJobFor, readStartAnswer, type JobSummary } from "../../stores/jobsStore";
@@ -163,6 +164,7 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
   initialContent?:  string;
   initialMeta?:     InstallMeta;
 }) {
+  const monacoTheme = useMonacoTheme();
   // The stack this dialog's install created, once it is done. Edits made while the install
   // ran are only in this dialog, so it stays open as that stack's editor: Deploy sends them.
   const [installed, setInstalled] = useState<string | null>(null);
@@ -945,11 +947,11 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
               <Editor
                 height="100%"
                 defaultLanguage="yaml"
-                theme="vs-dark"
+                theme={monacoTheme}
                 value={yamlContent}
                 onChange={val => { setYamlContent(val ?? ""); if (isEdit) setNonAppConfigTouched(true); }}
                 loading={
-                  <div className="h-full bg-[#1e1e1e] flex items-center justify-center text-gray-600 text-sm">
+                  <div className="h-full bg-(--editor-bg) flex items-center justify-center text-gray-600 text-sm">
                     Loading editor…
                   </div>
                 }
@@ -979,7 +981,7 @@ function GuidedStackDialogInner({ mode, stack, onClose, onDone, initialContent, 
 
           {/* Persisted install log — edit mode only */}
           {isEdit && activeTab === "install-log" && (
-            <pre className="h-full bg-black rounded-lg border border-gray-700 p-3 text-xs text-green-400 font-mono overflow-y-auto whitespace-pre-wrap">
+            <pre data-theme="dark" className="h-full bg-black rounded-lg border border-gray-700 p-3 text-xs text-green-400 font-mono overflow-y-auto whitespace-pre-wrap">
               {installLogBusy
                 ? <span className="text-gray-600">Loading…</span>
                 : installLog ?? <span className="text-gray-600">No install log found.</span>

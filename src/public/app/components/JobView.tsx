@@ -116,6 +116,7 @@ export function JobView({ jobId, onFinished, logHeight = "h-64", fill = false }:
         }}
         tabIndex={0}
         aria-label={`Log of ${job.title}`}
+        data-theme="dark"
         className={`${fill ? "flex-1 min-h-48" : logHeight} bg-black rounded-lg border border-gray-700 p-3 text-xs text-green-400 font-mono overflow-y-auto whitespace-pre-wrap break-words`}
       >
         {log && log.firstSeq > 0 ? `… ${log.firstSeq} earlier lines are in the stack's install log\n` : ""}
