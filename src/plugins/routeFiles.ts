@@ -12,6 +12,7 @@ import { ARCHIVE_KINDS, jobs, type JobSummary } from "../lib/jobs";
 import { DEFAULT_ARCHIVE_LIMITS, archiveKind, compressToZip, extractArchive } from "../lib/archives";
 import { parseFile } from "music-metadata";
 import NodeID3 from "node-id3";
+import { ART_MAX_BYTES, ART_TYPES, invalidChange, readEditableTags, removeArt, sniffArtType, writeArt, writeTagChanges } from "../lib/id3-tags";
 import { StreamAggregator, drainStream } from "../lib/sse";
 import { abandonUpload, checkChunkQuery, receiveChunk, sweepStaleUploads } from "../lib/chunked-upload";
 import type { SSEMsg } from "../lib/sse";
@@ -212,6 +213,26 @@ function forbidden()   { return Response.json({ error: "Access denied" },     { 
 function notFound()    { return Response.json({ error: "Not found" },          { status: 404 }); }
 function tooLarge()    { return Response.json({ error: "File too large" },     { status: 413 }); }
 function serverError() { return Response.json({ error: "Internal server error" }, { status: 500 }); }
+
+/** Longest single-line tag value accepted; far past any real title or name. */
+const TAG_TEXT_MAX = 1024;
+/** Longest comment or lyrics accepted. */
+const TAG_LONG_TEXT_MAX = 64 * 1024;
+
+/**
+ * The guarded path of an existing MP3 for the tag routes, or the response refusing it.
+ *
+ * MP3 only: ID3 is MP3's tagging format, and node-id3 would prepend a tag to anything else.
+ */
+async function mp3Target(path: string): Promise<string | Response> {
+  let resolved: string;
+  try { resolved = guardPath(path); } catch { return forbidden(); }
+  if (extname(resolved).toLowerCase() !== ".mp3") {
+    return Response.json({ error: "Only MP3 files can be tagged" }, { status: 422 });
+  }
+  if (!(await stat(resolved).catch(() => null))?.isFile()) return notFound();
+  return resolved;
+}
 
 /**
  * 202 with the archive job `start` starts, or 409 with the compress or extract already running.
@@ -840,63 +861,123 @@ export function filesPlugin(jwtSecret: string) {
     }, { query: t.Object({ q: t.String() }) })
 
     /**
+     * GET /api/files/audio-tags?path= — the ID3 frames the tag editor shows, as written.
+     *
+     * Unlike /audio-meta, which describes any audio file through music-metadata, this reads the
+     * MP3's own frames: the editor saves back what it loads, so it must load what is there.
+     */
+    .get("/audio-tags", async ({ query }) => {
+      const target = await mp3Target(query.path);
+      if (target instanceof Response) return target;
+      try {
+        return await readEditableTags(target);
+      } catch {
+        return Response.json({ error: "Could not read the tags of this file" }, { status: 422 });
+      }
+    }, {
+      query: t.Object({ path: t.String() }),
+      detail: { summary: "Read the editable ID3 tags of an MP3" },
+    })
+
+    /**
      * POST /api/files/audio-tags — write ID3 tags to an MP3.
      *
      * MP3 only: node-id3 writes ID3 frames, which is not the tagging format FLAC or MP4
      * use. Editing those would mean remuxing through ffmpeg — a whole-file rewrite to
      * change one string — so they are refused here rather than silently mishandled.
      *
-     * Uses update() rather than write(): update merges into the existing tag, so frames
-     * this UI does not expose — embedded art above all — survive an edit instead of being
-     * dropped on the first save.
+     * Merges into the existing tag rather than replacing it, so frames this request does not
+     * name — embedded art above all — survive an edit instead of being dropped on the first
+     * save. A field left out is left alone; an empty one is removed.
      */
     .post("/audio-tags", async ({ body }) => {
-      let resolved: string;
-      try { resolved = guardPath(body.path); } catch { return forbidden(); }
+      const { path, ...changes } = body;
+      const target = await mp3Target(path);
+      if (target instanceof Response) return target;
 
-      if (extname(resolved).toLowerCase() !== ".mp3") {
-        return Response.json({ error: "Only MP3 files can be tagged" }, { status: 422 });
-      }
-      if (!(await Bun.file(resolved).exists())) return notFound();
-
-      // Undefined leaves a frame untouched; empty string clears it. Without this
-      // distinction a UI that omits a field would silently wipe it.
-      const tags: Record<string, string> = {};
-      for (const key of ["title", "artist", "album", "genre", "year", "trackNumber"] as const) {
-        const value = body[key];
-        if (value !== undefined) tags[key] = value;
-      }
-
-      if (Object.keys(tags).length === 0) {
+      if (Object.values(changes).every(v => v === undefined)) {
         return Response.json({ error: "No tags supplied" }, { status: 422 });
       }
+      const invalid = invalidChange(changes);
+      if (invalid) return Response.json({ error: invalid }, { status: 422 });
 
       try {
-        const result = NodeID3.update(tags, resolved);
-        if (result !== true) {
-          return Response.json(
-            { error: result instanceof Error ? result.message : "Failed to write tags" },
-            { status: 500 },
-          );
-        }
+        return { ok: true, written: writeTagChanges(target, changes) };
       } catch (err) {
         return Response.json(
           { error: err instanceof Error ? err.message : "Failed to write tags" },
           { status: 500 },
         );
       }
-
-      return { ok: true };
     }, {
       body: t.Object({
         path:        t.String(),
-        title:       t.Optional(t.String()),
-        artist:      t.Optional(t.String()),
-        album:       t.Optional(t.String()),
-        genre:       t.Optional(t.String()),
-        year:        t.Optional(t.String()),
-        trackNumber: t.Optional(t.String()),
+        title:       t.Optional(t.String({ maxLength: TAG_TEXT_MAX })),
+        artist:      t.Optional(t.String({ maxLength: TAG_TEXT_MAX })),
+        album:       t.Optional(t.String({ maxLength: TAG_TEXT_MAX })),
+        albumArtist: t.Optional(t.String({ maxLength: TAG_TEXT_MAX, description: "TPE2" })),
+        year:        t.Optional(t.String({ pattern: "^(\\d{4})?$", description: "Four digits, or empty to remove" })),
+        trackNumber: t.Optional(t.String({ pattern: "^([1-9]\\d{0,3}(/[1-9]\\d{0,3})?)?$", description: "\"3\" or \"3/12\"" })),
+        discNumber:  t.Optional(t.String({ pattern: "^([1-9]\\d{0,3}(/[1-9]\\d{0,3})?)?$", description: "TPOS: \"1\" or \"1/2\"" })),
+        genre:       t.Optional(t.String({ maxLength: TAG_TEXT_MAX })),
+        composer:    t.Optional(t.String({ maxLength: TAG_TEXT_MAX })),
+        lyricist:    t.Optional(t.String({ maxLength: TAG_TEXT_MAX, description: "TEXT" })),
+        conductor:   t.Optional(t.String({ maxLength: TAG_TEXT_MAX })),
+        publisher:   t.Optional(t.String({ maxLength: TAG_TEXT_MAX })),
+        copyright:   t.Optional(t.String({ maxLength: TAG_TEXT_MAX })),
+        bpm:         t.Optional(t.String({ pattern: "^([1-9]\\d{0,2})?$" })),
+        comment:     t.Optional(t.String({ maxLength: TAG_LONG_TEXT_MAX })),
+        lyrics:      t.Optional(t.String({ maxLength: TAG_LONG_TEXT_MAX, description: "Unsynchronised lyrics (USLT)" })),
       }),
+      detail: { summary: "Write ID3 tags to an MP3; an empty value removes a tag" },
+    })
+
+    /**
+     * PUT /api/files/audio-art — make an uploaded JPEG or PNG an MP3's front cover.
+     *
+     * The upload's declared type is the client's say-so; the bytes are sniffed, as for an
+     * avatar, so the picture frame never claims a type its contents are not.
+     */
+    .put("/audio-art", async ({ body }) => {
+      const target = await mp3Target(body.path);
+      if (target instanceof Response) return target;
+
+      const bytes = new Uint8Array(await body.file.arrayBuffer());
+      const mime = sniffArtType(bytes);
+      if (!mime) return Response.json({ error: "Artwork must be a JPEG or PNG image" }, { status: 422 });
+
+      try {
+        writeArt(target, bytes, mime);
+      } catch (err) {
+        return Response.json(
+          { error: err instanceof Error ? err.message : "Failed to write artwork" },
+          { status: 500 },
+        );
+      }
+      return { ok: true, art: { mime, size: bytes.length } };
+    }, {
+      body: t.Object({
+        path: t.String(),
+        file: t.File({ type: [...ART_TYPES], maxSize: ART_MAX_BYTES }),
+      }),
+      detail: { summary: "Replace an MP3's embedded artwork (multipart: path, file)" },
+    })
+
+    /** DELETE /api/files/audio-art?path= — remove an MP3's embedded artwork. */
+    .delete("/audio-art", async ({ query }) => {
+      const target = await mp3Target(query.path);
+      if (target instanceof Response) return target;
+      try {
+        return { ok: true, removed: removeArt(target) };
+      } catch (err) {
+        return Response.json(
+          { error: err instanceof Error ? err.message : "Failed to remove artwork" },
+          { status: 500 },
+        );
+      }
+    }, {
+      query: t.Object({ path: t.String() }),
+      detail: { summary: "Remove an MP3's embedded artwork" },
     })
 
     /**
