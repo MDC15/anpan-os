@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from "react";
-import { Menu, X, LayoutGrid, FolderOpen, Activity, Network, RotateCcw, PowerOff, ShoppingBag, HardDrive, Archive, UserRound, LogOut, ChevronDown, SquareTerminal, Settings2 } from "lucide-react";
+import { Menu, X, LayoutGrid, FolderOpen, Activity, Network, RotateCcw, PowerOff, ShoppingBag, HardDrive, Archive, UserRound, LogOut, ChevronDown, SquareTerminal, Settings2, Music } from "lucide-react";
 import { DoctorDialog }   from "../../components/DoctorDialog";
 import { DiskCleanupDialog } from "../../components/DiskCleanupDialog";
 import { VersionDialog }  from "../../components/VersionDialog";
@@ -33,6 +33,7 @@ const MENU_ITEMS: NavItem[] = [
   { icon: <FolderOpen   size={14} />, label: "Files",      path: "/files",  section: "Navigation", newTab: true },
   { icon: <ShoppingBag  size={14} />, label: "App Store",  path: "/store",  section: "Navigation" },
   { icon: <Archive      size={14} />, label: "Backups",    path: "/backups", section: "Navigation" },
+  { icon: <Music        size={14} />, label: "Music Player", path: "/music", section: "Navigation" },
   { icon: <SquareTerminal size={14} />, label: "Terminal", path: "/terminal", section: "Tools", newTab: true, feature: "terminal" },
   { icon: <Activity     size={14} />, label: "Doctor",     path: "/doctor", section: "Tools"      },
   { icon: <Network      size={14} />, label: "Port Scan",  path: "/ports",  section: "Tools"      },

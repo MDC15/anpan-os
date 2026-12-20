@@ -15,10 +15,15 @@ import { AccountPage }      from "./pages/AccountPage";
 import { BackupsPage }      from "./pages/BackupsPage";
 import { TerminalPage }     from "./pages/TerminalPage";
 import { ServerSettingsPage } from "./pages/ServerSettingsPage";
+import { MusicPlayerPage }  from "./pages/MusicPlayerPage";
+import { MusicShell }       from "./pages/music/MusicShell";
 
-/** The app: the current page, and over any of them a restart or shutdown in progress. */
+/**
+ * The app: the current page, and over any of them a restart or shutdown in progress. The
+ * Music Player's audio and bar sit beside the page, so playback outlives navigation.
+ */
 export function App() {
-  return <><CurrentPage /><PowerDialog /></>;
+  return <><CurrentPage /><MusicShell /><PowerDialog /></>;
 }
 
 function CurrentPage() {
@@ -71,6 +76,7 @@ function CurrentPage() {
   if (path === "/settings" || path.startsWith("/settings/")) return <><ServerSettingsPage onNavigate={navigate} /><ToastContainer /></>;
   if (path.startsWith("/terminal")) return <><TerminalPage onNavigate={navigate} /><ToastContainer /></>;
   if (path.startsWith("/backups")) return <><BackupsPage onNavigate={navigate} /><ToastContainer /></>;
+  if (path === "/music" || path.startsWith("/music/")) return <><MusicPlayerPage onNavigate={navigate} /><ToastContainer /></>;
 
   return <><HomePage onNavigate={navigate} /><ToastContainer /></>;
 }

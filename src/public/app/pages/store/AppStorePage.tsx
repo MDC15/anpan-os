@@ -57,7 +57,7 @@ export function AppStorePage({ onNavigate }: { onNavigate: (path: string) => voi
   const visibleErrors = fetchErrors.filter(e => !dismissedErrors.has(e));
 
   return (
-    <div className="flex flex-col h-screen bg-gray-950 text-white overflow-hidden">
+    <div className="flex flex-col h-app bg-gray-950 text-white overflow-hidden">
       <TopBar
         version={version}
         onNavigate={onNavigate}

@@ -153,7 +153,7 @@ export function HomePage({ onNavigate }: {
   // ── Render ────────────────────────────────────────────────────────────────
 
   return (
-    <div className="h-screen bg-gray-950 text-white flex flex-col overflow-hidden">
+    <div className="h-app bg-gray-950 text-white flex flex-col overflow-hidden">
 
       <TopBar
         version={version}
@@ -259,6 +259,21 @@ export function HomePage({ onNavigate }: {
                 <p className="text-xs text-gray-600 mt-0.5">File manager</p>
               </div>
             </a>
+
+            {/* Music Player tile — the same tab, where playback carries on across pages */}
+            <button
+              type="button"
+              onClick={() => onNavigate("/music")}
+              className="bg-gray-900 border border-dashed border-gray-700 rounded-2xl p-5 flex flex-col items-center gap-3 cursor-pointer hover:border-amber-500/50 hover:bg-gray-800/50 hover:scale-[1.02] transition-all select-none"
+            >
+              <div className="w-16 h-16 rounded-2xl bg-gray-800 border border-gray-700 flex items-center justify-center text-4xl" aria-hidden="true">
+                🎵
+              </div>
+              <div className="text-center">
+                <p className="text-sm text-gray-200 font-medium">Music Player</p>
+                <p className="text-xs text-gray-600 mt-0.5">Playlists &amp; queue</p>
+              </div>
+            </button>
 
             {/* New Stack tile */}
             <div

@@ -1,0 +1,220 @@
+import { useEffect, useRef } from "react";
+import { Maximize2, X } from "lucide-react";
+import { useRouter } from "../../router";
+import { useAuthStore } from "../../stores/authStore";
+import { attachAudioEngine, artUrl, useMusicStore } from "../../stores/musicStore";
+import type { AudioEngine } from "../../stores/musicStore";
+import { CoverArt, SeekBar, TransportButtons, VolumeControl, formatTime, trackLabel, useNowPlaying } from "./PlayerControls";
+import { AddToPlaylistDialog, SaveQueueDialog } from "./PlaylistDialogs";
+
+/** Height of the mini-player bar; pages leave this much room at the bottom while it shows. */
+const BAR_HEIGHT = "4rem";
+/** How often, at most, the player's state is written to localStorage. */
+const PERSIST_EVERY_MS = 2000;
+
+/** An {@link AudioEngine} over one <audio> element. */
+function engineFor(audio: HTMLAudioElement): AudioEngine {
+  return {
+    load(src, startAt, autoplay) {
+      audio.src = src;
+      if (startAt > 0) {
+        // The position can only be set once the browser knows the duration.
+        audio.addEventListener("loadedmetadata", () => {
+          if (Number.isFinite(audio.duration)) audio.currentTime = Math.min(startAt, audio.duration);
+        }, { once: true });
+      }
+      if (autoplay) this.play();
+    },
+    play() {
+      // A rejected play is either superseded by the next load (AbortError) or refused by the
+      // browser's autoplay rule; either way the pause event has said what the state is.
+      audio.play().catch(() => undefined);
+    },
+    pause() { audio.pause(); },
+    seek(seconds) { if (Number.isFinite(audio.duration)) audio.currentTime = Math.min(seconds, audio.duration); else audio.currentTime = seconds; },
+    setVolume(volume, muted) { audio.volume = volume; audio.muted = muted; },
+    stop() {
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+    },
+  };
+}
+
+/** Keeps the operating system's media controls (lock screen, media keys) in step. */
+function useMediaSession() {
+  const { track, meta } = useNowPlaying();
+  const playing = useMusicStore(s => s.playing);
+
+  useEffect(() => {
+    if (!("mediaSession" in navigator)) return;
+    const s = useMusicStore.getState;
+    const handlers: [MediaSessionAction, MediaSessionActionHandler][] = [
+      ["play", () => s().play()],
+      ["pause", () => s().pause()],
+      ["stop", () => s().pause()],
+      ["previoustrack", () => s().previous()],
+      ["nexttrack", () => s().next()],
+      ["seekbackward", d => s().seek(s().position - (d.seekOffset ?? 10))],
+      ["seekforward", d => s().seek(s().position + (d.seekOffset ?? 10))],
+      ["seekto", d => { if (d.seekTime !== undefined) s().seek(d.seekTime); }],
+    ];
+    for (const [action, handler] of handlers) {
+      try { navigator.mediaSession.setActionHandler(action, handler); } catch { /* unsupported action */ }
+    }
+    return () => {
+      for (const [action] of handlers) {
+        try { navigator.mediaSession.setActionHandler(action, null); } catch { /* unsupported action */ }
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!("mediaSession" in navigator) || typeof MediaMetadata === "undefined") return;
+    if (!track) { navigator.mediaSession.metadata = null; return; }
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title:  trackLabel(track, meta?.title),
+      artist: meta?.artist ?? "",
+      album:  meta?.album ?? "",
+      artwork: meta?.hasArt ? [{ src: new URL(artUrl(track.path), location.origin).href }] : [],
+    });
+  }, [track, meta]);
+
+  useEffect(() => {
+    if (!("mediaSession" in navigator)) return;
+    navigator.mediaSession.playbackState = track ? (playing ? "playing" : "paused") : "none";
+  }, [track, playing]);
+}
+
+/** The compact player shown at the foot of every page but the player's own. */
+function MiniPlayer({ onOpen }: { onOpen: () => void }) {
+  const { track, meta } = useNowPlaying();
+  const position = useMusicStore(s => s.position);
+  const duration = useMusicStore(s => s.duration);
+  if (!track) return null;
+  const title = trackLabel(track, meta?.title);
+  const subtitle = [meta?.artist, meta?.album].filter(Boolean).join(" · ");
+
+  return (
+    <section
+      aria-label="Music player"
+      style={{ height: BAR_HEIGHT }}
+      className="fixed inset-x-0 bottom-0 z-30 bg-gray-900/95 backdrop-blur border-t border-gray-800 flex items-center gap-3 px-3 sm:px-4"
+    >
+      {/* Progress where the seek bar does not fit. */}
+      <div className="sm:hidden absolute inset-x-0 top-0 h-0.5 bg-gray-800" aria-hidden="true">
+        <div className="h-full bg-amber-500" style={{ width: `${duration > 0 ? (position / duration) * 100 : 0}%` }} />
+      </div>
+      <button type="button" onClick={onOpen} title="Open the Music Player"
+        className="flex items-center gap-3 min-w-0 flex-1 sm:flex-none sm:w-64 text-left rounded-lg focus-visible:outline-2 focus-visible:outline-amber-500">
+        <CoverArt path={track.path} hasArt={meta?.hasArt ?? false} className="w-10 h-10 rounded-md shrink-0" />
+        <span className="min-w-0">
+          <span className={`block text-sm truncate ${track.unavailable ? "text-gray-500 line-through" : "text-gray-100"}`}>{title}</span>
+          <span className="block text-xs text-gray-500 truncate">
+            {subtitle || <span className="sm:hidden tabular-nums">{formatTime(position)} / {formatTime(duration)}</span>}
+          </span>
+        </span>
+      </button>
+      <TransportButtons />
+      <div className="hidden sm:block flex-1 min-w-0"><SeekBar compact /></div>
+      <div className="hidden lg:block"><VolumeControl /></div>
+      <button type="button" onClick={onOpen} aria-label="Open the Music Player" title="Open the Music Player"
+        className="hidden sm:inline-flex w-8 h-8 items-center justify-center rounded-full text-gray-400 hover:text-white hover:bg-gray-800">
+        <Maximize2 size={15} aria-hidden="true" />
+      </button>
+      <button type="button" onClick={() => useMusicStore.getState().clearQueue()} aria-label="Stop and close the player" title="Stop and close"
+        className="w-8 h-8 pointer-coarse:w-11 pointer-coarse:h-11 inline-flex items-center justify-center rounded-full text-gray-500 hover:text-white hover:bg-gray-800">
+        <X size={15} aria-hidden="true" />
+      </button>
+    </section>
+  );
+}
+
+/**
+ * The Music Player's part of the app shell, mounted once beside the pages so it outlives
+ * every navigation: the <audio> element, the mini-player bar, the playlist dialogs, the OS
+ * media controls, and saving the player's state for the next visit.
+ *
+ * Only while signed in: on sign-out the player stops and forgets its state (the state saved
+ * for that user stays in localStorage and comes back when they sign in again).
+ */
+export function MusicShell() {
+  const view = useAuthStore(s => s.view);
+  const username = useAuthStore(s => s.username);
+  const signedIn = view === "app" && username !== "";
+  useEffect(() => {
+    if (!signedIn) useMusicStore.getState().reset();
+  }, [signedIn]);
+  if (!signedIn) return null;
+  return <SignedInPlayer username={username} />;
+}
+
+function SignedInPlayer({ username }: { username: string }) {
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const { path, navigate } = useRouter();
+  const hasQueue = useMusicStore(s => s.queue.tracks.length > 0);
+  const barShown = hasQueue && !(path === "/music" || path.startsWith("/music/"));
+
+  // The engine first, so restoring can already load the track it resumes.
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    attachAudioEngine(engineFor(audio));
+    const s = useMusicStore.getState;
+    const time = () => s().onTime(audio.currentTime, audio.duration);
+    const on: [string, () => void][] = [
+      ["playing", () => s().onPlaying(true)],
+      ["pause", () => s().onPlaying(false)],
+      ["timeupdate", time],
+      ["durationchange", time],
+      ["ended", () => s().onEnded()],
+      // A failed load with no src is the unload in stop(), not a track that cannot play.
+      ["error", () => { if (audio.getAttribute("src")) s().onError(); }],
+    ];
+    for (const [name, fn] of on) audio.addEventListener(name, fn);
+    return () => {
+      for (const [name, fn] of on) audio.removeEventListener(name, fn);
+      audio.pause();
+      attachAudioEngine(null);
+    };
+  }, []);
+
+  useEffect(() => {
+    useMusicStore.getState().restore(username);
+    void useMusicStore.getState().loadPlaylists();
+  }, [username]);
+
+  // Save at most every couple of seconds while anything changes (the position does, while
+  // playing), and once more as the page goes away.
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const unsubscribe = useMusicStore.subscribe(() => {
+      timer ??= setTimeout(() => { timer = null; useMusicStore.getState().persist(); }, PERSIST_EVERY_MS);
+    });
+    const flush = () => useMusicStore.getState().persist();
+    window.addEventListener("pagehide", flush);
+    return () => {
+      unsubscribe();
+      window.removeEventListener("pagehide", flush);
+      if (timer) clearTimeout(timer);
+      flush();
+    };
+  }, []);
+
+  // Pages leave room for the bar: see the h-app utility in global.css.
+  useEffect(() => {
+    document.documentElement.style.setProperty("--player-bar-h", barShown ? BAR_HEIGHT : "0px");
+    return () => { document.documentElement.style.setProperty("--player-bar-h", "0px"); };
+  }, [barShown]);
+
+  useMediaSession();
+
+  return (
+    <>
+      <audio ref={audioRef} preload="metadata" className="hidden" />
+      {barShown && <MiniPlayer onOpen={() => navigate("/music")} />}
+      <SaveQueueDialog />
+      <AddToPlaylistDialog />
+    </>
+  );
+}

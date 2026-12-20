@@ -1,0 +1,240 @@
+import { test, expect, beforeEach, afterEach, afterAll } from "bun:test";
+import { attachAudioEngine, useMusicStore } from "../src/public/app/stores/musicStore";
+import type { AudioEngine } from "../src/public/app/stores/musicStore";
+import { currentTrack } from "../src/public/app/lib/music-queue";
+import { useToastStore } from "../src/public/app/stores/toastStore";
+
+/**
+ * The Music Player's store, driven with the network and the <audio> element replaced: what
+ * a temporary playlist is, what Play Next and Add to Queue do to it, saving it, and resuming
+ * from localStorage.
+ *
+ * The store is one per process, shared with every test file `bun test` runs in it, so each
+ * test starts from its initial state with its own fakes, and puts fetch back at the end.
+ */
+
+/** What the fake engine was told, in order. */
+let calls: string[] = [];
+const fakeEngine: AudioEngine = {
+  load: (src, at, autoplay) => { calls.push(`load ${decodeURIComponent(src.split("path=")[1]!.split("&")[0]!)} @${at}${autoplay ? " play" : ""}`); },
+  play: () => { calls.push("play"); },
+  pause: () => { calls.push("pause"); },
+  seek: s => { calls.push(`seek ${s}`); },
+  setVolume: (v, m) => { calls.push(`volume ${v}${m ? " muted" : ""}`); },
+  stop: () => { calls.push("stop"); },
+};
+
+/** Requests the fake fetch saw, as "METHOD /path". */
+let requests: { method: string; path: string; body: unknown }[] = [];
+let routes: Record<string, (body: unknown, url: URL) => Response> = {};
+const realFetch = globalThis.fetch;
+const realStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+const stored = new Map<string, string>();
+
+beforeEach(() => {
+  calls = [];
+  requests = [];
+  routes = {};
+  stored.clear();
+  useMusicStore.setState(useMusicStore.getInitialState(), true);
+  useToastStore.setState(useToastStore.getInitialState(), true);
+  attachAudioEngine(fakeEngine);
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (k: string) => stored.get(k) ?? null,
+      setItem: (k: string, v: string) => { stored.set(k, v); },
+      removeItem: (k: string) => { stored.delete(k); },
+    },
+  });
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = input instanceof Request ? input : new Request(String(input), init);
+    const url = new URL(req.url);
+    const text = await req.text();
+    const body = text ? JSON.parse(text) : undefined;
+    requests.push({ method: req.method, path: url.pathname, body });
+    const handler = routes[`${req.method} ${url.pathname}`];
+    // Tags are asked for whenever a track loads; an empty answer is enough here.
+    if (!handler && url.pathname === "/api/files/audio-meta") return Response.json({ error: "none" }, { status: 422 });
+    return handler ? handler(body, url) : Response.json({ error: "offline" }, { status: 503 });
+  }) as unknown as typeof fetch;
+});
+
+afterEach(() => {
+  globalThis.fetch = realFetch;
+  attachAudioEngine(null);
+});
+
+afterAll(() => {
+  if (realStorage) Object.defineProperty(globalThis, "localStorage", realStorage);
+  else delete (globalThis as { localStorage?: Storage }).localStorage;
+  useMusicStore.setState(useMusicStore.getInitialState(), true);
+  useToastStore.setState(useToastStore.getInitialState(), true);
+});
+
+const store = () => useMusicStore.getState();
+const paths = () => store().queue.tracks.map(t => t.path);
+const now = () => currentTrack(store().queue)?.path ?? null;
+
+test("opening files makes a temporary playlist and plays the first", () => {
+  store().openFiles(["/m/a.mp3", "/m/b.mp3"]);
+  expect(paths()).toEqual(["/m/a.mp3", "/m/b.mp3"]);
+  expect(store().source).toEqual({ kind: "temp", name: null });
+  expect(now()).toBe("/m/a.mp3");
+  expect(calls).toEqual(["load /m/a.mp3 @0 play"]);
+});
+
+test("opening other files replaces the temporary playlist entirely", () => {
+  store().openFiles(["/m/a.mp3", "/m/b.mp3"]);
+  store().playNext(["/m/x.mp3"]);
+  store().openFiles(["/m/c.mp3"]);
+  expect(paths()).toEqual(["/m/c.mp3"]);
+  expect(store().source).toEqual({ kind: "temp", name: null });
+});
+
+test("Play Next goes after the current track; Add to Queue at the end; neither interrupts", () => {
+  store().openFiles(["/m/a.mp3", "/m/b.mp3"]);
+  calls = [];
+  store().addToQueue(["/m/z.mp3"]);
+  store().playNext(["/m/x.mp3"]);
+  expect(paths()).toEqual(["/m/a.mp3", "/m/x.mp3", "/m/b.mp3", "/m/z.mp3"]);
+  expect(now()).toBe("/m/a.mp3");
+  expect(calls).toEqual([]);
+});
+
+test("Add to Queue with nothing queued starts a temporary playlist, paused", () => {
+  store().addToQueue(["/m/a.mp3", "/m/b.mp3"]);
+  expect(store().source).toEqual({ kind: "temp", name: null });
+  expect(now()).toBe("/m/a.mp3");
+  expect(calls).toEqual(["load /m/a.mp3 @0"]);
+});
+
+test("a track ending moves on; the queue's end goes back to its start, paused; repeat one replays", () => {
+  store().openFiles(["/m/a.mp3", "/m/b.mp3"]);
+  store().onPlaying(true);
+  store().onEnded();
+  expect(now()).toBe("/m/b.mp3");
+  store().onEnded();
+  expect(now()).toBe("/m/a.mp3");
+  expect(calls.at(-1)).toBe("load /m/a.mp3 @0");
+  expect(store().playing).toBe(false);
+
+  store().cycleRepeat(); // all
+  store().cycleRepeat(); // one
+  calls = [];
+  store().onEnded();
+  expect(now()).toBe("/m/a.mp3");
+  expect(calls).toEqual(["seek 0", "play"]);
+});
+
+test("a track that cannot play is marked and skipped while playing", () => {
+  store().openFiles(["/m/gone.mp3", "/m/b.mp3"]);
+  store().onError();
+  expect(store().queue.tracks[0]!.unavailable).toBe(true);
+  expect(now()).toBe("/m/b.mp3");
+  expect(calls.at(-1)).toBe("load /m/b.mp3 @0 play");
+  // Next passes over it, with repeat all as without.
+  store().cycleRepeat();
+  store().next();
+  expect(now()).toBe("/m/b.mp3");
+});
+
+test("previous restarts a track past its first seconds, else goes back", () => {
+  store().openFiles(["/m/a.mp3", "/m/b.mp3"], 1);
+  store().onTime(10, 200);
+  store().previous();
+  expect(now()).toBe("/m/b.mp3");
+  expect(calls.at(-1)).toBe("seek 0");
+  store().onTime(1, 200);
+  store().previous();
+  expect(now()).toBe("/m/a.mp3");
+});
+
+test("Save as playlist turns the temporary playlist into a saved one", async () => {
+  routes["POST /api/music/playlists"] = body =>
+    Response.json({ id: 7, name: (body as { name: string }).name, trackCount: 2, createdAt: "", updatedAt: "", tracks: [] }, { status: 201 });
+  routes["GET /api/music/playlists"] = () => Response.json({ playlists: [] });
+  store().openFiles(["/m/a.mp3", "/m/b.mp3"]);
+  expect(await store().saveQueueAs("Mix")).toBeNull();
+  expect(requests.find(r => r.method === "POST")?.body).toEqual({ name: "Mix", paths: ["/m/a.mp3", "/m/b.mp3"] });
+  expect(store().source).toEqual({ kind: "playlist", id: 7, name: "Mix" });
+
+  // Changing the queue now marks it as differing from the saved playlist, not the playlist itself.
+  store().addToQueue(["/m/c.mp3"]);
+  expect(store().modified).toBe(true);
+  expect(requests.filter(r => r.method === "PATCH")).toEqual([]);
+});
+
+test("a name already taken comes back as the server's message", async () => {
+  routes["POST /api/music/playlists"] = () => Response.json({ error: 'A playlist named "Mix" already exists' }, { status: 409 });
+  store().openFiles(["/m/a.mp3"]);
+  expect(await store().saveQueueAs("Mix")).toBe('A playlist named "Mix" already exists');
+  expect(store().source?.kind).toBe("temp");
+});
+
+test("a saved playlist opens with its unavailable tracks marked, starting at a playable one", async () => {
+  routes["GET /api/music/playlists/3"] = () => Response.json({
+    id: 3, name: "Old", trackCount: 2, createdAt: "", updatedAt: "",
+    tracks: [{ path: "/m/gone.mp3", available: false }, { path: "/m/b.mp3", available: true }],
+  });
+  await store().openPlaylist(3);
+  expect(store().source).toEqual({ kind: "playlist", id: 3, name: "Old" });
+  expect(store().queue.tracks[0]!.unavailable).toBe(true);
+  expect(now()).toBe("/m/b.mp3");
+});
+
+test("an .m3u opens as a temporary playlist named after the file", async () => {
+  routes["GET /api/music/m3u"] = () => Response.json({
+    name: "road", tracks: [{ path: "/m/a.mp3", title: "A", available: true }],
+  });
+  await store().openM3u("/m/road.m3u");
+  expect(store().source).toEqual({ kind: "temp", name: "road" });
+  expect(store().queue.tracks[0]).toEqual({ path: "/m/a.mp3", title: "A" });
+});
+
+test("Play folder queues the folder's audio files by name, numbers in order", async () => {
+  routes["GET /api/files/list"] = () => Response.json([
+    { name: "10 Ten.mp3", path: "/m/10 Ten.mp3", isDir: false },
+    { name: "cover.jpg", path: "/m/cover.jpg", isDir: false },
+    { name: "2 Two.flac", path: "/m/2 Two.flac", isDir: false },
+    { name: "Sub", path: "/m/Sub", isDir: true },
+  ]);
+  await store().playFolder("/m");
+  expect(paths()).toEqual(["/m/2 Two.flac", "/m/10 Ten.mp3"]);
+});
+
+test("the queue is kept per user and restored paused where it was", () => {
+  store().restore("alice");
+  store().openFiles(["/m/a.mp3", "/m/b.mp3"], 1);
+  store().onTime(42, 180);
+  store().cycleRepeat();
+  store().persist();
+
+  useMusicStore.setState(useMusicStore.getInitialState(), true);
+  calls = [];
+  store().restore("bob");
+  expect(paths()).toEqual([]);
+
+  useMusicStore.setState(useMusicStore.getInitialState(), true);
+  calls = [];
+  store().restore("alice");
+  expect(paths()).toEqual(["/m/a.mp3", "/m/b.mp3"]);
+  expect(now()).toBe("/m/b.mp3");
+  expect(store().repeat).toBe("all");
+  expect(calls).toContain("load /m/b.mp3 @42");
+  expect(calls.some(c => c.endsWith("play"))).toBe(false);
+});
+
+test("a damaged saved state is ignored", () => {
+  stored.set("anpan.music.v1:alice", JSON.stringify({ queue: { tracks: [{ path: "/a" }], order: [3], cursor: 0 } }));
+  store().restore("alice");
+  expect(paths()).toEqual([]);
+});
+
+test("clearing the queue stops playback and forgets the temporary playlist", () => {
+  store().openFiles(["/m/a.mp3"]);
+  store().clearQueue();
+  expect(paths()).toEqual([]);
+  expect(store().source).toBeNull();
+  expect(calls.at(-1)).toBe("stop");
+});
