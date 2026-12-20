@@ -228,7 +228,7 @@ describe("a rewrite is staged beside the file", () => {
 
   test("a write that dies half-way leaves the original byte for byte, and no copy behind", async () => {
     const path = freshMp3();
-    const before = readFileSync(path);
+    const before = Buffer.from(await Bun.file(path).arrayBuffer());
     // node-id3 truncates the file it is given before it writes: here the disk "fills" right after.
     const update = spyOn(NodeID3, "update").mockImplementation(((_tags: unknown, file: string) => {
       writeFileSync(file, "");
@@ -240,7 +240,15 @@ describe("a rewrite is staged beside the file", () => {
     } finally {
       update.mockRestore();
     }
-    expect(readFileSync(path).equals(before)).toBe(true);
+    expect(Buffer.from(await Bun.file(path).arrayBuffer()).equals(before)).toBe(true);
+    expect(leftovers()).toEqual([]);
+  });
+
+  test("a name close to the filesystem's limit still has room for the copy", async () => {
+    const path = join(root, `${"a".repeat(239)}.mp3`);   // 243 bytes: 255 is the most a name may be
+    copyFileSync(join(import.meta.dir, "fixtures", "tagged.mp3"), path);
+    expect((await writeTags(path, { title: "Long name" })).status).toBe(200);
+    expect((await readTags(path)).body?.title).toBe("Long name");
     expect(leftovers()).toEqual([]);
   });
 

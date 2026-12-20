@@ -1,5 +1,5 @@
 import { chmodSync, chownSync, copyFileSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import NodeID3 from "node-id3";
 import { parseFile } from "music-metadata";
 
@@ -90,8 +90,8 @@ export function sniffArtType(bytes: Uint8Array): ArtType | null {
  * node-id3 truncates the file it is given and then writes it back, so a failure part-way (a
  * full disk, a file too large to hold) would leave the audio cut short. On a copy beside the
  * original, the same failure costs nothing: the copy is deleted and the original is untouched.
- * The copy takes the original's owner and mode before it replaces it, and a symlinked path is
- * followed so the link stays a link.
+ * The copy takes the original's owner and mode before it replaces it, and is not used if it
+ * cannot; a symlinked path is followed so the link stays a link.
  *
  * node-id3 keeps one picture per file (0.2.9 reads and writes a single APIC frame), so any
  * rewrite here, a title edit included, leaves one picture: the one it read.
@@ -99,12 +99,17 @@ export function sniffArtType(bytes: Uint8Array): ArtType | null {
 function rewriteStaged<T>(file: string, rewrite: (staged: string) => T): T {
   const target = realpathSync(file);
   const info = statSync(target);
-  const staged = join(dirname(target), `.${basename(target)}.${crypto.randomUUID().slice(0, 8)}.id3tmp`);
+  // Not built from the file's name: a name near the filesystem's limit has no room for a suffix.
+  const staged = join(dirname(target), `.${crypto.randomUUID()}.id3tmp`);
   try {
     copyFileSync(target, staged);
     const result = rewrite(staged);
     chmodSync(staged, info.mode & 0o7777);
-    try { chownSync(staged, info.uid, info.gid); } catch { /* not root, and not ours to give: keep the copy's owner */ }
+    // Giving the copy the original's owner is refused to anyone but root, for a file that is not
+    // theirs. Replacing it anyway would hand the file to someone else, so it is not replaced.
+    try { chownSync(staged, info.uid, info.gid); } catch {
+      throw new Error("Cannot keep this file's owner when rewriting it; edit it as its owner or as root");
+    }
     renameSync(staged, target);
     return result;
   } catch (err) {

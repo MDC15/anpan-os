@@ -284,8 +284,13 @@ export function Id3EditorDialog({ path, onClose, onSaved }: Id3EditorDialogProps
     : {};
   // Only what a save would write is held to the rules: a value the file already had, even one the
   // rules would refuse, stays as it was and must not stand in the way of changing something else.
+  // A position's two halves count when either was edited: a total typed beside no number is not in
+  // `changed` (nothing is written for it), but it is exactly what the error is there to catch.
+  const baseline = loaded ? formFromTags(loaded) : null;
+  const edited = (field: FormField) =>
+    (BODY_KEY[field as FormField] ?? field) in changed || (!!form && !!baseline && form[field].trim() !== baseline[field].trim());
   const errors = Object.fromEntries(
-    Object.entries(form ? validate(form) : {}).filter(([field]) => (BODY_KEY[field as FormField] ?? field) in changed),
+    Object.entries(form ? validate(form) : {}).filter(([field]) => edited(field as FormField)),
   ) as Partial<Record<FormField, string>>;
   const tagsDirty = Object.keys(changed).length > 0;
   const artDirty = art.kind === "replace" || (art.kind === "remove" && !!loaded?.art);
