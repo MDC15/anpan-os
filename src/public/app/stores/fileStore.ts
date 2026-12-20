@@ -14,6 +14,21 @@ function debounce<T extends unknown[]>(fn: (...args: T) => void, ms: number) {
   };
 }
 
+/**
+ * Where Home goes in Files: the configured start path when one is set, else the user's
+ * home folder. The start path is where Files opens, so Home returning there keeps the two
+ * the same place.
+ */
+export function homeFolder(startPath: string, homePath: string): string {
+  return startPath.trim() || homePath;
+}
+
+/** A bookmark's default name: the folder's own name, or the path itself for "/". */
+export function bookmarkLabel(path: string): string {
+  const segments = path.split("/").filter(Boolean);
+  return segments[segments.length - 1] ?? path;
+}
+
 const SHOW_HIDDEN_KEY = "anpan.files.showHidden";
 
 /**
@@ -173,7 +188,12 @@ interface FileState {
   configLoaded:          boolean;
   loadFileBrowserConfig: () => Promise<void>;
   saveFileBrowserConfig: (patch: Partial<FileBrowserConfig>) => Promise<void>;
-  toggleBookmark:        (path: string, name?: string) => Promise<void>;
+  /** Bookmark `path` as `name` (its folder name when blank); a path already bookmarked is left as it is. */
+  addBookmark:           (path: string, name?: string) => Promise<void>;
+  /** Remove the bookmark for `path`. The folder itself is untouched. */
+  removeBookmark:        (path: string) => Promise<void>;
+  /** Rename the bookmark for `path`; a blank name keeps the old one. */
+  renameBookmark:        (path: string, name: string) => Promise<void>;
   updateLastPath:        (path: string) => void;
 
   // ── Init ──────────────────────────────────────────────────────────────────
@@ -192,6 +212,8 @@ interface FileState {
    */
   loadDirContent:   (path: string, opts?: { navigation?: boolean; background?: boolean }) => Promise<ListingResult>;
   navigateTo:       (path: string) => Promise<void>;
+  /** Go to the Home folder: the configured start path when set, else the user's home (see `homeFolder`). */
+  goHome:           () => Promise<void>;
   goBack:           () => void;
   goForward:        () => void;
 
@@ -591,6 +613,11 @@ export const useFileStore = create<FileState>((set, get) => ({
     get().updateLastPath(trimmed);
   },
 
+  goHome: () => {
+    const { fileBrowserConfig, homePath } = get();
+    return get().navigateTo(homeFolder(fileBrowserConfig.startPath, homePath));
+  },
+
   goBack: () => {
     const { navHistory, loadDirContent } = get();
     if (navHistory.idx <= 0) return;
@@ -969,26 +996,40 @@ export const useFileStore = create<FileState>((set, get) => ({
   saveFileBrowserConfig: async (patch) => {
     const prev = get().fileBrowserConfig;
     set((s) => ({ fileBrowserConfig: { ...s.fileBrowserConfig, ...patch } }));
-    try {
-      await (api.api.files as unknown as { config: { patch: (b: Partial<FileBrowserConfig>) => Promise<{ data: unknown }> } }).config.patch(patch);
-    } catch {
+    const fail = (detail?: string) => {
       set({ fileBrowserConfig: prev });
-      useToastStore.getState().push("Failed to save file browser settings", "error");
+      useToastStore.getState().push(detail ? `Failed to save file browser settings: ${detail}` : "Failed to save file browser settings", "error");
+    };
+    try {
+      // A refusal (a path outside the allowed root, say) comes back as `error`, not a throw.
+      const { error } = await (api.api.files as unknown as { config: { patch: (b: Partial<FileBrowserConfig>) => Promise<{ data: unknown; error: { value: unknown } | null }> } }).config.patch(patch);
+      if (error) fail((error.value as { error?: string } | null)?.error);
+    } catch {
+      fail();
     }
   },
 
-  toggleBookmark: async (path, name) => {
+  addBookmark: async (path, name) => {
     const { fileBrowserConfig, saveFileBrowserConfig } = get();
-    const exists = fileBrowserConfig.bookmarks.some(b => b.path === path);
-    let bookmarks: FileBrowserConfig["bookmarks"];
-    if (exists) {
-      bookmarks = fileBrowserConfig.bookmarks.filter(b => b.path !== path);
-    } else {
-      const segments = path.split("/").filter(Boolean);
-      const label = name ?? (segments[segments.length - 1] ?? path);
-      bookmarks = [...fileBrowserConfig.bookmarks, { name: label, path }];
-    }
-    await saveFileBrowserConfig({ bookmarks });
+    if (fileBrowserConfig.bookmarks.some(b => b.path === path)) return;
+    const label = name?.trim() || bookmarkLabel(path);
+    await saveFileBrowserConfig({ bookmarks: [...fileBrowserConfig.bookmarks, { name: label, path }] });
+  },
+
+  removeBookmark: async (path) => {
+    const { fileBrowserConfig, saveFileBrowserConfig } = get();
+    if (!fileBrowserConfig.bookmarks.some(b => b.path === path)) return;
+    await saveFileBrowserConfig({ bookmarks: fileBrowserConfig.bookmarks.filter(b => b.path !== path) });
+  },
+
+  renameBookmark: async (path, name) => {
+    const { fileBrowserConfig, saveFileBrowserConfig } = get();
+    const trimmed = name.trim();
+    const current = fileBrowserConfig.bookmarks.find(b => b.path === path);
+    if (!trimmed || !current || current.name === trimmed) return;
+    await saveFileBrowserConfig({
+      bookmarks: fileBrowserConfig.bookmarks.map(b => b.path === path ? { ...b, name: trimmed } : b),
+    });
   },
 
   updateLastPath: debounce((path: string) => {

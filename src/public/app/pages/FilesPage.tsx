@@ -1,13 +1,13 @@
 import { useRef, useEffect, useState, useMemo } from "react";
-import { useFileStore, visibleEntries }  from "../stores/fileStore";
+import { homeFolder, useFileStore, visibleEntries }  from "../stores/fileStore";
 import { useStacksStore } from "../stores/stacksStore";
 import { useSystemStore } from "../stores/systemStore";
 import { TopBar }        from "./home/TopBar";
 import { ChevronLeft, ChevronRight, FolderUp, House, LayoutGrid, List,
          FolderOpen, FolderInput, Pencil, Download, Archive, PackageOpen, ShieldCheck, Info,
          Trash2, FolderPlus, Upload, Network, Share2, FolderMinus,
-         Copy, Scissors, ClipboardPaste, PanelRight, FolderSearch, RefreshCw,
-         Bookmark, X, Settings, Settings2, Check, Eye, EyeOff, AudioLines, Search } from "lucide-react";
+         Copy, Scissors, ClipboardPaste, PanelLeft, FolderSearch, RefreshCw,
+         X, Settings2, Eye, EyeOff, AudioLines, Search } from "lucide-react";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Dialog }        from "../components/Dialog";
 import { SidePanel, useSidePanel } from "../components/SidePanel";
@@ -29,7 +29,7 @@ import { FileInfoPanel }  from "./files/FileInfoPanel";
 import { FileBrowserConfigDialog } from "./files/FileBrowserConfigDialog";
 
 /**
- * Render the main file manager UI including navigation controls, file listing (list/grid), right-side info panel, Samba controls, and all related dialogs and context menus.
+ * Render the main file manager UI including navigation controls, the left side panel (bookmarks, drives, info), the file listing (list/grid), Samba controls, and all related dialogs and context menus.
  *
  * @param onNavigate - Callback invoked when a top-bar navigation action requests navigating to a different app route; receives the target path.
  * @returns The Files page React element.
@@ -39,7 +39,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
   const {
     // Nav
     currentPath, addressValue, entries, loadingDir, navError, navHistory, homePath,
-    navigateTo, loadDirContent, goBack, goForward, setAddressValue, setNavError,
+    navigateTo, goHome, loadDirContent, goBack, goForward, setAddressValue, setNavError,
     // Preview
     drawerEntry, fileContent, fileBinary, saving, saveMsg,
     setDrawerEntry, setFileContent, openFile, saveFile,
@@ -69,8 +69,8 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
     clipboard, setClipboard, pasteClipboard, calculateFolderSize,
     // Samba
     shares, sambaSetupPresent, setRemoveShareTarget, removeShare,
-    // Config / bookmarks
-    fileBrowserConfig, toggleBookmark,
+    // Config
+    fileBrowserConfig,
   } = useFileStore();
 
   const version = useStacksStore(s => s.version);
@@ -81,18 +81,19 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
   const [pendingRemoveShare, setPendingRemoveShare] = useState<(typeof shares)[number] | null>(null);
   const [addShareInitial, setAddShareInitial] = useState<{ name: string; path: string } | null>(null);
 
+  // The key predates the panel's move to the left; kept, so a collapsed panel stays collapsed.
   const info = useSidePanel("files-panel-open");
   const panelOpen = info.open;
 
-  const [configOpen,           setConfigOpen]           = useState(false);
-  const [showBookmarkPopover,  setShowBookmarkPopover]  = useState(false);
-  const [bookmarkName,         setBookmarkName]         = useState("");
+  const [configOpen, setConfigOpen] = useState(false);
 
-  const isBookmarked = fileBrowserConfig.bookmarks.some(b => b.path === currentPath);
+  /** Where Home goes: the configured start path, else the user's home folder. */
+  const homeTarget = homeFolder(fileBrowserConfig.startPath, homePath);
 
   const togglePanel = info.toggle;
-  // On a phone the Info drawer covers the page and makes it inert: it steps aside for a new
-  // folder, which is what picking a drive there is for, and for an error to read and dismiss.
+  // On a phone the side drawer covers the page and makes it inert: it steps aside for a new
+  // folder, which is what picking a bookmark or a drive there is for, and for an error to
+  // read and dismiss.
   const closeInfoDrawer = info.wide ? null : info.setOpen;
   useEffect(() => { closeInfoDrawer?.(false); }, [currentPath, closeInfoDrawer]);
   // A menu opened in another folder must not act there: it closes when the folder changes.
@@ -107,19 +108,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
     useStacksStore.getState().initialize();
   }, []);
 
-  const fileInputRef       = useRef<HTMLInputElement>(null);
-  const bookmarkPopoverRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!showBookmarkPopover) return;
-    const handler = (e: MouseEvent) => {
-      if (bookmarkPopoverRef.current && !bookmarkPopoverRef.current.contains(e.target as Node)) {
-        setShowBookmarkPopover(false);
-      }
-    };
-    document.addEventListener("mousedown", handler);
-    return () => document.removeEventListener("mousedown", handler);
-  }, [showBookmarkPopover]);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const canBack    = navHistory.idx > 0;
   const canForward = navHistory.idx < navHistory.stack.length - 1;
@@ -216,23 +205,29 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
 
       {/* Toolbar */}
       <div className="px-3 sm:px-5 py-3 flex flex-wrap items-center gap-2 border-b border-gray-900">
-        <button onClick={goBack} disabled={!canBack || loadingDir} title="Back"
+        {/* First, above the panel it opens. */}
+        <button onClick={togglePanel} title={panelOpen ? "Hide side panel" : "Show side panel"}
+          aria-label="Side panel" aria-expanded={panelOpen} aria-controls="files-side"
+          className={`p-1.5 rounded-lg transition-colors shrink-0 ${panelOpen && info.wide ? "text-white bg-gray-700" : "text-gray-400 hover:text-white hover:bg-gray-800"}`}>
+          <PanelLeft size={16} />
+        </button>
+        <button onClick={goBack} disabled={!canBack || loadingDir} title="Back" aria-label="Back"
           className="p-1.5 rounded-lg text-gray-400 hover:text-white hover:bg-gray-800 transition-colors disabled:opacity-30 disabled:cursor-not-allowed shrink-0">
           <ChevronLeft size={16} />
         </button>
-        <button onClick={goForward} disabled={!canForward || loadingDir} title="Forward"
+        <button onClick={goForward} disabled={!canForward || loadingDir} title="Forward" aria-label="Forward"
           className="p-1.5 rounded-lg text-gray-400 hover:text-white hover:bg-gray-800 transition-colors disabled:opacity-30 disabled:cursor-not-allowed shrink-0">
           <ChevronRight size={16} />
         </button>
-        <button onClick={() => { const p = currentPath.replace(/\/+$/, ""); navigateTo(p.replace(/\/[^/]+$/, "") || "/"); }} disabled={currentPath === "/" || loadingDir} title="Up"
+        <button onClick={() => { const p = currentPath.replace(/\/+$/, ""); navigateTo(p.replace(/\/[^/]+$/, "") || "/"); }} disabled={currentPath === "/" || loadingDir} title="Up" aria-label="Up one folder"
           className="p-1.5 rounded-lg text-gray-400 hover:text-white hover:bg-gray-800 transition-colors disabled:opacity-30 disabled:cursor-not-allowed shrink-0">
           <FolderUp size={16} />
         </button>
-        <button onClick={() => navigateTo(homePath)} disabled={loadingDir} title="Home"
+        <button onClick={() => void goHome()} disabled={loadingDir} title={`Home (${homeTarget})`} aria-label="Home"
           className="p-1.5 rounded-lg text-gray-400 hover:text-white hover:bg-gray-800 transition-colors disabled:opacity-50 disabled:cursor-not-allowed shrink-0">
           <House size={16} />
         </button>
-        <button onClick={() => void loadDirContent(currentPath)} disabled={loadingDir} title="Refresh"
+        <button onClick={() => void loadDirContent(currentPath)} disabled={loadingDir} title="Refresh" aria-label="Refresh"
           className="p-1.5 rounded-lg text-gray-400 hover:text-white hover:bg-gray-800 transition-colors disabled:opacity-50 disabled:cursor-not-allowed shrink-0">
           <RefreshCw size={16} />
         </button>
@@ -250,61 +245,6 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
           className="px-3 py-1.5 rounded-lg text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white transition-colors disabled:opacity-50 shrink-0">
           Go
         </button>
-
-        {/* Bookmark toggle + popover */}
-        <div className="relative shrink-0">
-          <button
-            onClick={() => {
-              if (isBookmarked) {
-                void toggleBookmark(currentPath);
-              } else {
-                const segments = currentPath.split("/").filter(Boolean);
-                setBookmarkName(segments[segments.length - 1] ?? currentPath);
-                setShowBookmarkPopover(true);
-              }
-            }}
-            title={isBookmarked ? "Remove bookmark" : "Bookmark this path"}
-            className={`p-1.5 rounded-lg transition-colors shrink-0 ${isBookmarked ? "text-amber-400 hover:text-amber-300" : "text-gray-400 hover:text-white hover:bg-gray-800"}`}
-          >
-            <Bookmark size={16} fill={isBookmarked ? "currentColor" : "none"} />
-          </button>
-          {showBookmarkPopover && (
-            <div ref={bookmarkPopoverRef} className="absolute top-full left-0 mt-1 z-50 w-64 bg-gray-800 border border-gray-700 rounded-lg shadow-xl p-3 flex gap-2">
-              <input
-                autoFocus
-                value={bookmarkName}
-                onChange={(e) => setBookmarkName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    void toggleBookmark(currentPath, bookmarkName.trim() || undefined);
-                    setShowBookmarkPopover(false);
-                  } else if (e.key === "Escape") {
-                    setShowBookmarkPopover(false);
-                  }
-                }}
-                placeholder="Bookmark name"
-                className="flex-1 bg-gray-700 border border-gray-600 rounded px-2 py-1 text-sm text-white outline-none focus:border-blue-500 transition-colors"
-              />
-              <button
-                onClick={() => {
-                  void toggleBookmark(currentPath, bookmarkName.trim() || undefined);
-                  setShowBookmarkPopover(false);
-                }}
-                className="p-1.5 rounded text-green-400 hover:text-green-300 hover:bg-gray-700 transition-colors"
-                title="Add bookmark"
-              >
-                <Check size={14} />
-              </button>
-              <button
-                onClick={() => setShowBookmarkPopover(false)}
-                className="p-1.5 rounded text-gray-400 hover:text-white hover:bg-gray-700 transition-colors"
-                title="Cancel"
-              >
-                <X size={14} />
-              </button>
-            </div>
-          )}
-        </div>
 
         <span aria-hidden="true" className="text-gray-800 hidden sm:inline">|</span>
 
@@ -363,6 +303,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
 
         <button onClick={() => setViewMode(viewMode === "list" ? "grid" : "list")}
           title={viewMode === "list" ? "Grid view" : "List view"}
+          aria-label={viewMode === "list" ? "Grid view" : "List view"}
           className="p-1.5 rounded-lg text-gray-400 hover:text-white hover:bg-gray-800 transition-colors shrink-0">
           {viewMode === "list" ? <LayoutGrid size={16} /> : <List size={16} />}
         </button>
@@ -377,56 +318,22 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
           {showHidden ? <Eye size={16} /> : <EyeOff size={16} />}
         </button>
 
-        <button onClick={togglePanel} title={panelOpen ? "Hide info panel" : "Show info panel"}
-          aria-label="Info panel" aria-expanded={panelOpen} aria-controls="files-info"
-          className={`p-1.5 rounded-lg transition-colors shrink-0 ${panelOpen && info.wide ? "text-white bg-gray-700" : "text-gray-400 hover:text-white hover:bg-gray-800"}`}>
-          <PanelRight size={16} />
-        </button>
-
-        <button onClick={() => setConfigOpen(true)} title="File browser settings"
+        <button onClick={() => setConfigOpen(true)} title="File browser settings" aria-label="File browser settings"
           className="p-1.5 rounded-lg text-gray-400 hover:text-white hover:bg-gray-800 transition-colors shrink-0">
           <Settings2 size={16} />
         </button>
       </div>
 
-      {/* Bookmark chips bar */}
-      {fileBrowserConfig.bookmarks.length > 0 && (
-        <div className="px-5 py-1.5 flex items-center gap-2 border-b border-gray-900 overflow-x-auto scrollbar-thin">
-          {fileBrowserConfig.bookmarks.map((bm) => (
-            <div key={bm.path} className="group relative flex items-center shrink-0">
-              <button
-                onClick={() => void navigateTo(bm.path)}
-                className={`flex items-center gap-1.5 pl-2.5 pr-6 py-1 rounded-full text-xs font-medium transition-colors
-                  ${currentPath === bm.path
-                    ? "bg-amber-500/20 text-amber-300 border border-amber-500/30"
-                    : "bg-gray-800 text-gray-300 hover:text-white hover:bg-gray-700 border border-gray-700"
-                  }`}
-              >
-                <Bookmark size={10} fill={currentPath === bm.path ? "currentColor" : "none"} />
-                {bm.name}
-              </button>
-              <button
-                onClick={() => void toggleBookmark(bm.path)}
-                className="absolute right-1.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 no-hover:opacity-100 transition-opacity text-gray-500 hover:text-red-400"
-                title="Remove bookmark"
-                aria-label={`Remove bookmark ${bm.name}`}
-              >
-                <X size={10} />
-              </button>
-            </div>
-          ))}
-          <button
-            onClick={() => setConfigOpen(true)}
-            className="shrink-0 p-1 rounded-full text-gray-600 hover:text-gray-400 transition-colors"
-            title="Manage bookmarks"
-          >
-            <Settings size={13} />
-          </button>
-        </div>
-      )}
-
-      {/* File listing + right panel */}
+      {/* Side panel + file listing */}
       <div className="flex flex-1 overflow-hidden">
+        <SidePanel id="files-side" label="Side panel" side="left" panel={info} className="w-72 border-r border-gray-800">
+          <FileInfoPanel
+            currentPath={currentPath}
+            entries={shownEntries}
+            selectedPaths={selectedPaths}
+          />
+        </SidePanel>
+
         <div
           className="flex-1 min-w-0 px-3 sm:px-5 py-4 overflow-auto"
           onContextMenu={(e) => { e.preventDefault(); setCtxMenu({ x: e.clientX, y: e.clientY, entry: null }); }}
@@ -439,14 +346,6 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
             <GridView {...sharedRowProps} />
           )}
         </div>
-
-        <SidePanel id="files-info" label="Info" side="right" panel={info} className="w-72 border-l border-gray-800">
-          <FileInfoPanel
-            currentPath={currentPath}
-            entries={shownEntries}
-            selectedPaths={selectedPaths}
-          />
-        </SidePanel>
       </div>
 
       <SambaSection />
