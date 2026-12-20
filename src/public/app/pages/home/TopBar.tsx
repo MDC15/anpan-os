@@ -16,6 +16,7 @@ import type { PowerAction } from "../../lib/power-flow";
 import { UpdatesMenu } from "./UpdatesMenu";
 import { JobsMenu } from "./JobsMenu";
 import { AnpanLogo } from "../../components/AnpanLogo";
+import { ThemeMenu } from "../../components/ThemeMenu";
 
 interface NavItem {
   icon: React.ReactNode;
@@ -46,7 +47,8 @@ const MENU_ITEMS: NavItem[] = [
  * links that open in a new tab), exposes system power actions when allowed, and controls
  * the tool dialogs (Doctor, Disk Cleanup, Ports, Version). Account actions (Docker Hub,
  * password, passkey, API keys) live on the Account page. The user button at the right end
- * of the bar opens a short menu: Account, Server settings, and Sign out.
+ * of the bar opens a short menu: Account, Server settings, and Sign out. The theme button
+ * sits left of the version.
  *
  * @param version - Application version string shown next to the branding
  * @param onNavigate - Callback invoked with a path when a navigation item, the branding or the user button is activated
@@ -158,7 +160,8 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
         aria-label="Go to dashboard"
       >
         <AnpanLogo size={24} />
-        <span className="font-bold text-amber-400 tracking-wide">anpan-os</span>
+        {/* The logo alone on the narrowest phones, or the right end of the bar is cut off. */}
+        <span className="font-bold text-amber-400 tracking-wide hidden min-[430px]:inline">anpan-os</span>
       </button>
 
       {/* Separator */}
@@ -187,10 +190,13 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
       {/* Server jobs (install, deploy, update, migrate) — shown on every page that has jobs */}
       <JobsMenu />
 
+      {/* Theme: System, Light or Dark. It starts the group at the right end of the bar. */}
+      <ThemeMenu className="ml-auto" onOpen={() => { setOpen(false); setUserMenuOpen(false); }} />
+
       {/* Version badge — far right, before the user button */}
       <button
         onClick={() => setVersionOpen(true)}
-        className="ml-auto text-xs text-gray-500 font-mono hover:text-gray-300 px-1.5 sm:px-2 py-1 rounded-lg hover:bg-gray-800 transition-colors shrink-0"
+        className="text-xs text-gray-500 font-mono hover:text-gray-300 px-1.5 sm:px-2 py-1 rounded-lg hover:bg-gray-800 transition-colors shrink-0"
         aria-label={`Show version and update info — anpan-os ${version}${shortOs ? ` on ${platformLabel}` : ""}`}
         title={[platformLabel, `v${version}`].filter(Boolean).join(" · ")}
       >
