@@ -214,7 +214,13 @@ export interface MusicState {
   onPlaying:  (playing: boolean) => void;
   onTime:     (position: number, duration: number) => void;
   onEnded:    () => void;
-  onError:    () => void;
+  /**
+   * The element could not load or decode the track. Asks the server why first: a track that
+   * is gone, refused or undecodable is marked and (while playing) skipped, but an ended
+   * session or a dropped connection only pauses, or every track in the queue would be
+   * marked unavailable one after another.
+   */
+  onError:    () => Promise<void>;
 
   // ── Saved playlists ────────────────────────────────────────────────────────
   loadPlaylists:    () => Promise<void>;
@@ -448,10 +454,29 @@ export const useMusicStore = create<MusicState>((set, get) => {
       loadCurrent(true);
     },
 
-    onError: () => {
+    onError: async () => {
+      const failed = currentTrack(get().queue);
+      if (!failed) return;
+      const wanted = autoplayPending;
+      let status: number;
+      try {
+        const res = await fetch(streamUrl(failed.path), { headers: { range: "bytes=0-0" } });
+        status = res.status;
+        await res.body?.cancel();
+      } catch {
+        status = 0;
+      }
+      // Moved on meanwhile: this answer is about a track no longer current.
+      if (currentTrack(get().queue) !== failed) return;
+      if (status === 0 || status === 401) {
+        autoplayPending = false;
+        set({ playing: false });
+        toast(status === 401 ? "Signed out — sign in again to keep listening" : "Cannot reach anpan-os — playback paused", "error");
+        return;
+      }
       const { queue, repeat } = get();
       const index = currentIndex(queue);
-      if (index < 0) return;
+      autoplayPending = wanted;
       const marked = markUnavailable(queue, index);
       set({ queue: marked, playing: false });
       if (!autoplayPending) return;

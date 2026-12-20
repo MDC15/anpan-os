@@ -28,7 +28,10 @@ export function useNowPlaying() {
 
 const ICON_BTN = "inline-flex items-center justify-center rounded-full text-gray-300 hover:text-white hover:bg-gray-800 transition-colors disabled:opacity-40 disabled:hover:bg-transparent focus-visible:outline-2 focus-visible:outline-amber-500";
 
-/** Shuffle, previous, play/pause, next, repeat. `size` is the play button's diameter class set. */
+/**
+ * Shuffle, previous, play/pause, next, repeat: larger on the player page, and in the
+ * mini-player on a phone only previous, play/pause and next, for room.
+ */
 export function TransportButtons({ large = false }: { large?: boolean }) {
   const playing  = useMusicStore(s => s.playing);
   const shuffled = useMusicStore(s => s.queue.shuffled);
@@ -37,12 +40,13 @@ export function TransportButtons({ large = false }: { large?: boolean }) {
   const { toggle, next, previous, toggleShuffle, cycleRepeat } = useMusicStore.getState();
   const icon = large ? 20 : 16;
   const small = large ? "w-10 h-10" : "w-8 h-8 pointer-coarse:w-11 pointer-coarse:h-11";
+  const optional = large ? "" : "max-sm:hidden";
 
   const repeatLabel = repeat === "off" ? "Repeat: off" : repeat === "all" ? "Repeat: all" : "Repeat: one track";
   return (
     <div className="flex items-center gap-1">
       <button type="button" onClick={toggleShuffle} aria-pressed={shuffled} aria-label="Shuffle" title="Shuffle"
-        className={`${ICON_BTN} ${small} ${shuffled ? "text-amber-400" : ""}`}>
+        className={`${ICON_BTN} ${small} ${optional} ${shuffled ? "text-amber-400" : ""}`}>
         <Shuffle size={icon - 2} aria-hidden="true" />
       </button>
       <button type="button" onClick={previous} disabled={!hasTrack} aria-label="Previous track" title="Previous"
@@ -58,7 +62,7 @@ export function TransportButtons({ large = false }: { large?: boolean }) {
         <SkipForward size={icon} aria-hidden="true" />
       </button>
       <button type="button" onClick={cycleRepeat} aria-label={repeatLabel} title={repeatLabel}
-        className={`${ICON_BTN} ${small} ${repeat !== "off" ? "text-amber-400" : ""}`}>
+        className={`${ICON_BTN} ${small} ${optional} ${repeat !== "off" ? "text-amber-400" : ""}`}>
         {repeat === "one" ? <Repeat1 size={icon - 2} aria-hidden="true" /> : <Repeat size={icon - 2} aria-hidden="true" />}
       </button>
     </div>

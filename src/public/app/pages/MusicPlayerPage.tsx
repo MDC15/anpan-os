@@ -81,7 +81,7 @@ function NowPlaying({ onShowInFiles }: { onShowInFiles: (path: string) => void }
           </p>
         </div>
       )}
-      <div className="w-full"><SeekBar /></div>
+      <div className="w-full max-w-md"><SeekBar /></div>
       <TransportButtons large />
       <VolumeControl />
     </section>
@@ -104,12 +104,12 @@ function QueuePanel() {
 
   return (
     <section aria-labelledby="queue-heading" className={`${PANEL} p-4 min-w-0`}>
-      <div className="flex items-center gap-2 flex-wrap mb-3">
-        <h2 id="queue-heading" className="text-sm font-semibold text-gray-200 truncate min-w-0 flex-1">
-          {heading}
-          {source?.kind === "playlist" && modified && <span className="ml-2 text-xs font-normal text-amber-400">modified</span>}
-          <span className="ml-2 text-xs font-normal text-gray-500">{n} {n === 1 ? "track" : "tracks"}</span>
-        </h2>
+      <h2 id="queue-heading" className="text-sm font-semibold text-gray-200 truncate" title={heading}>{heading}</h2>
+      <div className="flex items-center gap-1 flex-wrap mt-1 mb-3">
+        <p className="text-xs text-gray-500 mr-auto">
+          {n} {n === 1 ? "track" : "tracks"}
+          {source?.kind === "playlist" && modified && <span className="ml-2 text-amber-400">· modified</span>}
+        </p>
         {source?.kind === "playlist" && modified && (
           <button type="button" onClick={() => void saveQueueToSource()} className={`${SMALL_BTN} bg-amber-500 text-black hover:bg-amber-400`}>
             <Save size={12} aria-hidden="true" /> Save

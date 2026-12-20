@@ -48,7 +48,8 @@ beforeEach(() => {
     },
   });
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const req = input instanceof Request ? input : new Request(String(input), init);
+    // The stream check asks for a relative URL, as the page would.
+    const req = input instanceof Request ? input : new Request(new URL(String(input), "http://localhost"), init);
     const url = new URL(req.url);
     const text = await req.text();
     const body = text ? JSON.parse(text) : undefined;
@@ -127,9 +128,10 @@ test("a track ending moves on; the queue's end goes back to its start, paused; r
   expect(calls).toEqual(["seek 0", "play"]);
 });
 
-test("a track that cannot play is marked and skipped while playing", () => {
+test("a track that cannot play is marked and skipped while playing", async () => {
+  routes["GET /api/files/download"] = () => Response.json({ error: "Not found" }, { status: 404 });
   store().openFiles(["/m/gone.mp3", "/m/b.mp3"]);
-  store().onError();
+  await store().onError();
   expect(store().queue.tracks[0]!.unavailable).toBe(true);
   expect(now()).toBe("/m/b.mp3");
   expect(calls.at(-1)).toBe("load /m/b.mp3 @0 play");
@@ -137,6 +139,19 @@ test("a track that cannot play is marked and skipped while playing", () => {
   store().cycleRepeat();
   store().next();
   expect(now()).toBe("/m/b.mp3");
+});
+
+test("an ended session or a lost connection pauses, marking nothing", async () => {
+  routes["GET /api/files/download"] = () => Response.json({ error: "Unauthorized" }, { status: 401 });
+  store().openFiles(["/m/a.mp3", "/m/b.mp3"]);
+  await store().onError();
+  expect(store().queue.tracks.some(t => t.unavailable)).toBe(false);
+  expect(now()).toBe("/m/a.mp3");
+
+  globalThis.fetch = (async () => { throw new TypeError("offline"); }) as unknown as typeof fetch;
+  await store().onError();
+  expect(store().queue.tracks.some(t => t.unavailable)).toBe(false);
+  expect(now()).toBe("/m/a.mp3");
 });
 
 test("previous restarts a track past its first seconds, else goes back", () => {

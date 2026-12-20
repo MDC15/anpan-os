@@ -169,7 +169,7 @@ function SignedInPlayer({ username }: { username: string }) {
       ["durationchange", time],
       ["ended", () => s().onEnded()],
       // A failed load with no src is the unload in stop(), not a track that cannot play.
-      ["error", () => { if (audio.getAttribute("src")) s().onError(); }],
+      ["error", () => { if (audio.getAttribute("src")) void s().onError(); }],
     ];
     for (const [name, fn] of on) audio.addEventListener(name, fn);
     return () => {
