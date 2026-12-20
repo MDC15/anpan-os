@@ -80,17 +80,34 @@ function formFromTags(tags: ServerTags): Form {
   return { ...text, track, trackTotal, disc, discTotal };
 }
 
-/** The request body fields the form stands for, as the server spells them. */
+const WHOLE = /^\d+$/;
+
+/** A whole number without its leading zeros, as the server spells it ("03" → "3"); anything else as typed. */
+function plain(value: string): string {
+  const v = value.trim();
+  return WHOLE.test(v) ? String(Number(v)) : v;
+}
+
+/**
+ * The request body fields the form stands for, as the server spells them.
+ *
+ * Numbers go out without leading zeros, which the server refuses: a track tagged "03/12" reads
+ * back as "3/12", so it is not a change until the user makes one.
+ */
 function bodyFromForm(form: Form): Record<string, string> {
   const text = Object.fromEntries(TEXT_FIELDS.map(f => [f, f === "comment" || f === "lyrics" ? form[f] : form[f].trim()]));
   return {
     ...text,
-    trackNumber: joinPosition(form.track.trim(), form.trackTotal.trim()),
-    discNumber:  joinPosition(form.disc.trim(), form.discTotal.trim()),
+    bpm:         plain(form.bpm),
+    trackNumber: joinPosition(plain(form.track), plain(form.trackTotal)),
+    discNumber:  joinPosition(plain(form.disc), plain(form.discTotal)),
   };
 }
 
-const WHOLE = /^\d+$/;
+/** The request body field each form field is written through. */
+const BODY_KEY: Partial<Record<FormField, string>> = {
+  track: "trackNumber", trackTotal: "trackNumber", disc: "discNumber", discTotal: "discNumber",
+};
 
 /**
  * What is wrong with each field, by field; empty when the form can be saved.
@@ -138,7 +155,12 @@ function typeLabel(mime: string): string {
  */
 function ArtLightbox({ src, alt, onClose }: { src: string; alt: string; onClose: () => void }) {
   const closeRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => { closeRef.current?.focus(); }, []);
+  // The editor stays mounted underneath and does not look for focus again: hand it back.
+  useEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeRef.current?.focus();
+    return () => { if (opener?.isConnected) opener.focus(); };
+  }, []);
 
   return (
     <div
@@ -215,12 +237,21 @@ export function Id3EditorDialog({ path, onClose, onSaved }: Id3EditorDialogProps
   const [enlarged, setEnlarged] = useState(false);
   const [picking,  setPicking]  = useState(false);
   const [saving,   setSaving]   = useState(false);
+  const [artLoading, setArtLoading] = useState(false);
   const [saveError, setSaveError] = useState("");
   const [candidates, setCandidates] = useState<LookupCandidate[] | null>(null);
   const [lookingUp,  setLookingUp]  = useState(false);
   const [lookupError, setLookupError] = useState("");
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // Whether this editor is still the one on screen: a save that outlives it must not close the next.
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  // Which server-picture download may still land: each choice of artwork starts a new one.
+  const artRequest = useRef(0);
   // The cached cover may predate an edit made since; one opening, one fresh copy.
   const [openedAt] = useState(() => Date.now());
 
@@ -247,11 +278,15 @@ export function Id3EditorDialog({ path, onClose, onSaved }: Id3EditorDialogProps
     return () => URL.revokeObjectURL(art.url);
   }, [art]);
 
-  const errors = form ? validate(form) : {};
   const original = loaded ? bodyFromForm(formFromTags(loaded)) : null;
   const changed = form && original
     ? Object.fromEntries(Object.entries(bodyFromForm(form)).filter(([k, v]) => original[k] !== v))
     : {};
+  // Only what a save would write is held to the rules: a value the file already had, even one the
+  // rules would refuse, stays as it was and must not stand in the way of changing something else.
+  const errors = Object.fromEntries(
+    Object.entries(form ? validate(form) : {}).filter(([field]) => (BODY_KEY[field as FormField] ?? field) in changed),
+  ) as Partial<Record<FormField, string>>;
   const tagsDirty = Object.keys(changed).length > 0;
   const artDirty = art.kind === "replace" || (art.kind === "remove" && !!loaded?.art);
   const dirty = tagsDirty || artDirty;
@@ -263,12 +298,20 @@ export function Id3EditorDialog({ path, onClose, onSaved }: Id3EditorDialogProps
 
   // ── Artwork ──
 
+  /** Choose what happens to the artwork, dropping any server picture still being fetched. */
+  const chooseArt = (next: ArtChange) => {
+    artRequest.current++;
+    setArtLoading(false);
+    setArt(next);
+    setArtSize(null);
+    setArtError("");
+  };
+
   const takeArtFile = (file: File) => {
     setArtError("");
     if (!ART_TYPES.has(file.type)) { setArtError("Choose a JPEG or PNG image"); return; }
     if (file.size > ART_MAX_BYTES) { setArtError(`The image is larger than ${formatSize(ART_MAX_BYTES)}`); return; }
-    setArtSize(null);
-    setArt({ kind: "replace", file, url: URL.createObjectURL(file) });
+    chooseArt({ kind: "replace", file, url: URL.createObjectURL(file) });
   };
 
   /** A picture already on the server, fetched through the download route like any file. */
@@ -277,13 +320,24 @@ export function Id3EditorDialog({ path, onClose, onSaved }: Id3EditorDialogProps
     const lower = imagePath.toLowerCase();
     const type = /\.jpe?g$/.test(lower) ? "image/jpeg" : lower.endsWith(".png") ? "image/png" : null;
     if (!type) { setArtError("Choose a JPEG or PNG file"); return; }
+    const request = ++artRequest.current;
+    setArtLoading(true);
     try {
       const res = await fetch(`/api/files/download?path=${encodeURIComponent(imagePath)}&inline=1`);
+      if (request !== artRequest.current) return;
       if (!res.ok) { setArtError("Could not read that file"); return; }
+      // Refuse an oversized picture before downloading it, when the server says how big it is.
+      if (Number(res.headers.get("content-length")) > ART_MAX_BYTES) {
+        setArtError(`The image is larger than ${formatSize(ART_MAX_BYTES)}`);
+        return;
+      }
       const blob = await res.blob();
+      if (request !== artRequest.current) return;
       takeArtFile(new File([blob], imagePath.slice(imagePath.lastIndexOf("/") + 1), { type }));
     } catch {
-      setArtError("Could not read that file");
+      if (request === artRequest.current) setArtError("Could not read that file");
+    } finally {
+      if (request === artRequest.current) setArtLoading(false);
     }
   };
 
@@ -344,35 +398,49 @@ export function Id3EditorDialog({ path, onClose, onSaved }: Id3EditorDialogProps
     if (!dirty) return;
     setSaving(true);
     setSaveError("");
+    // Whether anything reached the file this time, even if a later step did not.
+    let wrote = false;
     try {
       if (tagsDirty) {
         const { error } = await api.api.files["audio-tags"].post({ path, ...changed });
         if (error) { setSaveError(errorText(error, "Could not save the tags")); return; }
+        wrote = true;
         // Saved: a retry after the artwork fails below must not send them again.
         setLoaded(l => l && ({ ...l, ...changed }));
       }
       if (art.kind === "replace") {
         const { error } = await api.api.files["audio-art"].put({ path, file: art.file });
         if (error) { setSaveError(errorText(error, "Could not save the artwork")); return; }
+        wrote = true;
       } else if (art.kind === "remove" && loaded.art) {
         const { error } = await api.api.files["audio-art"].delete(undefined, { query: { path } });
         if (error) { setSaveError(errorText(error, "Could not remove the artwork")); return; }
+        wrote = true;
       }
 
-      // Rewriting the tag changes the file's size and time: the listing shows them.
-      const files = useFileStore.getState();
-      if (files.currentPath === dir) void files.loadDirContent(dir, { background: true });
-      onSaved?.();
-      toast("Tags saved", "success");
-      onClose();
+      if (mounted.current) {
+        toast("Tags saved", "success");
+        onClose();
+      }
     } catch (e) {
-      setSaveError(e instanceof Error ? e.message : "Could not save the tags");
+      if (mounted.current) setSaveError(e instanceof Error ? e.message : "Could not save the tags");
     } finally {
-      setSaving(false);
+      // What was written stays written when a later step fails or the editor was closed: the
+      // listing and the preview behind it must show it either way.
+      if (wrote) {
+        // Rewriting the tag changes the file's size and time: the listing shows them.
+        const files = useFileStore.getState();
+        if (files.currentPath === dir) void files.loadDirContent(dir, { background: true });
+        onSaved?.();
+      }
+      if (mounted.current) setSaving(false);
     }
   };
 
   // ── Render ──
+
+  /** Closing mid-save would leave its outcome nowhere to show: the editor stays until it settles. */
+  const dismiss = () => { if (!saving) onClose(); };
 
   /** One labelled text input. */
   const input = (field: FormField, label: string, opts: { numeric?: boolean; placeholder?: string; list?: string; className?: string } = {}) => {
@@ -442,7 +510,7 @@ export function Id3EditorDialog({ path, onClose, onSaved }: Id3EditorDialogProps
       <button
         type="submit"
         form={formId}
-        disabled={saving || !form || !dirty}
+        disabled={saving || artLoading || !form || !dirty}
         className="px-4 py-2 rounded-lg text-sm font-semibold bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white transition-colors inline-flex items-center gap-1.5"
       >
         {saving && <Loader2 size={14} className="animate-spin" />}
@@ -452,7 +520,7 @@ export function Id3EditorDialog({ path, onClose, onSaved }: Id3EditorDialogProps
   );
 
   const dialog = (
-    <Dialog open title="Edit ID3 tags" onClose={onClose} disableBackdropClose size="lg" footer={footer}
+    <Dialog open title="Edit ID3 tags" onClose={dismiss} disableBackdropClose size="lg" footer={footer}
       notification={saveError ? <p role="alert" className="text-xs text-red-400">{saveError}</p> : undefined}>
       <p className="-mt-1 mb-4 text-xs text-gray-500 font-mono truncate" title={path}>{name}</p>
 
@@ -519,17 +587,18 @@ export function Id3EditorDialog({ path, onClose, onSaved }: Id3EditorDialogProps
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 pointer-coarse:min-h-11 rounded-lg text-xs bg-gray-800 hover:bg-gray-700 disabled:opacity-50 text-gray-200 transition-colors">
                 <ImageUp size={13} aria-hidden="true" /> Upload…
               </button>
-              <button type="button" disabled={saving} onClick={() => setPicking(true)}
+              <button type="button" disabled={saving} aria-busy={artLoading || undefined} onClick={() => setPicking(true)}
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 pointer-coarse:min-h-11 rounded-lg text-xs bg-gray-800 hover:bg-gray-700 disabled:opacity-50 text-gray-200 transition-colors">
-                <FolderSearch size={13} aria-hidden="true" /> From server…
+                {artLoading ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : <FolderSearch size={13} aria-hidden="true" />}
+                {artLoading ? "Fetching picture…" : "From server…"}
               </button>
               {art.kind !== "keep" ? (
-                <button type="button" disabled={saving} onClick={() => { setArt({ kind: "keep" }); setArtSize(null); setArtError(""); }}
+                <button type="button" disabled={saving} onClick={() => chooseArt({ kind: "keep" })}
                   className="inline-flex items-center gap-1.5 px-2.5 py-1.5 pointer-coarse:min-h-11 rounded-lg text-xs bg-gray-800 hover:bg-gray-700 disabled:opacity-50 text-gray-200 transition-colors">
                   <Undo2 size={13} aria-hidden="true" /> Undo
                 </button>
               ) : loaded?.art && (
-                <button type="button" disabled={saving} onClick={() => { setArt({ kind: "remove" }); setArtSize(null); setArtError(""); }}
+                <button type="button" disabled={saving} onClick={() => chooseArt({ kind: "remove" })}
                   className="inline-flex items-center gap-1.5 px-2.5 py-1.5 pointer-coarse:min-h-11 rounded-lg text-xs bg-gray-800 hover:bg-red-900/60 disabled:opacity-50 text-red-300 transition-colors">
                   <ImageOff size={13} aria-hidden="true" /> Remove
                 </button>

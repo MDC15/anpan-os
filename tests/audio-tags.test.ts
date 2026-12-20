@@ -1,5 +1,5 @@
 import { test, expect, describe, beforeAll, afterAll, afterEach, spyOn } from "bun:test";
-import { mkdtempSync, rmSync, copyFileSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, copyFileSync, readFileSync, writeFileSync, readdirSync, chmodSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import NodeID3 from "node-id3";
@@ -219,5 +219,37 @@ describe("artwork", () => {
     expect((await readTags(path)).body).toMatchObject({ title: "Fixture Song", albumArtist: "Various", trackNumber: "3/12", art: null });
 
     expect((await call("DELETE", "audio-art", { query: path })).body).toMatchObject({ removed: false });
+  });
+});
+
+describe("a rewrite is staged beside the file", () => {
+  /** Staged copies carry this suffix; none may be left in the folder. */
+  const leftovers = () => readdirSync(root).filter(n => n.endsWith(".id3tmp"));
+
+  test("a write that dies half-way leaves the original byte for byte, and no copy behind", async () => {
+    const path = freshMp3();
+    const before = readFileSync(path);
+    // node-id3 truncates the file it is given before it writes: here the disk "fills" right after.
+    const update = spyOn(NodeID3, "update").mockImplementation(((_tags: unknown, file: string) => {
+      writeFileSync(file, "");
+      return new Error("ENOSPC: no space left on device");
+    }) as typeof NodeID3.update);
+    try {
+      const { status } = await writeTags(path, { title: "Never lands" });
+      expect(status).toBe(500);
+    } finally {
+      update.mockRestore();
+    }
+    expect(readFileSync(path).equals(before)).toBe(true);
+    expect(leftovers()).toEqual([]);
+  });
+
+  test("a successful write keeps the file's mode and leaves no copy behind", async () => {
+    const path = freshMp3();
+    chmodSync(path, 0o640);
+    expect((await writeTags(path, { title: "Staged" })).status).toBe(200);
+    expect(statSync(path).mode & 0o777).toBe(0o640);
+    expect((await readTags(path)).body?.title).toBe("Staged");
+    expect(leftovers()).toEqual([]);
   });
 });

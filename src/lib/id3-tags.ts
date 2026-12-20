@@ -1,3 +1,5 @@
+import { chmodSync, chownSync, copyFileSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import NodeID3 from "node-id3";
 import { parseFile } from "music-metadata";
 
@@ -80,6 +82,35 @@ export function sniffArtType(bytes: Uint8Array): ArtType | null {
   if (at(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return "image/png";
   if (at(0xff, 0xd8, 0xff)) return "image/jpeg";
   return null;
+}
+
+/**
+ * Run `rewrite` on a copy of `file` and put the copy in the original's place only if it worked.
+ *
+ * node-id3 truncates the file it is given and then writes it back, so a failure part-way (a
+ * full disk, a file too large to hold) would leave the audio cut short. On a copy beside the
+ * original, the same failure costs nothing: the copy is deleted and the original is untouched.
+ * The copy takes the original's owner and mode before it replaces it, and a symlinked path is
+ * followed so the link stays a link.
+ *
+ * node-id3 keeps one picture per file (0.2.9 reads and writes a single APIC frame), so any
+ * rewrite here, a title edit included, leaves one picture: the one it read.
+ */
+function rewriteStaged<T>(file: string, rewrite: (staged: string) => T): T {
+  const target = realpathSync(file);
+  const info = statSync(target);
+  const staged = join(dirname(target), `.${basename(target)}.${crypto.randomUUID().slice(0, 8)}.id3tmp`);
+  try {
+    copyFileSync(target, staged);
+    const result = rewrite(staged);
+    chmodSync(staged, info.mode & 0o7777);
+    try { chownSync(staged, info.uid, info.gid); } catch { /* not root, and not ours to give: keep the copy's owner */ }
+    renameSync(staged, target);
+    return result;
+  } catch (err) {
+    rmSync(staged, { force: true });
+    throw err;
+  }
 }
 
 /** A node-id3 result: true, or the error it returned instead of throwing. */
@@ -168,15 +199,15 @@ export function writeTagChanges(file: string, changes: Id3TagChanges): string[] 
     written.push("lyrics");
   }
 
-  if (written.length > 0) check(NodeID3.update(update, file));
+  if (written.length > 0) rewriteStaged(file, staged => check(NodeID3.update(update, staged)));
   return written;
 }
 
 /** Make `bytes` (already sniffed as `mime`) the file's front cover, replacing any artwork. */
 export function writeArt(file: string, bytes: Uint8Array, mime: ArtType): void {
-  check(NodeID3.update({
+  rewriteStaged(file, staged => check(NodeID3.update({
     image: { mime, type: { id: 3, name: "front cover" }, description: "", imageBuffer: Buffer.from(bytes) },
-  }, file));
+  }, staged)));
 }
 
 /**
@@ -191,6 +222,6 @@ export function removeArt(file: string): boolean {
   const raw = NodeID3.read(file, { onlyRaw: true }) as Record<string, unknown>;
   if (!("APIC" in raw)) return false;
   delete raw.APIC;
-  check(NodeID3.write(raw as NodeID3.Tags, file));
+  rewriteStaged(file, staged => check(NodeID3.write(raw as NodeID3.Tags, staged)));
   return true;
 }
