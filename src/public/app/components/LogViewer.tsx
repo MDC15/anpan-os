@@ -12,6 +12,8 @@ export function LogViewer({ logs, className = "" }: { logs: string; className?: 
   return (
     <pre
       ref={ref}
+      // Terminal output keeps a dark screen in both themes (theme.css).
+      data-theme="dark"
       className={`bg-gray-950 text-green-400 font-mono text-xs p-3 rounded-lg overflow-auto whitespace-pre-wrap break-all ${className}`}
     >
       {logs || "(no output)"}

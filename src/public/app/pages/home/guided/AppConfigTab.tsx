@@ -115,6 +115,7 @@ export function AppConfigTab({ value, onChange }: Props) {
             {previewSrc && (
               <button
                 type="button"
+                data-theme="dark"
                 onClick={() => { set({ icon: "" }); setPreviewSrc(""); }}
                 className="absolute inset-0 flex items-center justify-center bg-black/60 opacity-0 group-hover:opacity-100 transition-opacity"
                 title="Clear icon"
