@@ -82,3 +82,20 @@ test("a new bookmark outside files.root is still refused, and nothing is saved",
   expect(await patchBookmarks([ok, added])).toEqual({ status: 200 });
   expect(await stored()).toEqual([ok, added]);
 });
+
+test("bookmarks that cannot be read fail the read instead of reading as none", async () => {
+  const real = SettingsStore.get.bind(SettingsStore);
+  const spy = spyOn(SettingsStore, "get").mockImplementation(async (key: string) => {
+    if (key === "files_bookmarks") throw new Error("database is locked");
+    return real(key);
+  });
+  restoreRoot = () => spy.mockRestore();
+
+  const files = createTestClient().api.files as unknown as {
+    config: { get: (o: unknown) => Promise<{ data: unknown; status: number }> };
+  };
+  const { data, status } = await files.config.get({ headers: { cookie } });
+  expect(status).toBe(500);
+  expect(data).toBeNull();
+});
+

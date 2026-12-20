@@ -208,10 +208,14 @@ async function deleteRefusal(path: string): Promise<string | null> {
   return null;
 }
 
-/** The Files bookmarks as stored; anything unreadable or malformed reads as none. */
+/**
+ * The Files bookmarks as stored; a malformed value reads as none. A read that fails throws:
+ * the list is saved whole, so answering "none" would let the next save erase it.
+ */
 async function storedBookmarks(): Promise<{ name: string; path: string }[]> {
+  const raw = await SettingsStore.get("files_bookmarks");
   try {
-    const parsed: unknown = JSON.parse(await SettingsStore.get("files_bookmarks") ?? "[]");
+    const parsed: unknown = JSON.parse(raw ?? "[]");
     if (!Array.isArray(parsed)) return [];
     return parsed.filter(
       (item): item is { name: string; path: string } =>

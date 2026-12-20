@@ -23,19 +23,12 @@ export function homeFolder(startPath: string, homePath: string): string {
   return startPath.trim() || homePath;
 }
 
-/**
- * `config` with each field `patch` set put back to its value in `before`, where it still
- * holds the patch's value. A field changed again since is left as it is now.
- */
-export function revertPatch(
-  config: FileBrowserConfig, before: FileBrowserConfig, patch: Partial<FileBrowserConfig>,
-): FileBrowserConfig {
-  const result = { ...config };
-  const revert = <K extends keyof FileBrowserConfig>(key: K) => {
-    if (key in patch && result[key] === patch[key]) result[key] = before[key];
-  };
-  (Object.keys(patch) as (keyof FileBrowserConfig)[]).forEach(revert);
-  return result;
+/** A change to the Files settings: the fields to save, worked out from the settings given. */
+export type ConfigChange = (config: FileBrowserConfig) => Partial<FileBrowserConfig>;
+
+/** `config` with each of `changes` applied in turn. */
+function withChanges(config: FileBrowserConfig, changes: readonly ConfigChange[]): FileBrowserConfig {
+  return changes.reduce<FileBrowserConfig>((result, change) => ({ ...result, ...change(result) }), config);
 }
 
 /** A bookmark's default name: the folder's own name, or the path itself for "/". */
@@ -63,6 +56,17 @@ let wantedPath: string | null = null;
 
 /** The read of the Files settings on its way, if any (see `loadFileBrowserConfig`). */
 let configRequest: Promise<void> | null = null;
+
+/**
+ * Settings saves run one at a time. `confirmedConfig` is what the server last had and
+ * `pendingChanges` the saves not yet answered, oldest first; the settings on screen are
+ * the one with the others applied. Each save is worked out from the confirmed settings
+ * when its turn comes, so a refused one just drops out: it is not carried along by a later
+ * save built on top of it, and undoing it cannot undo anything else.
+ */
+let confirmedConfig: FileBrowserConfig;
+const pendingChanges: ConfigChange[] = [];
+let saveQueue: Promise<unknown> = Promise.resolve();
 
 /**
  * Listings still running, counted by folder. `loadingDir` stays on while the wanted (or
@@ -640,11 +644,16 @@ export const useFileStore = create<FileState>((set, get) => ({
   },
 
   goHome: async () => {
-    // Before the settings have loaded the start path is not known yet, and going to the
-    // plain home folder would also count as the user moving, so the first load would then
-    // never open the start path either. Wait for them (the first load's own request, if it
+    // Before the settings have loaded the start path is not known yet. Wait for them (the first load's own request, if it
     // is still running); if they cannot be read, Home is the home folder.
-    if (!get().configLoaded) await get().loadFileBrowserConfig();
+    if (!get().configLoaded) {
+      // Home takes the navigation before it waits: the first load then leaves the folder
+      // to it, and a folder opened while it waits wins over it.
+      listings.navigate();
+      const mine = listings.mark();
+      await get().loadFileBrowserConfig();
+      if (!listings.current(mine)) return;
+    }
     const { fileBrowserConfig, homePath } = get();
     return get().navigateTo(homeFolder(fileBrowserConfig.startPath, homePath));
   },
@@ -1022,7 +1031,9 @@ export const useFileStore = create<FileState>((set, get) => ({
       try {
         const { data } = await (api.api.files as unknown as { config: { get: () => Promise<{ data: unknown }> } }).config.get();
         if (data) {
-          set({ fileBrowserConfig: data as FileBrowserConfig, configLoaded: true });
+          const read = data as FileBrowserConfig;
+          if (pendingChanges.length > 0) confirmedConfig = read;
+          set({ fileBrowserConfig: withChanges(read, pendingChanges), configLoaded: true });
         }
       } catch { /* ignore */ } finally {
         configRequest = null;
@@ -1031,48 +1042,28 @@ export const useFileStore = create<FileState>((set, get) => ({
     return configRequest;
   },
 
-  saveFileBrowserConfig: async (patch) => {
-    const prev = get().fileBrowserConfig;
-    set((s) => ({ fileBrowserConfig: { ...s.fileBrowserConfig, ...patch } }));
-    const fail = (detail?: string): string => {
-      // Only what this save changed goes back, and only where it still holds this save's
-      // value: a later save (another bookmark, say) may have succeeded meanwhile, and putting
-      // the whole earlier config back would undo it here and, with the next save, on the server.
-      set((s) => ({ fileBrowserConfig: revertPatch(s.fileBrowserConfig, prev, patch) }));
-      const message = detail ? `Failed to save file browser settings: ${detail}` : "Failed to save file browser settings";
-      useToastStore.getState().push(message, "error");
-      return message;
-    };
-    try {
-      // A refusal (a path outside the allowed root, say) comes back as `error`, not a throw.
-      const { error } = await (api.api.files as unknown as { config: { patch: (b: Partial<FileBrowserConfig>) => Promise<{ data: unknown; error: { value: unknown } | null }> } }).config.patch(patch);
-      return error ? fail((error.value as { error?: string } | null)?.error) : null;
-    } catch {
-      return fail();
-    }
-  },
+  saveFileBrowserConfig: (patch) => commitConfigChange(() => patch),
 
   addBookmark: async (path, name) => {
-    const { fileBrowserConfig, saveFileBrowserConfig } = get();
-    if (fileBrowserConfig.bookmarks.some(b => b.path === path)) return null;
-    const label = name?.trim() || bookmarkLabel(path);
-    return saveFileBrowserConfig({ bookmarks: [...fileBrowserConfig.bookmarks, { name: label, path }] });
+    if (get().fileBrowserConfig.bookmarks.some(b => b.path === path)) return null;
+    const added = { name: name?.trim() || bookmarkLabel(path), path };
+    return commitConfigChange(({ bookmarks }) => ({
+      bookmarks: bookmarks.some(b => b.path === path) ? bookmarks : [...bookmarks, added],
+    }));
   },
 
   removeBookmark: async (path) => {
-    const { fileBrowserConfig, saveFileBrowserConfig } = get();
-    if (!fileBrowserConfig.bookmarks.some(b => b.path === path)) return null;
-    return saveFileBrowserConfig({ bookmarks: fileBrowserConfig.bookmarks.filter(b => b.path !== path) });
+    if (!get().fileBrowserConfig.bookmarks.some(b => b.path === path)) return null;
+    return commitConfigChange(({ bookmarks }) => ({ bookmarks: bookmarks.filter(b => b.path !== path) }));
   },
 
   renameBookmark: async (path, name) => {
-    const { fileBrowserConfig, saveFileBrowserConfig } = get();
     const trimmed = name.trim();
-    const current = fileBrowserConfig.bookmarks.find(b => b.path === path);
+    const current = get().fileBrowserConfig.bookmarks.find(b => b.path === path);
     if (!trimmed || !current || current.name === trimmed) return null;
-    return saveFileBrowserConfig({
-      bookmarks: fileBrowserConfig.bookmarks.map(b => b.path === path ? { ...b, name: trimmed } : b),
-    });
+    return commitConfigChange(({ bookmarks }) => ({
+      bookmarks: bookmarks.map(b => b.path === path ? { ...b, name: trimmed } : b),
+    }));
   },
 
   updateLastPath: debounce((path: string) => {
@@ -1240,3 +1231,33 @@ export const useFileStore = create<FileState>((set, get) => ({
 }));
 
 export type { FileState };
+
+/** Show `change` at once, save it after the saves ahead of it, and give why it failed. */
+function commitConfigChange(change: ConfigChange): Promise<string | null> {
+  if (pendingChanges.length === 0) confirmedConfig = useFileStore.getState().fileBrowserConfig;
+  pendingChanges.push(change);
+  useFileStore.setState({ fileBrowserConfig: withChanges(confirmedConfig, pendingChanges) });
+  const result = saveQueue.then(() => sendConfigChange(change));
+  saveQueue = result;
+  return result;
+}
+
+/** Save the oldest pending change. Never rejects, so the queue behind it always runs. */
+async function sendConfigChange(change: ConfigChange): Promise<string | null> {
+  const patch = change(confirmedConfig);
+  let failure: string | null = null;
+  const failed = (detail?: string): string =>
+    detail ? `Failed to save file browser settings: ${detail}` : "Failed to save file browser settings";
+  try {
+    // A refusal (a path outside the allowed root, say) comes back as `error`, not a throw.
+    const { error } = await (api.api.files as unknown as { config: { patch: (b: Partial<FileBrowserConfig>) => Promise<{ data: unknown; error: { value: unknown } | null }> } }).config.patch(patch);
+    if (error) failure = failed((error.value as { error?: string } | null)?.error);
+  } catch {
+    failure = failed();
+  }
+  if (failure === null) confirmedConfig = { ...confirmedConfig, ...patch };
+  pendingChanges.shift();
+  useFileStore.setState({ fileBrowserConfig: withChanges(confirmedConfig, pendingChanges) });
+  if (failure !== null) useToastStore.getState().push(failure, "error");
+  return failure;
+}

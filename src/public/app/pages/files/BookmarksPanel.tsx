@@ -18,6 +18,8 @@ type RowMode = { path: string; kind: "rename" | "remove" } | null;
  */
 export function BookmarksPanel({ currentPath }: { currentPath: string }) {
   const bookmarks      = useFileStore(s => s.fileBrowserConfig.bookmarks);
+  // The list is saved whole, so none is added to one that has not been read.
+  const loaded         = useFileStore(s => s.configLoaded);
   const navigateTo     = useFileStore(s => s.navigateTo);
   const addBookmark    = useFileStore(s => s.addBookmark);
   const removeBookmark = useFileStore(s => s.removeBookmark);
@@ -33,10 +35,13 @@ export function BookmarksPanel({ currentPath }: { currentPath: string }) {
    * the panel is a modal drawer, and the app's toasts sit behind it, out of reach.
    */
   const [error,   setError]   = useState<string | null>(null);
-  /** Run a save, showing its failure here; a new one clears the last one's. */
+  /**
+   * Run a save, showing its failure here; a new one clears the last one's. A success
+   * clears nothing: an earlier save answering late must not take a newer failure away.
+   */
   const report = (save: Promise<string | null>) => {
     setError(null);
-    void save.then(setError);
+    void save.then((failure) => { if (failure) setError(failure); });
   };
 
   const addRef  = useRef<HTMLButtonElement>(null);
@@ -91,7 +96,7 @@ export function BookmarksPanel({ currentPath }: { currentPath: string }) {
           ref={addRef}
           type="button"
           onClick={startAdding}
-          disabled={!currentPath || isBookmarked || adding}
+          disabled={!loaded || !currentPath || isBookmarked || adding}
           title={isBookmarked ? "This folder is bookmarked" : "Bookmark this folder"}
           aria-label="Bookmark this folder"
           className={`${iconButton} -m-1 hover:text-gray-200 disabled:opacity-40 disabled:cursor-not-allowed`}
@@ -137,7 +142,11 @@ export function BookmarksPanel({ currentPath }: { currentPath: string }) {
       )}
 
       {bookmarks.length === 0 && !adding && (
-        <p className="text-xs text-gray-600">No bookmarks yet. Bookmark the folder you are in with the button above.</p>
+        <p className="text-xs text-gray-600">
+          {loaded
+            ? "No bookmarks yet. Bookmark the folder you are in with the button above."
+            : "Bookmarks have not been read yet."}
+        </p>
       )}
 
       {bookmarks.length > 0 && (

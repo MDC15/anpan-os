@@ -70,7 +70,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
     // Samba
     shares, sambaSetupPresent, setRemoveShareTarget, removeShare,
     // Config / bookmarks
-    fileBrowserConfig, addBookmark, removeBookmark,
+    fileBrowserConfig, configLoaded, addBookmark, removeBookmark,
   } = useFileStore();
 
   const version = useStacksStore(s => s.version);
@@ -273,9 +273,10 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
                 setShowBookmarkPopover(true);
               }
             }}
+            disabled={!configLoaded}
             title={isBookmarked ? "Remove bookmark" : "Bookmark this path"}
             aria-label={isBookmarked ? "Remove bookmark" : "Bookmark this path"}
-            className={`p-1.5 rounded-lg transition-colors shrink-0 ${isBookmarked ? "text-amber-400 hover:text-amber-300" : "text-gray-400 hover:text-white hover:bg-gray-800"}`}
+            className={`p-1.5 rounded-lg transition-colors shrink-0 disabled:opacity-40 ${isBookmarked ? "text-amber-400 hover:text-amber-300" : "text-gray-400 hover:text-white hover:bg-gray-800"}`}
           >
             <Bookmark size={16} fill={isBookmarked ? "currentColor" : "none"} />
           </button>

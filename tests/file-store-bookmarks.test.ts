@@ -1,5 +1,5 @@
 import { test, expect, beforeEach, afterEach } from "bun:test";
-import { bookmarkLabel, homeFolder, revertPatch, useFileStore } from "../src/public/app/stores/fileStore";
+import { bookmarkLabel, homeFolder, useFileStore } from "../src/public/app/stores/fileStore";
 import { useToastStore } from "../src/public/app/stores/toastStore";
 import type { FileBrowserConfig } from "../src/public/app/pages/files/types";
 
@@ -166,25 +166,42 @@ test("a late refusal puts back only its own fields, not a bookmark saved since",
   expect(store().fileBrowserConfig.bookmarks).toEqual([{ name: "new", path: "/srv/new" }]);
 });
 
-test("a refused bookmark save does not undo a later one that succeeded", async () => {
+test("a refused bookmark save is not carried along by a later one", async () => {
   savePlan.push({ delay: 100, refuse: "denied" }, { delay: 0 });
 
   const first = store().addBookmark("/srv/a");
-  // Saved from the list with /srv/a in it, and accepted.
-  expect(await store().addBookmark("/srv/b")).toBeNull();
+  const second = store().addBookmark("/srv/b");
+  // Both show at once, before either is answered.
+  expect(store().fileBrowserConfig.bookmarks.map(b => b.path)).toEqual(["/srv/a", "/srv/b"]);
   expect(await first).toContain("denied");
-  expect(store().fileBrowserConfig.bookmarks).toEqual([
-    { name: "a", path: "/srv/a" }, { name: "b", path: "/srv/b" },
-  ]);
+  expect(await second).toBeNull();
+  expect(saved.at(-1)?.bookmarks).toEqual([{ name: "b", path: "/srv/b" }]);
+  expect(store().fileBrowserConfig.bookmarks).toEqual([{ name: "b", path: "/srv/b" }]);
 });
 
-test("revertPatch restores only the patched fields still holding the patch's value", () => {
-  const before = { startPath: "/a", persistLastPath: false, lastPath: "", bookmarks: [] };
-  const bookmarks = [{ name: "x", path: "/x" }];
-  const patch = { startPath: "/b", bookmarks };
-  expect(revertPatch({ ...before, ...patch }, before, patch)).toEqual(before);
-  const later = { ...before, startPath: "/c", bookmarks, lastPath: "/l" };
-  expect(revertPatch(later, before, patch)).toEqual({ ...before, startPath: "/c", lastPath: "/l" });
+test("a failed removal is not saved by a rename made while it was on its way", async () => {
+  const a = { name: "a", path: "/srv/a" };
+  withConfig({ bookmarks: [a, { name: "b", path: "/srv/b" }] });
+  savePlan.push({ delay: 100, refuse: "denied" }, { delay: 0 });
+
+  const removal = store().removeBookmark("/srv/a");
+  const rename = store().renameBookmark("/srv/b", "B");
+  expect(await removal).toContain("denied");
+  expect(await rename).toBeNull();
+  const kept = [a, { name: "B", path: "/srv/b" }];
+  expect(saved.at(-1)?.bookmarks).toEqual(kept);
+  expect(store().fileBrowserConfig.bookmarks).toEqual(kept);
+});
+
+test("a late refusal does not undo a retry that saved the same value", async () => {
+  savePlan.push({ delay: 100, refuse: "startPath is outside the allowed root" }, { delay: 0 });
+
+  const first = store().saveFileBrowserConfig({ startPath: "/etc", persistLastPath: true });
+  const retry = store().saveFileBrowserConfig({ startPath: "/srv/ok", persistLastPath: true });
+  expect(await first).toContain("outside the allowed root");
+  expect(await retry).toBeNull();
+  expect(store().fileBrowserConfig.persistLastPath).toBe(true);
+  expect(store().fileBrowserConfig.startPath).toBe("/srv/ok");
 });
 
 test("Home pressed before the settings have loaded waits for them and goes to the start path", async () => {
@@ -220,4 +237,35 @@ test("Home pressed during the first load shares its settings read and lands on t
   expect(store().currentPath).toBe("/srv/start");
   expect(listed).not.toContain("/home/u");
   expect(reads).toBe(1);
+});
+
+test("a folder opened while Home waits for the settings is kept", async () => {
+  useFileStore.setState({ homePath: "/home/u" });
+  configReply = { startPath: "/srv/start" };
+  configDelay = 100;
+
+  const home = store().goHome();
+  await store().navigateTo("/srv/other");
+  await home;
+  expect(store().currentPath).toBe("/srv/other");
+  expect(listed).not.toContain("/srv/start");
+});
+
+test("Home pressed during the first load wins over the remembered last folder", async () => {
+  configReply = { startPath: "/srv/start", persistLastPath: true, lastPath: "/srv/last" };
+  configDelay = 150;
+  const fake = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const raw = input instanceof Request ? input.url : String(input);
+    if (raw.includes("/api/files/home")) return Response.json({ path: "/home/u" });
+    return fake(input, init);
+  }) as unknown as typeof fetch;
+
+  store().initialize();
+  for (let i = 0; i < 100 && store().homePath !== "/home/u"; i++) await Bun.sleep(5);
+  await store().goHome();
+
+  await Bun.sleep(50);
+  expect(store().currentPath).toBe("/srv/start");
+  expect(listed).not.toContain("/srv/last");
 });
