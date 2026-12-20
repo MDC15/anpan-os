@@ -68,6 +68,12 @@ export interface ShareBackend {
   ready:        boolean;
   detail:       string;
   fixable:      boolean;
+  /** An SMB server anpan-os can drive is installed. */
+  installed:    boolean;
+  /** Its daemon is running now. */
+  active:       boolean;
+  /** It starts at boot; null where the server cannot say. */
+  enabled:      boolean | null;
 }
 
 export interface FileBookmark {

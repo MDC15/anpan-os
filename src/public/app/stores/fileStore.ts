@@ -51,6 +51,37 @@ function withChanges(config: FileBrowserConfig, changes: readonly ConfigChange[]
   return changes.reduce((result, change) => change.apply(result), config);
 }
 
+/** What a share request answers with, through Eden Treaty. */
+interface ShareAnswer { data: unknown; error: { value: unknown } | null }
+
+/**
+ * Run a change to the shares, leaving the reason in `sambaError` when the server refuses
+ * it or cannot be reached.
+ *
+ * Treaty does not throw for a refusal: it comes back as `error`, and one with no message
+ * of ours (a validation failure, a proxy's page) must not pass for success.
+ *
+ * @returns Whether the server took the change.
+ */
+async function sambaChange(
+  set: (state: { sambaError: string }) => void,
+  request: () => Promise<ShareAnswer>,
+  fallback: string,
+): Promise<boolean> {
+  set({ sambaError: "" });
+  let reason: string | null;
+  try {
+    const { data, error } = await request();
+    const told = (value: unknown) => (value as { error?: string } | null | undefined)?.error;
+    reason = error ? told(error.value) ?? fallback : told(data) ?? null;
+  } catch (e) {
+    reason = e instanceof Error ? e.message : fallback;
+  }
+  if (reason === null) return true;
+  set({ sambaError: reason });
+  return false;
+}
+
 /** A bookmark's default name: the folder's own name, or the path itself for "/". */
 export function bookmarkLabel(path: string): string {
   const segments = path.split("/").filter(Boolean);
@@ -141,7 +172,7 @@ interface NavHistory {
   idx:   number;
 }
 
-interface NewShare {
+export interface NewShare {
   name:     string;
   path:     string;
   comment:  string;
@@ -224,15 +255,15 @@ interface FileState {
 
   // ── Samba ─────────────────────────────────────────────────────────────────
   shares:             SambaShare[];
-  sambaOpen:          boolean;
-  removeShareTarget:  SambaShare | null;
-  addShareOpen:       boolean;
-  newShare:           NewShare;
+  /** Why the share list could not be read; "" when it could. */
+  sharesError:        string;
   reloadingSmbd:      boolean;
-  /** Which backend publishes shares, and whether it is ready. null until checked. */
+  /** Which backend publishes shares, and whether it is ready and running. null until checked. */
   sambaBackend:       ShareBackend | null;
   /** null = not yet checked, true/false = backend ready to serve shares */
   sambaSetupPresent:  boolean | null;
+  /** The last status check failed, so what is held may be out of date. */
+  sambaStatusFailed:  boolean;
   sambaError:         string;
 
   // ── Cross-page navigation ─────────────────────────────────────────────────
@@ -307,17 +338,17 @@ interface FileState {
   convertFlac:       (path: string, overwrite?: boolean) => Promise<void>;
   convertFlacFolder: (path: string) => Promise<void>;
 
-  // Samba
+  // Samba. The changes resolve true when the server took them; else sambaError says why.
   loadShares:       () => Promise<void>;
   checkSambaSetup:  () => Promise<void>;
-  doSambaSetup:     () => Promise<void>;
-  doSambaUnpatch:   () => Promise<void>;
-  doSambaRebuild:   () => Promise<void>;
-  addShare:         () => Promise<void>;
-  removeShare:      () => Promise<void>;
-  takeOverShare:    (name: string) => Promise<void>;
-  editShare:        (name: string, patch: { comment?: string; readOnly?: boolean; guestOk?: boolean; browseable?: boolean }) => Promise<void>;
-  reloadSmbd:       () => Promise<void>;
+  doSambaSetup:     () => Promise<boolean>;
+  doSambaUnpatch:   () => Promise<boolean>;
+  doSambaRebuild:   () => Promise<boolean>;
+  addShare:         (share: NewShare) => Promise<boolean>;
+  removeShare:      (name: string) => Promise<boolean>;
+  takeOverShare:    (name: string) => Promise<boolean>;
+  editShare:        (name: string, patch: { comment?: string; readOnly?: boolean; guestOk?: boolean; browseable?: boolean }) => Promise<boolean>;
+  reloadSmbd:       () => Promise<boolean>;
 
   // Selection
   toggleSelect:    (path: string) => void;
@@ -345,10 +376,6 @@ interface FileState {
   setChmodValue:        (v: string) => void;
   setInfoTarget:        (e: FileEntry | null) => void;
   setArchiveJob:        (job: FileState["archiveJob"]) => void;
-  setSambaOpen:         (v: boolean) => void;
-  setRemoveShareTarget: (s: SambaShare | null) => void;
-  setAddShareOpen:      (v: boolean) => void;
-  setNewShare:          (s: NewShare) => void;
   setSambaError:        (v: string) => void;
   setPendingPath:       (path: string | null) => void;
 }
@@ -508,12 +535,10 @@ export const useFileStore = create<FileState>((set, get) => ({
   folderSizes:      {},
 
   shares:             [],
-  sambaOpen:          false,
-  removeShareTarget:  null,
-  addShareOpen:       false,
-  newShare:           { name: "", path: "/", comment: "", readOnly: false, guestOk: true },
+  sharesError:        "",
   reloadingSmbd:      false,
   sambaSetupPresent:  null,
+  sambaStatusFailed:  false,
   sambaBackend:       null,
   sambaError:         "",
 
@@ -722,74 +747,59 @@ export const useFileStore = create<FileState>((set, get) => ({
   },
 
   loadShares: async () => {
+    // Load all shares (our + external) for display in the file browser.
+    const fallback = "Could not read the shares";
     try {
-      // Load all shares (our + external) for display in the file browser.
-      const { data } = await (api.api.samba as unknown as { "all-shares": { get: () => Promise<{ data: unknown }> } })["all-shares"].get();
-      if (data) set({ shares: data as unknown as SambaShare[] });
-    } catch { /* ignore */ }
+      const { data, error } = await (api.api.samba as unknown as { "all-shares": { get: () => Promise<ShareAnswer> } })["all-shares"].get();
+      if (Array.isArray(data)) set({ shares: data as SambaShare[], sharesError: "" });
+      else set({ sharesError: (error?.value as { error?: string } | undefined)?.error ?? fallback });
+    } catch {
+      set({ sharesError: fallback });
+    }
   },
 
   checkSambaSetup: async () => {
     try {
-      const { data } = await (api.api.samba as unknown as { "setup-status": { get: () => Promise<{ data: unknown }> } })["setup-status"].get();
+      const { data } = await (api.api.samba as unknown as { "setup-status": { get: () => Promise<ShareAnswer> } })["setup-status"].get();
       const d = data as (Partial<ShareBackend> & { present?: boolean }) | null;
+      // No answer is not "not set up": what was last known is kept, and marked as doubtful.
+      if (!d || typeof d !== "object" || !("present" in d)) return set({ sambaStatusFailed: true });
       set({
-        sambaSetupPresent: d?.present ?? false,
-        sambaBackend: d
-          ? {
-              provider:     d.provider     ?? null,
-              providerName: d.providerName,
-              capabilities: d.capabilities,
-              ready:        d.ready        ?? d.present ?? false,
-              detail:       d.detail       ?? "",
-              fixable:      d.fixable      ?? false,
-            }
-          : null,
+        sambaStatusFailed: false,
+        sambaSetupPresent: d.present ?? false,
+        sambaBackend: {
+          provider:     d.provider     ?? null,
+          providerName: d.providerName,
+          capabilities: d.capabilities,
+          ready:        d.ready        ?? d.present ?? false,
+          detail:       d.detail       ?? "",
+          fixable:      d.fixable      ?? false,
+          installed:    d.installed    ?? false,
+          active:       d.active       ?? false,
+          enabled:      d.enabled      ?? null,
+        },
       });
-    } catch { /* ignore */ }
+    } catch {
+      set({ sambaStatusFailed: true });
+    }
   },
 
   doSambaSetup: async () => {
-    try {
-      const { data } = await (api.api.samba as unknown as { setup: { post: () => Promise<{ data: unknown }> } }).setup.post();
-      const d = data as { ok?: boolean; error?: string } | null;
-      if (d?.ok) {
-        set({ sambaSetupPresent: true, sambaError: "" });
-      } else {
-        set({ sambaError: d?.error ?? "Setup failed" });
-      }
-    } catch (e) {
-      set({ sambaError: e instanceof Error ? e.message : "Setup failed" });
-    }
+    const done = await sambaChange(set, () =>
+      (api.api.samba as unknown as { setup: { post: () => Promise<ShareAnswer> } }).setup.post(), "Setup failed");
+    if (done) set({ sambaSetupPresent: true });
+    return done;
   },
 
   doSambaUnpatch: async () => {
-    try {
-      const { data } = await (api.api.samba as unknown as { setup: { delete: () => Promise<{ data: unknown }> } }).setup.delete();
-      const d = data as { ok?: boolean; error?: string } | null;
-      if (d?.ok) {
-        set({ sambaSetupPresent: false, sambaError: "" });
-      } else {
-        set({ sambaError: d?.error ?? "Unpatch failed" });
-      }
-    } catch (e) {
-      set({ sambaError: e instanceof Error ? e.message : "Unpatch failed" });
-    }
+    const done = await sambaChange(set, () =>
+      (api.api.samba as unknown as { setup: { delete: () => Promise<ShareAnswer> } }).setup.delete(), "Unpatch failed");
+    if (done) set({ sambaSetupPresent: false });
+    return done;
   },
 
-  doSambaRebuild: async () => {
-    try {
-      const { data } = await (api.api.samba as unknown as { rebuild: { post: () => Promise<{ data: unknown }> } }).rebuild.post();
-      const d = data as { ok?: boolean; error?: string } | null;
-      if (!d?.ok) {
-        set({ sambaError: d?.error ?? "Rebuild failed" });
-      } else {
-        set({ sambaError: "" });
-      }
-    } catch (e) {
-      set({ sambaError: e instanceof Error ? e.message : "Rebuild failed" });
-    }
-  },
+  doSambaRebuild: () => sambaChange(set, () =>
+    (api.api.samba as unknown as { rebuild: { post: () => Promise<ShareAnswer> } }).rebuild.post(), "Rebuild failed"),
 
   // ── File ops ─────────────────────────────────────────────────────────────
 
@@ -1133,79 +1143,39 @@ export const useFileStore = create<FileState>((set, get) => ({
 
   // ── Samba ─────────────────────────────────────────────────────────────────
 
-  addShare: async () => {
-    const { newShare, currentPath, loadShares } = get();
-    if (!newShare.name.trim() || !newShare.path.trim()) return;
-    set({ sambaError: "" });
-    try {
-      const { data, error } = await api.api.samba.shares.post(newShare);
-      const errMsg = (error?.value as { error?: string })?.error
-        ?? (data as { error?: string } | null)?.error;
-      if (errMsg) { set({ sambaError: errMsg }); return; }
-      await loadShares();
-      set({ addShareOpen: false, newShare: { name: "", path: currentPath, comment: "", readOnly: false, guestOk: true } });
-    } catch (e) {
-      set({ sambaError: e instanceof Error ? e.message : "Failed to add share" });
-    }
+  addShare: async (share) => {
+    if (!share.name.trim() || !share.path.trim()) return false;
+    const done = await sambaChange(set, () => api.api.samba.shares.post(share), "Failed to add share");
+    if (done) await get().loadShares();
+    return done;
   },
 
-  removeShare: async () => {
-    const { removeShareTarget, loadShares } = get();
-    if (!removeShareTarget) return;
-    set({ sambaError: "" });
-    try {
-      const { data, error } = await api.api.samba.shares({ name: removeShareTarget.name }).delete();
-      const errMsg = (error?.value as { error?: string })?.error
-        ?? (data as { error?: string } | null)?.error;
-      if (errMsg) {
-        set({ sambaError: errMsg });
-      } else {
-        await loadShares();
-      }
-    } catch (e) {
-      set({ sambaError: e instanceof Error ? e.message : "Failed to remove share" });
-    } finally {
-      set({ removeShareTarget: null });
-    }
+  removeShare: async (name) => {
+    const done = await sambaChange(set, () => api.api.samba.shares({ name }).delete(), "Failed to remove share");
+    if (done) await get().loadShares();
+    return done;
   },
 
   takeOverShare: async (name) => {
-    set({ sambaError: "" });
-    try {
-      const sambaShares = api.api.samba.shares as unknown as {
-        "take-over": (params: { name: string }) => { post: () => Promise<{ data: unknown; error: { value: unknown } | null }> };
-      };
-      const { data, error } = await sambaShares["take-over"]({ name }).post();
-      const errMsg = (error?.value as { error?: string })?.error
-        ?? (data as { error?: string } | null)?.error;
-      if (errMsg) { set({ sambaError: errMsg }); return; }
-      await get().loadShares();
-    } catch (e) {
-      set({ sambaError: e instanceof Error ? e.message : "Failed to migrate share" });
-    }
+    const sambaShares = api.api.samba.shares as unknown as {
+      "take-over": (params: { name: string }) => { post: () => Promise<ShareAnswer> };
+    };
+    const done = await sambaChange(set, () => sambaShares["take-over"]({ name }).post(), "Failed to migrate share");
+    if (done) await get().loadShares();
+    return done;
   },
 
   editShare: async (name, patch) => {
-    set({ sambaError: "" });
-    try {
-      const { data, error } = await api.api.samba.shares({ name }).patch(patch);
-      const errMsg = (error?.value as { error?: string })?.error
-        ?? (data as { error?: string } | null)?.error;
-      if (errMsg) { set({ sambaError: errMsg }); return; }
-      await get().loadShares();
-    } catch (e) {
-      set({ sambaError: e instanceof Error ? e.message : "Failed to update share" });
-    }
+    const done = await sambaChange(set, () => api.api.samba.shares({ name }).patch(patch), "Failed to update share");
+    if (done) await get().loadShares();
+    return done;
   },
 
   reloadSmbd: async () => {
-    set({ reloadingSmbd: true, sambaError: "" });
-    try {
-      await api.api.samba.reload.post();
-    } catch (e) {
-      set({ sambaError: e instanceof Error ? e.message : "Reload failed" });
-    }
+    set({ reloadingSmbd: true });
+    const done = await sambaChange(set, () => api.api.samba.reload.post(), "Reload failed");
     set({ reloadingSmbd: false });
+    return done;
   },
 
   // ── Selection ─────────────────────────────────────────────────────────────
@@ -1280,10 +1250,6 @@ export const useFileStore = create<FileState>((set, get) => ({
   setChmodValue:        (chmodValue)   => set({ chmodValue }),
   setInfoTarget:        (infoTarget)   => set({ infoTarget }),
   setArchiveJob:        (archiveJob)    => set({ archiveJob }),
-  setSambaOpen:         (sambaOpen)    => set({ sambaOpen }),
-  setRemoveShareTarget: (removeShareTarget) => set({ removeShareTarget }),
-  setAddShareOpen:      (addShareOpen) => set({ addShareOpen }),
-  setNewShare:          (newShare)     => set({ newShare }),
   setSambaError:        (sambaError)   => set({ sambaError }),
   setPendingPath:       (path)         => set({ pendingNavigatePath: path }),
 }));

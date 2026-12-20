@@ -3,6 +3,7 @@ import { X, FolderSearch } from "lucide-react";
 import { useFileStore } from "../../stores/fileStore";
 import { DrivesPanel } from "./DrivesPanel";
 import { BookmarksPanel } from "./BookmarksPanel";
+import { SambaPanel } from "./SambaPanel";
 import type { FileEntry } from "./types";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -155,13 +156,14 @@ interface FileInfoPanelProps {
   currentPath:  string;
   entries:      FileEntry[];
   selectedPaths: Set<string>;
+  onOpenSamba:  () => void;
 }
 
 /**
- * The Files side panel, on the left: bookmarks and drives to go to, then the clipboard,
- * the selection summary and a single item's properties.
+ * The Files side panel, on the left: bookmarks and drives to go to, Samba sharing, then the
+ * clipboard, the selection summary and a single item's properties.
  */
-export function FileInfoPanel({ currentPath, entries, selectedPaths }: FileInfoPanelProps) {
+export function FileInfoPanel({ currentPath, entries, selectedPaths, onOpenSamba }: FileInfoPanelProps) {
   const { clipboard, folderSizes, calculateFolderSize } = useFileStore();
 
   const singleSelected = selectedPaths.size === 1
@@ -172,6 +174,7 @@ export function FileInfoPanel({ currentPath, entries, selectedPaths }: FileInfoP
     <div className="space-y-3 p-3">
       <BookmarksPanel currentPath={currentPath} />
       <DrivesPanel currentPath={currentPath} />
+      <SambaPanel currentPath={currentPath} onOpen={onOpenSamba} />
       {clipboard && <ClipboardWidget />}
       {selectedPaths.size > 0 && (
         <SelectionWidget

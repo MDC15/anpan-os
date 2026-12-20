@@ -2,10 +2,11 @@ import { useRef, useEffect, useState, useMemo } from "react";
 import { bookmarkLabel, homeFolder, useFileStore, visibleEntries }  from "../stores/fileStore";
 import { useStacksStore } from "../stores/stacksStore";
 import { useSystemStore } from "../stores/systemStore";
+import { useToastStore }  from "../stores/toastStore";
 import { TopBar }        from "./home/TopBar";
 import { ChevronLeft, ChevronRight, FolderUp, House, LayoutGrid, List,
          FolderOpen, FolderInput, Pencil, Download, Archive, PackageOpen, ShieldCheck, Info,
-         Trash2, FolderPlus, Upload, Network, Share2, FolderMinus,
+         Trash2, FolderPlus, Upload, Share2, FolderMinus,
          Copy, Scissors, ClipboardPaste, PanelLeft, FolderSearch, RefreshCw,
          Bookmark, X, Settings2, Check, Eye, EyeOff, AudioLines, Search } from "lucide-react";
 import { ConfirmDialog } from "../components/ConfirmDialog";
@@ -20,7 +21,6 @@ import { FilePreview }   from "./files/FilePreview";
 import { ChmodDialog }   from "./files/ChmodDialog";
 import { ListingTable }  from "./files/ListingTable";
 import { GridView }      from "./files/GridView";
-import { SambaSection }  from "./files/SambaSection";
 import { SambaManagerDialog } from "./files/SambaManagerDialog";
 import { AddShareDialog }     from "./files/AddShareDialog";
 import { UploadProgressDialog } from "./files/UploadProgressDialog";
@@ -29,7 +29,7 @@ import { FileInfoPanel }  from "./files/FileInfoPanel";
 import { FileBrowserConfigDialog } from "./files/FileBrowserConfigDialog";
 
 /**
- * Render the main file manager UI including navigation controls, the left side panel (bookmarks, drives, info), the file listing (list/grid), Samba controls, and all related dialogs and context menus.
+ * Render the main file manager UI including navigation controls, the left side panel (bookmarks, drives, Samba, info), the file listing (list/grid), and all related dialogs and context menus.
  *
  * @param onNavigate - Callback invoked when a top-bar navigation action requests navigating to a different app route; receives the target path.
  * @returns The Files page React element.
@@ -68,7 +68,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
     // Clipboard
     clipboard, setClipboard, pasteClipboard, calculateFolderSize,
     // Samba
-    shares, sambaSetupPresent, setRemoveShareTarget, removeShare,
+    shares, sambaSetupPresent, removeShare,
     // Config / bookmarks
     fileBrowserConfig, configLoaded, addBookmark, removeBookmark,
   } = useFileStore();
@@ -95,6 +95,20 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
   const homeTarget = homeFolder(fileBrowserConfig.startPath, homePath);
 
   const togglePanel = info.toggle;
+  /**
+   * Open the Samba manager from the side panel. On a phone the panel is a modal drawer, in
+   * front of any dialog and leaving it inert: the drawer is closed first, and the dialog
+   * opened once it has gone, when focus is back on the panel's toggle.
+   */
+  const openSambaManager = () => {
+    const drawer = document.getElementById("files-side");
+    if (drawer instanceof HTMLDialogElement && drawer.open) {
+      drawer.addEventListener("close", () => setSambaManagerOpen(true), { once: true });
+      info.setOpen(false);
+    } else {
+      setSambaManagerOpen(true);
+    }
+  };
   // On a phone the side drawer covers the page and makes it inert: it steps aside for a new
   // folder, which is what picking a bookmark or a drive there is for, and for an error to
   // read and dismiss.
@@ -334,16 +348,6 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
           + Folder
         </button>
 
-        <button
-          disabled={!sambaEnabled}
-          onClick={() => setSambaManagerOpen(true)}
-          title={sambaEnabled ? "Samba Manager" : !isRoot ? "Requires root" : "smbd not found"}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-white transition-colors shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
-        >
-          <Network size={13} />
-          Samba
-        </button>
-
         {/* Filter the current directory. Not recursive: it narrows the listing already
             on screen, so it stays instant and never walks into unknown directories. */}
         <div className="relative shrink-0">
@@ -406,6 +410,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
             currentPath={currentPath}
             entries={shownEntries}
             selectedPaths={selectedPaths}
+            onOpenSamba={openSambaManager}
           />
         </SidePanel>
 
@@ -423,11 +428,9 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
         </div>
       </div>
 
-      <SambaSection />
-
       {/* ── Dialogs ───────────────────────────────────────────────────────── */}
 
-      <SambaManagerDialog open={sambaManagerOpen} onClose={() => setSambaManagerOpen(false)} />
+      <SambaManagerDialog open={sambaManagerOpen} currentPath={currentPath} onClose={() => setSambaManagerOpen(false)} />
 
       <AddShareDialog
         open={!!addShareInitial}
@@ -476,7 +479,11 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
         message={`Remove the "${pendingRemoveShare?.name}" share? The folder will not be deleted.`}
         confirmLabel="Remove" danger
         onConfirm={() => {
-          if (pendingRemoveShare) { setRemoveShareTarget(pendingRemoveShare); void removeShare(); }
+          if (pendingRemoveShare) {
+            void removeShare(pendingRemoveShare.name).then((done) => {
+              if (!done) useToastStore.getState().push(useFileStore.getState().sambaError, "error");
+            });
+          }
           setPendingRemoveShare(null);
         }}
         onCancel={() => setPendingRemoveShare(null)} />
