@@ -103,7 +103,10 @@ describe("identity", () => {
     expect(found.uid).toBe(me.uid);
     expect(found.gid).toBe(me.gid);
     expect(found.name).not.toBeNull();
-    expect(new Set(found.groups)).toEqual(new Set(me.groups.length > 0 ? me.groups : [me.gid]));
+    // Every group this process holds is the account's. Not the other way round: the database
+    // can list more than a session holds (macOS keeps at most 16 on a process).
+    for (const group of me.groups) expect(found.groups).toContain(group);
+    expect(found.groups).toContain(me.gid);
 
     const unknown = await lookupIdentity(4_000_000_123, 4242);
     expect(unknown).toEqual({ uid: 4_000_000_123, gid: 4242, groups: [], name: null });
