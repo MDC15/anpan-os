@@ -3,6 +3,7 @@ import { db } from "../db/index";
 import { apiKeys, oidcLinks, users } from "../db/schema";
 import { AuthSettings } from "../lib/auth-settings";
 import { removeAllAvatars } from "../lib/avatar";
+import { MusicPlaylistStore } from "../stores/music-playlist-store";
 
 /** Wipe the users table so a new admin can be created on next start. */
 export async function runResetUser(): Promise<never> {
@@ -12,6 +13,7 @@ export async function runResetUser(): Promise<never> {
   // sit there unusable.
   await db.delete(apiKeys);
   await db.delete(oidcLinks);
+  MusicPlaylistStore.deleteAll();
   await db.delete(users);
   // The new admin starts without two-factor sign-in, so a requirement for it described an
   // account that is gone; it is cleared. The other sign-in settings are the server's and stay:

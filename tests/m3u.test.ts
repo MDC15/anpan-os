@@ -1,0 +1,41 @@
+import { test, expect, describe } from "bun:test";
+import { decodeM3u, parseM3u } from "../src/lib/m3u";
+
+describe("parseM3u", () => {
+  test("relative, absolute, Windows-relative and file: entries; other schemes and drives dropped", () => {
+    const text = [
+      "#EXTM3U",
+      "#EXTINF:-1,Title A",
+      "a.mp3",
+      "sub\\b.flac",
+      "/abs/c.ogg",
+      "file:///abs/d%20e.mp3",
+      "#EXTINF:10,Dropped with its entry",
+      "https://example.com/x.mp3",
+      "C:\\Music\\f.mp3",
+      "../up.mp3",
+      "  ",
+    ].join("\r\n");
+    expect(parseM3u(text, "/music/lists/p.m3u")).toEqual([
+      { path: "/music/lists/a.mp3", title: "Title A" },
+      { path: "/music/lists/sub/b.flac", title: null },
+      { path: "/abs/c.ogg", title: null },
+      { path: "/abs/d e.mp3", title: null },
+      { path: "/music/up.mp3", title: null },
+    ]);
+  });
+
+  test("a title is not carried past the entry it precedes", () => {
+    expect(parseM3u("#EXTINF:1,T\n#EXTGRP:x\none.mp3\ntwo.mp3", "/p.m3u")).toEqual([
+      { path: "/one.mp3", title: "T" },
+      { path: "/two.mp3", title: null },
+    ]);
+  });
+});
+
+describe("decodeM3u", () => {
+  test("UTF-8 with a BOM, and Windows-1252 when the bytes are not UTF-8", () => {
+    expect(decodeM3u(new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode("ベリー.mp3")]))).toBe("ベリー.mp3");
+    expect(decodeM3u(new Uint8Array([0x43, 0x61, 0x66, 0xe9, 0x2e, 0x6d, 0x70, 0x33]))).toBe("Café.mp3");
+  });
+});
