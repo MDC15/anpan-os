@@ -1,0 +1,84 @@
+import { test, expect, beforeAll, afterAll, afterEach, spyOn } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createTestClient, errMsg, loginAs } from "./helpers";
+import { config } from "../src/config";
+import { SettingsStore } from "../src/stores/settings-store";
+
+/**
+ * PATCH /api/files/config saves the bookmark list whole. A new bookmark must lie within
+ * files.root; one already stored is not checked again, so that once files.root narrows
+ * (or a folder goes) and several stored bookmarks no longer resolve, each can still be
+ * removed on its own.
+ */
+
+let cookie: string;
+let root: string;
+let savedBookmarks: string | null;
+let restoreRoot: (() => void) | null = null;
+
+beforeAll(async () => {
+  cookie = await loginAs();
+  root = mkdtempSync(join(tmpdir(), "anpan-files-config-"));
+  savedBookmarks = await SettingsStore.get("files_bookmarks");
+});
+afterAll(async () => {
+  rmSync(root, { recursive: true, force: true });
+  await SettingsStore.set("files_bookmarks", savedBookmarks ?? "[]");
+});
+afterEach(() => { restoreRoot?.(); restoreRoot = null; });
+
+type Bookmark = { name: string; path: string };
+
+async function patchBookmarks(bookmarks: Bookmark[]): Promise<{ status: number; error?: string }> {
+  const files = createTestClient().api.files as unknown as {
+    config: { patch: (b: unknown, o: unknown) => Promise<{ error: { value: unknown } | null; status: number }> };
+  };
+  const { error, status } = await files.config.patch({ bookmarks }, { headers: { cookie } });
+  return error ? { status, error: errMsg(error.value) } : { status };
+}
+
+const stored = async (): Promise<Bookmark[]> => JSON.parse(await SettingsStore.get("files_bookmarks") ?? "[]") as Bookmark[];
+
+test("stored bookmarks that no longer resolve can be removed one at a time", async () => {
+  const inside  = join(root, "inside");
+  const outside = join(root, "outside");
+  mkdirSync(join(inside, "keep"), { recursive: true });
+  mkdirSync(join(outside, "a"), { recursive: true });
+  mkdirSync(join(outside, "b"), { recursive: true });
+  const keep = { name: "keep", path: join(inside, "keep") };
+  const a    = { name: "a",    path: join(outside, "a") };
+  const b    = { name: "b",    path: join(outside, "b") };
+  // Bookmarked while files.root still covered them; then files.root narrows to `inside`.
+  await SettingsStore.set("files_bookmarks", JSON.stringify([keep, a, b]));
+  const spy = spyOn(config, "filesRoot", "get").mockReturnValue(inside);
+  restoreRoot = () => spy.mockRestore();
+
+  expect(await patchBookmarks([keep, b])).toEqual({ status: 200 });
+  expect(await stored()).toEqual([keep, b]);
+  // Renaming a stored one is not a new path either.
+  expect(await patchBookmarks([keep, { name: "B", path: b.path }])).toEqual({ status: 200 });
+  expect(await patchBookmarks([keep])).toEqual({ status: 200 });
+  expect(await stored()).toEqual([keep]);
+});
+
+test("a new bookmark outside files.root is still refused, and nothing is saved", async () => {
+  const inside  = join(root, "inside2");
+  const outside = join(root, "outside2");
+  mkdirSync(join(inside, "ok"), { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  const ok = { name: "ok", path: join(inside, "ok") };
+  await SettingsStore.set("files_bookmarks", JSON.stringify([ok]));
+  const spy = spyOn(config, "filesRoot", "get").mockReturnValue(inside);
+  restoreRoot = () => spy.mockRestore();
+
+  const answer = await patchBookmarks([ok, { name: "out", path: outside }]);
+  expect(answer.status).toBe(400);
+  expect(answer.error).toContain("outside the allowed root");
+  expect(await stored()).toEqual([ok]);
+
+  const added = { name: "sub", path: inside };
+  expect(await patchBookmarks([ok, added])).toEqual({ status: 200 });
+  expect(await stored()).toEqual([ok, added]);
+});

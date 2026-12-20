@@ -23,6 +23,21 @@ export function homeFolder(startPath: string, homePath: string): string {
   return startPath.trim() || homePath;
 }
 
+/**
+ * `config` with each field `patch` set put back to its value in `before`, where it still
+ * holds the patch's value. A field changed again since is left as it is now.
+ */
+export function revertPatch(
+  config: FileBrowserConfig, before: FileBrowserConfig, patch: Partial<FileBrowserConfig>,
+): FileBrowserConfig {
+  const result = { ...config };
+  const revert = <K extends keyof FileBrowserConfig>(key: K) => {
+    if (key in patch && result[key] === patch[key]) result[key] = before[key];
+  };
+  (Object.keys(patch) as (keyof FileBrowserConfig)[]).forEach(revert);
+  return result;
+}
+
 /** A bookmark's default name: the folder's own name, or the path itself for "/". */
 export function bookmarkLabel(path: string): string {
   const segments = path.split("/").filter(Boolean);
@@ -45,6 +60,9 @@ let firstLoad: { requested?: string } | null = null;
  * folder already shown; any other answer is stale and dropped.
  */
 let wantedPath: string | null = null;
+
+/** The read of the Files settings on its way, if any (see `loadFileBrowserConfig`). */
+let configRequest: Promise<void> | null = null;
 
 /**
  * Listings still running, counted by folder. `loadingDir` stays on while the wanted (or
@@ -187,13 +205,21 @@ interface FileState {
   fileBrowserConfig:     FileBrowserConfig;
   configLoaded:          boolean;
   loadFileBrowserConfig: () => Promise<void>;
-  saveFileBrowserConfig: (patch: Partial<FileBrowserConfig>) => Promise<void>;
-  /** Bookmark `path` as `name` (its folder name when blank); a path already bookmarked is left as it is. */
-  addBookmark:           (path: string, name?: string) => Promise<void>;
+  /**
+   * Apply `patch` at once and save it. Refused, the fields it changed are put back (those
+   * not changed again meanwhile) and a toast says so. Resolves to the reason it failed, or
+   * null when it was saved.
+   */
+  saveFileBrowserConfig: (patch: Partial<FileBrowserConfig>) => Promise<string | null>;
+  /**
+   * Bookmark `path` as `name` (its folder name when blank); a path already bookmarked is
+   * left as it is. Like the two below, resolves to why the save failed, or null.
+   */
+  addBookmark:           (path: string, name?: string) => Promise<string | null>;
   /** Remove the bookmark for `path`. The folder itself is untouched. */
-  removeBookmark:        (path: string) => Promise<void>;
+  removeBookmark:        (path: string) => Promise<string | null>;
   /** Rename the bookmark for `path`; a blank name keeps the old one. */
-  renameBookmark:        (path: string, name: string) => Promise<void>;
+  renameBookmark:        (path: string, name: string) => Promise<string | null>;
   updateLastPath:        (path: string) => void;
 
   // ── Init ──────────────────────────────────────────────────────────────────
@@ -613,7 +639,12 @@ export const useFileStore = create<FileState>((set, get) => ({
     get().updateLastPath(trimmed);
   },
 
-  goHome: () => {
+  goHome: async () => {
+    // Before the settings have loaded the start path is not known yet, and going to the
+    // plain home folder would also count as the user moving, so the first load would then
+    // never open the start path either. Wait for them (the first load's own request, if it
+    // is still running); if they cannot be read, Home is the home folder.
+    if (!get().configLoaded) await get().loadFileBrowserConfig();
     const { fileBrowserConfig, homePath } = get();
     return get().navigateTo(homeFolder(fileBrowserConfig.startPath, homePath));
   },
@@ -984,50 +1015,62 @@ export const useFileStore = create<FileState>((set, get) => ({
 
   // ── File browser config ───────────────────────────────────────────────────
 
-  loadFileBrowserConfig: async () => {
-    try {
-      const { data } = await (api.api.files as unknown as { config: { get: () => Promise<{ data: unknown }> } }).config.get();
-      if (data) {
-        set({ fileBrowserConfig: data as FileBrowserConfig, configLoaded: true });
+  loadFileBrowserConfig: () => {
+    // Asked for again while a read is on its way (Home pressed during the first load), the
+    // same read is waited on rather than a second one sent.
+    configRequest ??= (async () => {
+      try {
+        const { data } = await (api.api.files as unknown as { config: { get: () => Promise<{ data: unknown }> } }).config.get();
+        if (data) {
+          set({ fileBrowserConfig: data as FileBrowserConfig, configLoaded: true });
+        }
+      } catch { /* ignore */ } finally {
+        configRequest = null;
       }
-    } catch { /* ignore */ }
+    })();
+    return configRequest;
   },
 
   saveFileBrowserConfig: async (patch) => {
     const prev = get().fileBrowserConfig;
     set((s) => ({ fileBrowserConfig: { ...s.fileBrowserConfig, ...patch } }));
-    const fail = (detail?: string) => {
-      set({ fileBrowserConfig: prev });
-      useToastStore.getState().push(detail ? `Failed to save file browser settings: ${detail}` : "Failed to save file browser settings", "error");
+    const fail = (detail?: string): string => {
+      // Only what this save changed goes back, and only where it still holds this save's
+      // value: a later save (another bookmark, say) may have succeeded meanwhile, and putting
+      // the whole earlier config back would undo it here and, with the next save, on the server.
+      set((s) => ({ fileBrowserConfig: revertPatch(s.fileBrowserConfig, prev, patch) }));
+      const message = detail ? `Failed to save file browser settings: ${detail}` : "Failed to save file browser settings";
+      useToastStore.getState().push(message, "error");
+      return message;
     };
     try {
       // A refusal (a path outside the allowed root, say) comes back as `error`, not a throw.
       const { error } = await (api.api.files as unknown as { config: { patch: (b: Partial<FileBrowserConfig>) => Promise<{ data: unknown; error: { value: unknown } | null }> } }).config.patch(patch);
-      if (error) fail((error.value as { error?: string } | null)?.error);
+      return error ? fail((error.value as { error?: string } | null)?.error) : null;
     } catch {
-      fail();
+      return fail();
     }
   },
 
   addBookmark: async (path, name) => {
     const { fileBrowserConfig, saveFileBrowserConfig } = get();
-    if (fileBrowserConfig.bookmarks.some(b => b.path === path)) return;
+    if (fileBrowserConfig.bookmarks.some(b => b.path === path)) return null;
     const label = name?.trim() || bookmarkLabel(path);
-    await saveFileBrowserConfig({ bookmarks: [...fileBrowserConfig.bookmarks, { name: label, path }] });
+    return saveFileBrowserConfig({ bookmarks: [...fileBrowserConfig.bookmarks, { name: label, path }] });
   },
 
   removeBookmark: async (path) => {
     const { fileBrowserConfig, saveFileBrowserConfig } = get();
-    if (!fileBrowserConfig.bookmarks.some(b => b.path === path)) return;
-    await saveFileBrowserConfig({ bookmarks: fileBrowserConfig.bookmarks.filter(b => b.path !== path) });
+    if (!fileBrowserConfig.bookmarks.some(b => b.path === path)) return null;
+    return saveFileBrowserConfig({ bookmarks: fileBrowserConfig.bookmarks.filter(b => b.path !== path) });
   },
 
   renameBookmark: async (path, name) => {
     const { fileBrowserConfig, saveFileBrowserConfig } = get();
     const trimmed = name.trim();
     const current = fileBrowserConfig.bookmarks.find(b => b.path === path);
-    if (!trimmed || !current || current.name === trimmed) return;
-    await saveFileBrowserConfig({
+    if (!trimmed || !current || current.name === trimmed) return null;
+    return saveFileBrowserConfig({
       bookmarks: fileBrowserConfig.bookmarks.map(b => b.path === path ? { ...b, name: trimmed } : b),
     });
   },

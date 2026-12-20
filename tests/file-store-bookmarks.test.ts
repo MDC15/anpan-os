@@ -1,5 +1,5 @@
 import { test, expect, beforeEach, afterEach } from "bun:test";
-import { bookmarkLabel, homeFolder, useFileStore } from "../src/public/app/stores/fileStore";
+import { bookmarkLabel, homeFolder, revertPatch, useFileStore } from "../src/public/app/stores/fileStore";
 import { useToastStore } from "../src/public/app/stores/toastStore";
 import type { FileBrowserConfig } from "../src/public/app/pages/files/types";
 
@@ -16,6 +16,11 @@ const listed: string[] = [];
 const saved: Partial<FileBrowserConfig>[] = [];
 /** When set, a settings save is refused with this message, as the server does a bad path. */
 let refuseSave: string | null = null;
+/** How each coming save goes, in order, ahead of `refuseSave`: its delay and its refusal. */
+const savePlan: { delay: number; refuse?: string }[] = [];
+/** The settings a read gives, and how long it takes; null answers as offline. */
+let configReply: Partial<FileBrowserConfig> | null = null;
+let configDelay = 0;
 
 const realFetch = globalThis.fetch;
 
@@ -23,6 +28,9 @@ beforeEach(() => {
   listed.length = 0;
   saved.length = 0;
   refuseSave = null;
+  savePlan.length = 0;
+  configReply = null;
+  configDelay = 0;
   useFileStore.setState(useFileStore.getInitialState(), true);
   useToastStore.setState(useToastStore.getInitialState(), true);
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -34,8 +42,15 @@ beforeEach(() => {
     }
     if (url.pathname === "/api/files/config" && request.method === "PATCH") {
       saved.push(await request.json() as Partial<FileBrowserConfig>);
-      if (refuseSave) return Response.json({ error: refuseSave }, { status: 400 });
+      const plan = savePlan.shift();
+      if (plan) await Bun.sleep(plan.delay);
+      const refusal = plan ? plan.refuse : refuseSave;
+      if (refusal) return Response.json({ error: refusal }, { status: 400 });
       return Response.json({ ok: true });
+    }
+    if (url.pathname === "/api/files/config" && configReply) {
+      await Bun.sleep(configDelay);
+      return Response.json({ startPath: "", persistLastPath: false, lastPath: "", bookmarks: [], ...configReply });
     }
     return Response.json({ error: "offline" }, { status: 401 });
   }) as unknown as typeof fetch;
@@ -123,10 +138,86 @@ test("a save the server refuses is undone and reported", async () => {
   withConfig({ bookmarks: [{ name: "a", path: "/srv/a" }] });
   refuseSave = 'Bookmark path "/etc" is outside the allowed root';
 
-  await store().addBookmark("/etc");
+  expect(await store().addBookmark("/etc")).toBe('Failed to save file browser settings: Bookmark path "/etc" is outside the allowed root');
   expect(store().fileBrowserConfig.bookmarks).toEqual([{ name: "a", path: "/srv/a" }]);
   const errors = useToastStore.getState().toasts.filter(t => t.type === "error");
   expect(errors.map(t => t.message)).toEqual([
     'Failed to save file browser settings: Bookmark path "/etc" is outside the allowed root',
   ]);
+});
+
+test("each bookmark action resolves to null once saved", async () => {
+  expect(await store().addBookmark("/srv/a")).toBeNull();
+  expect(await store().renameBookmark("/srv/a", "A")).toBeNull();
+  expect(await store().removeBookmark("/srv/a")).toBeNull();
+  // Nothing to do is not a failure.
+  expect(await store().removeBookmark("/srv/a")).toBeNull();
+});
+
+test("a late refusal puts back only its own fields, not a bookmark saved since", async () => {
+  withConfig({ startPath: "/srv/start", bookmarks: [] });
+  savePlan.push({ delay: 100, refuse: "startPath is outside the allowed root" }, { delay: 0 });
+
+  const startSave = store().saveFileBrowserConfig({ startPath: "/etc" });
+  expect(await store().addBookmark("/srv/new")).toBeNull();
+  expect(await startSave).toContain("startPath is outside the allowed root");
+
+  expect(store().fileBrowserConfig.startPath).toBe("/srv/start");
+  expect(store().fileBrowserConfig.bookmarks).toEqual([{ name: "new", path: "/srv/new" }]);
+});
+
+test("a refused bookmark save does not undo a later one that succeeded", async () => {
+  savePlan.push({ delay: 100, refuse: "denied" }, { delay: 0 });
+
+  const first = store().addBookmark("/srv/a");
+  // Saved from the list with /srv/a in it, and accepted.
+  expect(await store().addBookmark("/srv/b")).toBeNull();
+  expect(await first).toContain("denied");
+  expect(store().fileBrowserConfig.bookmarks).toEqual([
+    { name: "a", path: "/srv/a" }, { name: "b", path: "/srv/b" },
+  ]);
+});
+
+test("revertPatch restores only the patched fields still holding the patch's value", () => {
+  const before = { startPath: "/a", persistLastPath: false, lastPath: "", bookmarks: [] };
+  const bookmarks = [{ name: "x", path: "/x" }];
+  const patch = { startPath: "/b", bookmarks };
+  expect(revertPatch({ ...before, ...patch }, before, patch)).toEqual(before);
+  const later = { ...before, startPath: "/c", bookmarks, lastPath: "/l" };
+  expect(revertPatch(later, before, patch)).toEqual({ ...before, startPath: "/c", lastPath: "/l" });
+});
+
+test("Home pressed before the settings have loaded waits for them and goes to the start path", async () => {
+  useFileStore.setState({ homePath: "/home/u" });
+  configReply = { startPath: "/srv/start" };
+  configDelay = 100;
+
+  await store().goHome();
+  expect(store().configLoaded).toBe(true);
+  expect(store().currentPath).toBe("/srv/start");
+  expect(listed).not.toContain("/home/u");
+});
+
+test("Home pressed during the first load shares its settings read and lands on the start path", async () => {
+  configReply = { startPath: "/srv/start" };
+  configDelay = 150;
+  let reads = 0;
+  const fake = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const raw = input instanceof Request ? input.url : String(input);
+    if (raw.includes("/api/files/home")) return Response.json({ path: "/home/u" });
+    if (raw.includes("/api/files/config") && (init?.method ?? (input instanceof Request ? input.method : "GET")) === "GET") reads++;
+    return fake(input, init);
+  }) as unknown as typeof fetch;
+
+  store().initialize();
+  // The home folder is known; the settings are still on their way.
+  for (let i = 0; i < 100 && store().homePath !== "/home/u"; i++) await Bun.sleep(5);
+  expect(store().configLoaded).toBe(false);
+  await store().goHome();
+
+  await Bun.sleep(50);
+  expect(store().currentPath).toBe("/srv/start");
+  expect(listed).not.toContain("/home/u");
+  expect(reads).toBe(1);
 });

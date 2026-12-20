@@ -28,6 +28,16 @@ export function BookmarksPanel({ currentPath }: { currentPath: string }) {
   const [newName, setNewName] = useState("");
   const [mode,    setMode]    = useState<RowMode>(null);
   const [draft,   setDraft]   = useState("");
+  /**
+   * Why the last change from here failed to save. Shown in the panel itself: on a phone
+   * the panel is a modal drawer, and the app's toasts sit behind it, out of reach.
+   */
+  const [error,   setError]   = useState<string | null>(null);
+  /** Run a save, showing its failure here; a new one clears the last one's. */
+  const report = (save: Promise<string | null>) => {
+    setError(null);
+    void save.then(setError);
+  };
 
   const addRef  = useRef<HTMLButtonElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
@@ -55,20 +65,20 @@ export function BookmarksPanel({ currentPath }: { currentPath: string }) {
     setAdding(true);
   };
   const commitAdd = () => {
-    void addBookmark(currentPath, newName);
+    report(addBookmark(currentPath, newName));
     setAdding(false);
     setRefocus(currentPath);
   };
   const cancelAdd = () => { setAdding(false); setRefocus("add"); };
 
   const commitRename = (path: string) => {
-    void renameBookmark(path, draft);
+    report(renameBookmark(path, draft));
     setMode(null);
     setRefocus(path);
   };
   const cancelRow = (path: string) => { setMode(null); setRefocus(path); };
   const commitRemove = (path: string) => {
-    void removeBookmark(path);
+    report(removeBookmark(path));
     setMode(null);
     setRefocus("add");
   };
@@ -89,6 +99,16 @@ export function BookmarksPanel({ currentPath }: { currentPath: string }) {
           <BookmarkPlus size={13} aria-hidden="true" />
         </button>
       </div>
+
+      {error && (
+        <div role="alert" className="flex items-start gap-1.5 rounded-lg bg-red-500/10 border border-red-500/20 px-2 py-1.5 text-xs text-red-300">
+          <span className="flex-1 min-w-0 break-words">{error}</span>
+          <button type="button" onClick={() => setError(null)} title="Dismiss" aria-label="Dismiss error"
+            className={`${iconButton} -m-1 hover:text-white`}>
+            <X size={11} aria-hidden="true" />
+          </button>
+        </div>
+      )}
 
       {adding && (
         <form

@@ -208,6 +208,20 @@ async function deleteRefusal(path: string): Promise<string | null> {
   return null;
 }
 
+/** The Files bookmarks as stored; anything unreadable or malformed reads as none. */
+async function storedBookmarks(): Promise<{ name: string; path: string }[]> {
+  try {
+    const parsed: unknown = JSON.parse(await SettingsStore.get("files_bookmarks") ?? "[]");
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is { name: string; path: string } =>
+        typeof item?.name === "string" && typeof item?.path === "string",
+    );
+  } catch {
+    return [];
+  }
+}
+
 function forbidden()   { return Response.json({ error: "Access denied" },     { status: 403 }); }
 function notFound()    { return Response.json({ error: "Not found" },          { status: 404 }); }
 function tooLarge()    { return Response.json({ error: "File too large" },     { status: 413 }); }
@@ -1408,25 +1422,12 @@ export function filesPlugin(jwtSecret: string) {
 
     // GET /api/files/config — returns file browser configuration
     .get("/config", async () => {
-      const [startPath, persistRaw, lastPath, bookmarksRaw] = await Promise.all([
+      const [startPath, persistRaw, lastPath, bookmarks] = await Promise.all([
         SettingsStore.get("files_start_path"),
         SettingsStore.get("files_persist_last_path"),
         SettingsStore.get("files_last_path"),
-        SettingsStore.get("files_bookmarks"),
+        storedBookmarks(),
       ]);
-
-      let bookmarks: { name: string; path: string }[] = [];
-      try {
-        const parsed: unknown = JSON.parse(bookmarksRaw ?? "[]");
-        if (Array.isArray(parsed)) {
-          bookmarks = parsed.filter(
-            (item): item is { name: string; path: string } =>
-              typeof item?.name === "string" && typeof item?.path === "string",
-          );
-        }
-      } catch {
-        bookmarks = [];
-      }
 
       return {
         startPath:       startPath       ?? "",
@@ -1457,7 +1458,13 @@ export function filesPlugin(jwtSecret: string) {
         tasks.push(SettingsStore.set("files_last_path", body.lastPath));
       }
       if (body.bookmarks !== undefined) {
+        // Only a path not already stored is checked. The list is saved whole, so checking the
+        // stored ones too would refuse every change, the removal of a bad one included, once
+        // two of them no longer resolve (files.root narrowed, a folder gone). Keeping one
+        // grants nothing: opening it goes through the path guard like any other path.
+        const stored = new Set((await storedBookmarks()).map(b => b.path));
         for (const bm of body.bookmarks) {
+          if (stored.has(bm.path)) continue;
           try { guardPath(bm.path); } catch { s.status = 400; return { error: `Bookmark path "${bm.path}" is outside the allowed root` }; }
         }
         tasks.push(SettingsStore.set("files_bookmarks", JSON.stringify(body.bookmarks)));
