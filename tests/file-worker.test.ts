@@ -241,13 +241,14 @@ describe("env files through the worker", () => {
     await expect(writeEnvFileAsOwner(dest, "../x.env", "X=1\n")).rejects.toMatchObject({ status: 422 });
   });
 
-  test("a worker whose server is gone before the change starts leaves the file alone", async () => {
+  test("a worker cancelled before the change starts leaves the file alone", async () => {
     const { argv, cwd } = workerCommand();
     const proc = Bun.spawn(argv, { cwd, env: { PATH: process.env.PATH ?? "" }, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
     const hello = { as: me, drop: false, request: { op: "write-env", dir: dest, name: ".env", content: "A=1\n" } };
-    proc.stdin.write(`${JSON.stringify(hello)}\n`);
-    // The end of its input, as when the server exits or gives up: read while the worker
-    // still checks its identity, and taken as a cancel.
+    // The cancel goes in the same write as the request, so the worker has read it before it
+    // starts. The end of input alone races that: without /proc to read (macOS), the identity
+    // check can finish, and the file be written, before the closed pipe is noticed.
+    proc.stdin.write(`${JSON.stringify(hello)}\n${JSON.stringify({ type: "cancel" })}\n`);
     proc.stdin.end();
     const out = await new Response(proc.stdout).text();
     await proc.exited;
