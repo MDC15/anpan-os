@@ -1,4 +1,4 @@
-import { chmodSync, chownSync, copyFileSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
+import { chmodSync, chownSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import NodeID3 from "node-id3";
 import { parseFile } from "music-metadata";
@@ -93,6 +93,10 @@ export function sniffArtType(bytes: Uint8Array): ArtType | null {
  * The copy takes the original's owner and mode before it replaces it, and is not used if it
  * cannot; a symlinked path is followed so the link stays a link.
  *
+ * Only the owner, group and mode carry over. Access ACLs, extended attributes and hard links
+ * stay with the old file: a second name for it goes on showing the old tags. A music library
+ * on a home server has none of these, and carrying them would take a tool per platform.
+ *
  * node-id3 keeps one picture per file (0.2.9 reads and writes a single APIC frame), so any
  * rewrite here, a title edit included, leaves one picture: the one it read.
  */
@@ -102,14 +106,17 @@ function rewriteStaged<T>(file: string, rewrite: (staged: string) => T): T {
   // Not built from the file's name: a name near the filesystem's limit has no room for a suffix.
   const staged = join(dirname(target), `.${crypto.randomUUID()}.id3tmp`);
   try {
-    copyFileSync(target, staged);
+    // Private from the first byte: the copy has the process's group, not the original's, until
+    // chown below, and must not be readable by it in the meantime.
+    writeFileSync(staged, readFileSync(target), { flag: "wx", mode: 0o600 });
     const result = rewrite(staged);
-    chmodSync(staged, info.mode & 0o7777);
     // Giving the copy the original's owner is refused to anyone but root, for a file that is not
     // theirs. Replacing it anyway would hand the file to someone else, so it is not replaced.
     try { chownSync(staged, info.uid, info.gid); } catch {
       throw new Error("Cannot keep this file's owner when rewriting it; edit it as its owner or as root");
     }
+    // After the owner: chown clears the set-ID bits it is not asked to keep.
+    chmodSync(staged, info.mode & 0o7777);
     renameSync(staged, target);
     return result;
   } catch (err) {
