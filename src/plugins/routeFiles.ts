@@ -1,6 +1,6 @@
 import { Elysia, t, sse } from "elysia";
 import { resolve, join, basename, dirname, extname } from "node:path";
-import { readdir, stat, lstat, mkdir, rename, rm, chmod, chown } from "node:fs/promises";
+import { readdir, stat, lstat, mkdir, rename, rm, chmod, chown, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { authGuard } from "./authGuard";
 import { config } from "../config";
@@ -259,6 +259,8 @@ const TAG_LONG_TEXT_MAX = 64 * 1024;
  * The guarded path of an existing MP3 for the tag routes, or the response refusing it.
  *
  * MP3 only: ID3 is MP3's tagging format, and node-id3 would prepend a tag to anything else.
+ * The name is checked, and so is the file it leads to: a link called x.mp3 that points at a
+ * text file is not an MP3, and the tag writers follow links.
  */
 async function mp3Target(path: string): Promise<string | Response> {
   let resolved: string;
@@ -267,6 +269,11 @@ async function mp3Target(path: string): Promise<string | Response> {
     return Response.json({ error: "Only MP3 files can be tagged" }, { status: 422 });
   }
   if (!(await stat(resolved).catch(() => null))?.isFile()) return notFound();
+  const real = await realpath(resolved).catch(() => null);
+  if (real === null) return notFound();
+  if (extname(real).toLowerCase() !== ".mp3") {
+    return Response.json({ error: "Only MP3 files can be tagged" }, { status: 422 });
+  }
   return resolved;
 }
 

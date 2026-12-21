@@ -1,5 +1,5 @@
 import { test, expect, describe, beforeAll, afterAll, afterEach, spyOn } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync, copyFileSync, readFileSync, writeFileSync, readdirSync, chmodSync, statSync, linkSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, copyFileSync, readFileSync, writeFileSync, readdirSync, chmodSync, statSync, linkSync, symlinkSync } from "node:fs";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -95,6 +95,23 @@ describe("GET /api/files/audio-tags", () => {
     const spy = spyOn(config, "filesRoot", "get").mockReturnValue(inside);
     restoreRoot = () => spy.mockRestore();
     expect((await readTags(freshMp3())).status).toBe(403);
+  });
+
+  test("a name ending in .mp3 that is a link to another kind of file is refused by every tag route", async () => {
+    const real = join(root, "notes-alias.txt");
+    writeFileSync(real, "not audio");
+    const alias = join(root, "alias.mp3");
+    symlinkSync(real, alias);
+    expect((await readTags(alias)).status).toBe(422);
+    expect((await writeTags(alias, { title: "x" })).status).toBe(422);
+    expect((await call("PUT", "audio-art", { form: artForm(alias, PNG, "image/png") })).status).toBe(422);
+    expect((await call("DELETE", "audio-art", { query: alias })).status).toBe(422);
+    expect(readFileSync(real, "utf8")).toBe("not audio");
+
+    // A link to a real MP3 under another name is still an MP3.
+    const link = join(root, "link-to-real.mp3");
+    symlinkSync(freshMp3(), link);
+    expect((await writeTags(link, { title: "Through a link" })).status).toBe(200);
   });
 
   test("an ID3v2.4 date (TDRC) stands in for the year, and a new year replaces it", async () => {

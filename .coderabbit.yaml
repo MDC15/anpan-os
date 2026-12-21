@@ -29,5 +29,3 @@ reviews:
         - A download already streaming while its tags are saved: the same file is rewritten
           under the reader, which may get a short file and fetch it again. Documented in the
           helper; a snapshot per download is not worth a rare overlap.
-        - An in-root symlink named .mp3 that points at a file of another type. The Files root is
-          the boundary, and the extension is checked on the name the caller sees.
