@@ -102,6 +102,15 @@ export function PlayerPanel({ onShowInFiles }: { onShowInFiles: (path: string) =
     target?.focus();
   }, [open]);
 
+  // The window narrowed (a phone turned, a window resized) with the card up: it is a sheet now,
+  // and focus left on the page behind it would be out of reach of the Tab loop. Brought in,
+  // without touching where it returns to when the player closes.
+  useEffect(() => {
+    if (!open || !narrow || anyDialogOpen()) return;
+    const panel = panelRef.current;
+    if (panel && !panel.contains(document.activeElement)) tabRefs.current[useMusicStore.getState().panelTab]?.focus();
+  }, [open, narrow]);
+
   // Back on a phone, with the sheet up: it closes the sheet, and the page stays as it was.
   useEffect(() => {
     const onPop = () => {
@@ -144,7 +153,8 @@ export function PlayerPanel({ onShowInFiles }: { onShowInFiles: (path: string) =
     // A sheet covers the page, which must not be reachable behind it: Tab turns round at its
     // ends. The card beside the page leaves Tab alone.
     if (e.key !== "Tab" || !narrow || !panelRef.current) return;
-    const tabbable = [...panelRef.current.querySelectorAll<HTMLElement>(TABBABLE)].filter(el => el.getClientRects().length > 0);
+    // The tabs are one stop, the selected one: a tab with tabIndex -1 is not on the way round.
+    const tabbable = [...panelRef.current.querySelectorAll<HTMLElement>(TABBABLE)].filter(el => el.tabIndex >= 0 && el.getClientRects().length > 0);
     const first = tabbable[0], last = tabbable[tabbable.length - 1];
     if (!first || !last) return;
     const active = document.activeElement;

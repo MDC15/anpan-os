@@ -46,6 +46,12 @@ reviews:
           what Save does is the user's choice.
         - --reset-user while the server runs: it is for a stopped service, and does not try to
           coordinate with a running one.
+        - Dialogs opened over the phone sheet (the tag editor): none of the app's dialogs trap
+          Tab by default, so one opened from the sheet behaves as it does anywhere else; the
+          sheet's own Tab loop covers the sheet. That is a matter for Dialog, not this player.
+        - An old Music Player tab saving its queue into a replacement account after
+          --reset-user: it needs a tab left open across the reset and a Save, and the server
+          stores it under whoever the cookie now names, as for any request from that browser.
         - Music Player: the play button's state during the instant between choosing a track and
           the browser reporting that it plays.
         - A download already streaming while its tags are saved: the same file is rewritten

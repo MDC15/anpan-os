@@ -452,8 +452,33 @@ test("a playlist track clicked in the editor plays from the list that was shown,
   // The server's list has been reordered since; it must not be asked.
   routes["GET /api/music/playlists/3"] = () => Response.json({ ...shown, tracks: [...shown.tracks].reverse() });
   store().openPlaylistTracks(shown, 1);
-  expect(requests).toEqual([]);
   expect(now()).toBe("/m/b.mp3");
   expect(store().source).toEqual({ kind: "playlist", id: 3, name: "Mine" });
   expect(paths()).toEqual(["/m/a.mp3", "/m/b.mp3", "/m/c.mp3"]);
+  // The fetch harness records a request a turn after it is made: wait, then look. The list
+  // is read once more to compare, but what plays is never replaced by what it answers.
+  for (let i = 0; i < 5; i++) await new Promise(r => setTimeout(r, 0));
+  expect(paths()).toEqual(["/m/a.mp3", "/m/b.mp3", "/m/c.mp3"]);
+  expect(now()).toBe("/m/b.mp3");
+});
+
+test("playing a list that another tab has since reordered marks the queue as differing", async () => {
+  const detail = (paths: string[]) => Response.json({
+    id: 3, name: "Mine", trackCount: paths.length, createdAt: "", updatedAt: "",
+    tracks: paths.map(path => ({ path, available: true })),
+  });
+  const shown = { id: 3, name: "Mine", trackCount: 3, createdAt: "", updatedAt: "",
+    tracks: ["/m/a.mp3", "/m/b.mp3", "/m/c.mp3"].map(path => ({ path, available: true })) };
+
+  routes["GET /api/music/playlists/3"] = () => detail(["/m/c.mp3", "/m/b.mp3", "/m/a.mp3"]);
+  store().openPlaylistTracks(shown, 0);
+  for (let i = 0; i < 5; i++) await new Promise(r => setTimeout(r, 0));
+  expect(store().modified).toBe(true);
+  expect(paths()).toEqual(["/m/a.mp3", "/m/b.mp3", "/m/c.mp3"]);
+
+  // Unchanged on the server: nothing to save.
+  routes["GET /api/music/playlists/3"] = () => detail(["/m/a.mp3", "/m/b.mp3", "/m/c.mp3"]);
+  store().openPlaylistTracks(shown, 0);
+  for (let i = 0; i < 5; i++) await new Promise(r => setTimeout(r, 0));
+  expect(store().modified).toBe(false);
 });

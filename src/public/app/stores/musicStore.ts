@@ -333,6 +333,17 @@ export const useMusicStore = create<MusicState>((set, get) => {
     set({ modified: !sameQueue(get().queue, playlist.tracks.map(t => t.path)) });
   }
 
+  /**
+   * Read playlist `id` again, quietly, and mark the queue as differing from it if it no longer
+   * holds `paths`. Only while the queue is still the one that was started from them.
+   */
+  async function reconcile(id: number, paths: readonly string[]): Promise<void> {
+    const then = session, mine = replaced;
+    const { data, error } = await api.api.music.playlists({ id: String(id) }).get();
+    if (error || !data || then !== session || mine !== replaced || !sameQueue(get().queue, paths)) return;
+    differsFrom(data);
+  }
+
   /** The queue changed in a way that makes it differ from its saved playlist. */
   function edited(queue: Queue): void {
     set(s => ({ queue, modified: s.source?.kind === "playlist" ? true : s.modified }));
@@ -410,6 +421,9 @@ export const useMusicStore = create<MusicState>((set, get) => {
       let first = startAt;
       if (tracks[first]?.unavailable) first = Math.max(0, tracks.findIndex(t => !t.unavailable));
       start(queueOf(tracks, first, get().queue.shuffled), { kind: "playlist", id: p.id, name: p.name });
+      // What plays is the list that was shown; the saved one may differ by now. Not a reason to
+      // change what plays, but the queue then does not match its playlist, and Save must say so.
+      void reconcile(p.id, p.tracks.map(t => t.path));
     },
 
     playNext: (paths) => {
