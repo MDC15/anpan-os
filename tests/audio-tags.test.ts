@@ -1,5 +1,5 @@
 import { test, expect, describe, beforeAll, afterAll, afterEach, spyOn } from "bun:test";
-import { mkdtempSync, rmSync, copyFileSync, readFileSync, writeFileSync, readdirSync, chmodSync, statSync, linkSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, copyFileSync, readFileSync, writeFileSync, readdirSync, chmodSync, statSync, linkSync } from "node:fs";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -30,7 +30,7 @@ const JPEG = Buffer.from("ffd8ffe000104a46494600010100000100010000ffd9", "hex");
 
 beforeAll(async () => {
   cookie = await loginAs();
-  root = mkdtempSync(join(tmpdir(), "anpan-tags-"));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "anpan-tags-")));
 });
 
 afterAll(() => rmSync(root, { recursive: true, force: true }));
