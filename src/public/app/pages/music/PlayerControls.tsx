@@ -114,26 +114,36 @@ export function SeekBar({ compact = false }: { compact?: boolean }) {
   );
 }
 
-/** Mute button and volume slider; `wide` stretches the slider across its container. */
+/**
+ * Mute button and volume slider. `wide` (the expanded player) stretches the slider across its
+ * container and shows the level at its end, laid out like the seek bar above it (a 2.5rem slot
+ * each side) so the two tracks line up.
+ */
 export function VolumeControl({ wide = false }: { wide?: boolean }) {
   const volume = useMusicStore(s => s.volume);
   const muted  = useMusicStore(s => s.muted);
   const { setVolume, toggleMute } = useMusicStore.getState();
   const silent = muted || volume === 0;
+  const level = Math.round((muted ? 0 : volume) * 100);
+  const mute = (
+    <button type="button" onClick={toggleMute} aria-pressed={muted} aria-label={muted ? "Unmute" : "Mute"} title={muted ? "Unmute" : "Mute"}
+      className={`${ICON_BTN} w-8 h-8`}>
+      {silent ? <VolumeX size={16} aria-hidden="true" /> : <Volume2 size={16} aria-hidden="true" />}
+    </button>
+  );
   return (
-    <div className={`flex items-center gap-1.5 ${wide ? "w-full" : ""}`}>
-      <button type="button" onClick={toggleMute} aria-pressed={muted} aria-label={muted ? "Unmute" : "Mute"} title={muted ? "Unmute" : "Mute"}
-        className={`${ICON_BTN} w-8 h-8`}>
-        {silent ? <VolumeX size={16} aria-hidden="true" /> : <Volume2 size={16} aria-hidden="true" />}
-      </button>
+    <div className={`flex items-center ${wide ? "gap-2 w-full" : "gap-1.5"}`}>
+      {wide ? <span className="w-10 shrink-0 flex justify-end">{mute}</span> : mute}
       <input
         type="range" min={0} max={1} step={0.05}
         value={muted ? 0 : volume}
         onChange={e => setVolume(Number(e.target.value))}
         aria-label="Volume"
-        aria-valuetext={`${Math.round((muted ? 0 : volume) * 100)}%`}
+        aria-valuetext={`${level}%`}
         className={`${wide ? "flex-1 min-w-0" : "w-20"} accent-amber-500 h-1 cursor-pointer`}
       />
+      {/* The slider already says its level to a screen reader (aria-valuetext). */}
+      {wide && <span className="w-10 shrink-0 text-xs text-gray-400 tabular-nums" aria-hidden="true">{level}%</span>}
     </div>
   );
 }
