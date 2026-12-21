@@ -1,5 +1,6 @@
 import { test, expect, describe, beforeAll, afterAll, afterEach, spyOn } from "bun:test";
 import { mkdtempSync, rmSync, copyFileSync, readFileSync, writeFileSync, readdirSync, chmodSync, statSync, linkSync } from "node:fs";
+import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import NodeID3 from "node-id3";
@@ -269,17 +270,61 @@ describe("a rewrite is staged beside the file", () => {
   });
 
   // Root writes to a read-only file anyway, so there is nothing to refuse.
-  test.skipIf(process.getuid?.() === 0)("when the file cannot be written, the finished copy is kept and named", async () => {
+  test.skipIf(process.getuid?.() === 0)("a file that cannot be written is left alone, with no copy kept", async () => {
     const path = freshMp3();
     const before = Buffer.from(await Bun.file(path).arrayBuffer());
     chmodSync(path, 0o444);
-    const { status, body } = await writeTags(path, { title: "Kept in the copy" });
-    expect(status).toBe(500);
+    expect((await writeTags(path, { title: "Refused" })).status).toBe(500);
+    expect(Buffer.from(await Bun.file(path).arrayBuffer()).equals(before)).toBe(true);
+    expect(leftovers()).toEqual([]);
+  });
+
+  test("a set-ID bit survives the in-place write", async () => {
+    const path = freshMp3();
+    chmodSync(path, 0o4640);
+    expect((await writeTags(path, { title: "Bits" })).status).toBe(200);
+    expect(statSync(path).mode & 0o7777).toBe(0o4640);
+    expect((await call("PUT", "audio-art", { form: artForm(path, PNG, "image/png") })).status).toBe(200);
+    expect(statSync(path).mode & 0o7777).toBe(0o4640);
+  });
+
+  test("a copy that cannot be removed after the write does not turn it into a failure", async () => {
+    const path = freshMp3();
+    const real = fs.rmSync;
+    const rm = spyOn(fs, "rmSync").mockImplementation(((target: string, options?: fs.RmOptions) => {
+      if (String(target).endsWith(".id3tmp")) throw new Error("EBUSY");
+      return real(target, options);
+    }) as typeof fs.rmSync);
+    try {
+      expect((await writeTags(path, { title: "Landed" })).status).toBe(200);
+    } finally {
+      rm.mockRestore();
+    }
+    expect((await readTags(path)).body?.title).toBe("Landed");
+    for (const name of leftovers()) rmSync(join(root, name));
+  });
+
+  test("a damaged file that cannot be put back keeps the finished copy, named in the error", async () => {
+    const path = freshMp3();
+    const real = fs.writeFileSync;
+    let writes = 0;
+    const write = spyOn(fs, "writeFileSync").mockImplementation(((target: string, data: Buffer, options?: fs.WriteFileOptions) => {
+      if (target !== path) return real(target, data, options);
+      writes++;
+      if (writes === 1) real(target, data.subarray(0, 100)); // cut short, then fail
+      throw new Error("EIO");
+    }) as typeof fs.writeFileSync);
+    let response: Awaited<ReturnType<typeof writeTags>>;
+    try {
+      response = await writeTags(path, { title: "Only in the copy" });
+    } finally {
+      write.mockRestore();
+    }
+    expect(response.status).toBe(500);
     const [kept] = leftovers();
     expect(kept).toBeDefined();
-    expect(String(body?.error)).toContain(kept as string);
-    expect(NodeID3.read(join(root, kept as string)).title).toBe("Kept in the copy");
-    expect(Buffer.from(await Bun.file(path).arrayBuffer()).equals(before)).toBe(true);
+    expect(String(response.body?.error)).toContain(kept as string);
+    expect(NodeID3.read(join(root, kept as string)).title).toBe("Only in the copy");
     for (const name of leftovers()) rmSync(join(root, name));
   });
 

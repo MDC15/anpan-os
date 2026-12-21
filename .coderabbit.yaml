@@ -24,4 +24,10 @@ reviews:
         - Crash-atomicity of ID3 rewrites. The tag is built on a copy, then written into the
           original in place, so the file stays the same file (ACLs, extended attributes, hard
           links, owner and mode untouched). A crash during that last write is not covered;
-          that is the price of not renaming a new file over the old one.
+          that is the price of not renaming a new file over the old one. For the same reason a
+          full copy left behind by a crash carries no record of its target.
+        - A download already streaming while its tags are saved: the same file is rewritten
+          under the reader, which may get a short file and fetch it again. Documented in the
+          helper; a snapshot per download is not worth a rare overlap.
+        - An in-root symlink named .mp3 that points at a file of another type. The Files root is
+          the boundary, and the extension is checked on the name the caller sees.

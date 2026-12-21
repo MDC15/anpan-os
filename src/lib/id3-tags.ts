@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import fs from "node:fs";
 import { dirname, join } from "node:path";
 import NodeID3 from "node-id3";
 import { parseFile } from "music-metadata";
@@ -100,42 +100,81 @@ export function sniffArtType(bytes: Uint8Array): ArtType | null {
  * What an in-place write does not have is a rename's atomicity: a crash during it leaves a
  * cut-short file, as a plain in-place edit always could. A symlinked path is followed.
  *
- * The copy is made beside the file, so the folder must be writable; a read-only folder around
- * a writable file is refused, with the system's message.
+ * The copy is made beside the file, so the folder must be writable and have room for a second
+ * whole copy; a read-only folder around a writable file is refused, with the system's message.
+ * A write that failed before touching the file leaves no copy behind. One that is finished but
+ * cannot clear its copy is still a success: the cleanup is reported to the log.
+ *
+ * The file is rewritten under any reader that already has it open, so a download in progress
+ * while its tags are saved can come out short or garbled, and is simply fetched again. A
+ * stable snapshot for readers would cost a copy per download, for a rare overlap.
  *
  * node-id3 keeps one picture per file (0.2.9 reads and writes a single APIC frame), so any
  * rewrite here, a title edit included, leaves one picture: the one it read.
  */
 function rewriteStaged<T>(file: string, rewrite: (staged: string) => T): T {
-  const target = realpathSync(file);
+  const target = fs.realpathSync(file);
   // Not built from the file's name: a name near the filesystem's limit has no room for a suffix.
   const staged = join(dirname(target), `.${crypto.randomUUID()}.id3tmp`);
-  const original = readFileSync(target);
+  const original = fs.readFileSync(target);
+  const mode = fs.statSync(target).mode & 0o7777;
   let result: T;
   let rewritten: Buffer;
   try {
     // Private from the first byte: nobody else has any business reading a half-made copy.
-    writeFileSync(staged, original, { flag: "wx", mode: 0o600 });
+    fs.writeFileSync(staged, original, { flag: "wx", mode: 0o600 });
     result = rewrite(staged);
-    rewritten = readFileSync(staged);
+    rewritten = fs.readFileSync(staged);
   } catch (err) {
-    rmSync(staged, { force: true });
+    discard(staged);
     throw err;
   }
   try {
-    writeFileSync(target, rewritten);
+    fs.writeFileSync(target, rewritten);
   } catch (err) {
-    try {
-      writeFileSync(target, original);
-    } catch {
-      // Neither the new bytes nor the old ones fit back: the copy is all that is left whole.
-      throw new Error(`Could not write ${target}, and could not put it back; the finished copy is at ${staged}`);
+    if (!intact(target, original)) {
+      try {
+        fs.writeFileSync(target, original);
+      } catch {
+        // Neither the new bytes nor the old ones fit back: the copy is all that is left whole.
+        throw new Error(`Could not write ${target}, and could not put it back; the finished copy is at ${staged}`);
+      }
     }
-    rmSync(staged, { force: true });
+    keepMode(target, mode);
+    discard(staged);
     throw err;
   }
-  rmSync(staged, { force: true });
+  // The write is done: whatever happens to the copy from here on is housekeeping, not a failure.
+  keepMode(target, mode);
+  discard(staged);
   return result;
+}
+
+/** Whether `file` still holds exactly `bytes`, so a failed write never reached it. */
+function intact(file: string, bytes: Buffer): boolean {
+  try {
+    return fs.readFileSync(file).equals(bytes);
+  } catch {
+    return false;
+  }
+}
+
+/** Put back the permission bits an in-place write can clear (setuid, setgid, sticky). */
+function keepMode(file: string, mode: number): void {
+  try {
+    if ((fs.statSync(file).mode & 0o7777) !== mode) fs.chmodSync(file, mode);
+  } catch (err) {
+    console.warn(`Could not restore the mode of ${file}:`, err);
+  }
+}
+
+/** Remove a staged copy; one that cannot be removed is reported, not raised, so it cannot mask the outcome. */
+function discard(staged: string): void {
+  try {
+    fs.rmSync(staged, { force: true });
+  } catch (err) {
+    console.warn(`Could not remove the staged copy ${staged}:`, err);
+  }
 }
 
 /** A node-id3 result: true, or the error it returned instead of throwing. */
