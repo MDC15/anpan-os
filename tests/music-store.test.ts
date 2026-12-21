@@ -482,3 +482,25 @@ test("playing a list that another tab has since reordered marks the queue as dif
   for (let i = 0; i < 5; i++) await new Promise(r => setTimeout(r, 0));
   expect(store().modified).toBe(false);
 });
+
+test("a late answer from before a playlist edit does not clear the queue's differing mark", async () => {
+  const detail = (paths: string[]) => Response.json({
+    id: 3, name: "Mine", trackCount: paths.length, createdAt: "", updatedAt: "",
+    tracks: paths.map(path => ({ path, available: true })),
+  });
+  const shown = { id: 3, name: "Mine", trackCount: 3, createdAt: "", updatedAt: "",
+    tracks: ["/m/a.mp3", "/m/b.mp3", "/m/c.mp3"].map(path => ({ path, available: true })) };
+  let release!: (r: Response) => void;
+  const late = new Promise<Response>(resolve => { release = resolve; });
+  const r = routes as Record<string, (body: unknown, url: URL) => Response | Promise<Response>>;
+  r["GET /api/music/playlists/3"] = () => late; // the read that compares, answered last
+  r["POST /api/music/playlists/3/tracks"] = () => detail(["/m/a.mp3", "/m/b.mp3", "/m/c.mp3", "/m/d.mp3"]);
+  r["GET /api/music/playlists"] = () => Response.json({ playlists: [] });
+
+  store().openPlaylistTracks(shown, 0); // the comparing read is out
+  await store().addToPlaylist(3, ["/m/d.mp3"]); // the playlist now holds d as well
+  expect(store().modified).toBe(true);
+  release(detail(["/m/a.mp3", "/m/b.mp3", "/m/c.mp3"])); // what it read before the edit
+  for (let i = 0; i < 5; i++) await new Promise(res => setTimeout(res, 0));
+  expect(store().modified).toBe(true);
+});
