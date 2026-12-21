@@ -268,6 +268,21 @@ describe("a rewrite is staged beside the file", () => {
     expect(leftovers()).toEqual([]);
   });
 
+  // Root writes to a read-only file anyway, so there is nothing to refuse.
+  test.skipIf(process.getuid?.() === 0)("when the file cannot be written, the finished copy is kept and named", async () => {
+    const path = freshMp3();
+    const before = Buffer.from(await Bun.file(path).arrayBuffer());
+    chmodSync(path, 0o444);
+    const { status, body } = await writeTags(path, { title: "Kept in the copy" });
+    expect(status).toBe(500);
+    const [kept] = leftovers();
+    expect(kept).toBeDefined();
+    expect(String(body?.error)).toContain(kept as string);
+    expect(NodeID3.read(join(root, kept as string)).title).toBe("Kept in the copy");
+    expect(Buffer.from(await Bun.file(path).arrayBuffer()).equals(before)).toBe(true);
+    for (const name of leftovers()) rmSync(join(root, name));
+  });
+
   test("it is the same file afterwards: a second name for it shows the new tags too", async () => {
     const path = freshMp3();
     const second = `${path}.link.mp3`;

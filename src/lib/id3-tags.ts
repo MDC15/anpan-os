@@ -93,11 +93,12 @@ export function sniffArtType(bytes: Uint8Array): ArtType | null {
  *
  * The finished bytes then go into the original in place, not by renaming the copy over it, so
  * it stays the same file: its ACLs, extended attributes, owner, mode and hard links are all
- * as they were, and a second name for it shows the new tags too. The copy is deleted first,
- * returning the space it held: having been made, it proved the disk holds a file this size.
- * Should that last write fail anyway, the original bytes are put back. What an in-place write
- * does not have is a rename's atomicity: a crash during it leaves a cut-short file, as a
- * plain in-place edit always could. A symlinked path is followed.
+ * as they were, and a second name for it shows the new tags too. The copy stays until that
+ * write is done. Should the write fail (a nearly full disk needs room for the copy and the
+ * new file at once), the original bytes are put back, which always fits: the write had just
+ * freed them. Only if they cannot be put back either is the copy kept, and its path reported.
+ * What an in-place write does not have is a rename's atomicity: a crash during it leaves a
+ * cut-short file, as a plain in-place edit always could. A symlinked path is followed.
  *
  * The copy is made beside the file, so the folder must be writable; a read-only folder around
  * a writable file is refused, with the system's message.
@@ -117,15 +118,23 @@ function rewriteStaged<T>(file: string, rewrite: (staged: string) => T): T {
     writeFileSync(staged, original, { flag: "wx", mode: 0o600 });
     result = rewrite(staged);
     rewritten = readFileSync(staged);
-  } finally {
+  } catch (err) {
     rmSync(staged, { force: true });
+    throw err;
   }
   try {
     writeFileSync(target, rewritten);
   } catch (err) {
-    try { writeFileSync(target, original); } catch { /* the disk is as full as it was: nothing more to try */ }
+    try {
+      writeFileSync(target, original);
+    } catch {
+      // Neither the new bytes nor the old ones fit back: the copy is all that is left whole.
+      throw new Error(`Could not write ${target}, and could not put it back; the finished copy is at ${staged}`);
+    }
+    rmSync(staged, { force: true });
     throw err;
   }
+  rmSync(staged, { force: true });
   return result;
 }
 
