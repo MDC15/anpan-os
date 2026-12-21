@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { ListMusic, Plus } from "lucide-react";
 import { Dialog } from "../../components/Dialog";
 import { useMusicStore } from "../../stores/musicStore";
@@ -29,7 +29,12 @@ export function PlaylistNameDialog({ open, title, initialName, submitLabel, onSu
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const fieldId = useId();
+  /** Which opening of the dialog this is; an answer for an earlier one is not for this one. */
+  const opening = useRef(0);
 
+  useEffect(() => {
+    if (open) opening.current++;
+  }, [open]);
   useEffect(() => {
     if (open) { setName(initialName); setError(""); setBusy(false); }
   }, [open, initialName]);
@@ -37,8 +42,16 @@ export function PlaylistNameDialog({ open, title, initialName, submitLabel, onSu
   const submit = async () => {
     const trimmed = name.trim();
     if (!trimmed) { setError("Enter a name"); return; }
+    const mine = opening.current;
     setBusy(true);
-    const failure = await onSubmit(trimmed);
+    let failure: string | null;
+    try {
+      failure = await onSubmit(trimmed);
+    } catch (err) {
+      failure = err instanceof Error ? err.message : "Something went wrong";
+    }
+    // Closed and opened again while waiting: that dialog is a new one, with its own state.
+    if (mine !== opening.current) return;
     setBusy(false);
     if (failure) setError(failure);
     else onClose();
@@ -91,9 +104,12 @@ export function AddToPlaylistDialog() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const open = paths !== null;
+  /** Which opening of this dialog a request belongs to, as in PlaylistNameDialog. */
+  const opening = useRef(0);
 
   useEffect(() => {
     if (!open) return;
+    opening.current++;
     setError(""); setBusy(false); setCreating(false);
     void useMusicStore.getState().loadPlaylists();
   }, [open]);
@@ -103,8 +119,15 @@ export function AddToPlaylistDialog() {
 
   const addTo = async (id: number) => {
     if (!paths) return;
+    const mine = opening.current;
     setBusy(true);
-    const failure = await useMusicStore.getState().addToPlaylist(id, paths);
+    let failure: string | null;
+    try {
+      failure = await useMusicStore.getState().addToPlaylist(id, paths);
+    } catch (err) {
+      failure = err instanceof Error ? err.message : "Something went wrong";
+    }
+    if (mine !== opening.current) return;
     setBusy(false);
     if (failure) setError(failure);
     else close();
@@ -149,8 +172,10 @@ export function AddToPlaylistDialog() {
         initialName=""
         submitLabel="Create"
         onSubmit={async name => {
+          const mine = opening.current;
           const failure = await useMusicStore.getState().createPlaylist(name, paths ?? []);
-          if (!failure) useMusicStore.getState().closeAddToPlaylist();
+          // Only the opening that asked may close the dialog; a newer one keeps its selection.
+          if (!failure && mine === opening.current) useMusicStore.getState().closeAddToPlaylist();
           return failure;
         }}
         onClose={() => setCreating(false)}

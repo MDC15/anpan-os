@@ -319,3 +319,57 @@ test("answers that arrive after signing out are not applied to the next user", a
   expect(paths()).toEqual([]);
   expect(store().source).toBeNull();
 });
+
+test("an open that is slow does not replace what was opened after it", async () => {
+  routes["GET /api/music/playlists/3"] = () => Response.json({
+    id: 3, name: "Slow", trackCount: 1, createdAt: "", updatedAt: "", tracks: [{ path: "/m/old.mp3", available: true }],
+  });
+  const slow = store().openPlaylist(3);
+  store().openFiles(["/m/new.mp3"]);
+  await slow;
+  expect(paths()).toEqual(["/m/new.mp3"]);
+  expect(store().source).toEqual({ kind: "temp", name: null });
+});
+
+test("a save does not claim a queue that was opened anew meanwhile, even with the same tracks", async () => {
+  routes["POST /api/music/playlists"] = body =>
+    Response.json({ id: 7, name: (body as { name: string }).name, trackCount: 1, createdAt: "", updatedAt: "", tracks: [] }, { status: 201 });
+  routes["GET /api/music/playlists"] = () => Response.json({ playlists: [] });
+  store().openFiles(["/m/a.mp3"]);
+  const saving = store().saveQueueAs("Mix");
+  store().openFiles(["/m/a.mp3"]);
+  await saving;
+  expect(store().source).toEqual({ kind: "temp", name: null });
+
+  useMusicStore.setState({ source: { kind: "playlist", id: 9, name: "Old" }, modified: true });
+  routes["PATCH /api/music/playlists/9"] = () => Response.json({ id: 9, name: "Old", trackCount: 1, createdAt: "", updatedAt: "", tracks: [] });
+  const back = store().saveQueueToSource();
+  useMusicStore.setState({ source: { kind: "playlist", id: 10, name: "Other" }, modified: true });
+  await back;
+  expect(store().modified).toBe(true);
+});
+
+test("editing the playlist the queue came from, in the panel, marks the queue as differing", async () => {
+  const detail = (paths: string[], id = 3) => Response.json({
+    id, name: "Mine", trackCount: paths.length, createdAt: "", updatedAt: "",
+    tracks: paths.map(path => ({ path, available: true })),
+  });
+  routes["PATCH /api/music/playlists/3"] = body => detail((body as { paths: string[] }).paths);
+  routes["POST /api/music/playlists/3/tracks"] = body => detail(["/m/a.mp3", "/m/b.mp3", ...(body as { paths: string[] }).paths]);
+  routes["GET /api/music/playlists"] = () => Response.json({ playlists: [] });
+  store().openFiles(["/m/a.mp3", "/m/b.mp3"]);
+  useMusicStore.setState({ source: { kind: "playlist", id: 3, name: "Mine" }, modified: false });
+
+  await store().setPlaylistTracks(3, ["/m/a.mp3"]);
+  expect(store().modified).toBe(true);
+  expect(paths()).toEqual(["/m/a.mp3", "/m/b.mp3"]);
+  await store().setPlaylistTracks(3, ["/m/a.mp3", "/m/b.mp3"]);
+  expect(store().modified).toBe(false);
+  await store().addToPlaylist(3, ["/m/c.mp3"]);
+  expect(store().modified).toBe(true);
+  // Another playlist's edit says nothing about this queue.
+  useMusicStore.setState({ modified: false });
+  routes["PATCH /api/music/playlists/4"] = () => detail(["/m/z.mp3"], 4);
+  await store().setPlaylistTracks(4, ["/m/z.mp3"]);
+  expect(store().modified).toBe(false);
+});

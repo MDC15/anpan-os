@@ -14,14 +14,24 @@ const PERSIST_EVERY_MS = 2000;
 
 /** An {@link AudioEngine} over one <audio> element. */
 function engineFor(audio: HTMLAudioElement): AudioEngine {
+  /** The wait for a track's duration before seeking to where it resumes, if one is pending. */
+  let resume: (() => void) | null = null;
+  const cancelResume = () => {
+    if (resume) audio.removeEventListener("loadedmetadata", resume);
+    resume = null;
+  };
   return {
     load(src, startAt, autoplay) {
+      // A track chosen before the last one's duration arrived must not inherit its position.
+      cancelResume();
       audio.src = src;
       if (startAt > 0) {
         // The position can only be set once the browser knows the duration.
-        audio.addEventListener("loadedmetadata", () => {
+        resume = () => {
+          resume = null;
           if (Number.isFinite(audio.duration)) audio.currentTime = Math.min(startAt, audio.duration);
-        }, { once: true });
+        };
+        audio.addEventListener("loadedmetadata", resume, { once: true });
       }
       if (autoplay) this.play();
     },
@@ -34,6 +44,7 @@ function engineFor(audio: HTMLAudioElement): AudioEngine {
     seek(seconds) { if (Number.isFinite(audio.duration)) audio.currentTime = Math.min(seconds, audio.duration); else audio.currentTime = seconds; },
     setVolume(volume, muted) { audio.volume = volume; audio.muted = muted; },
     stop() {
+      cancelResume();
       audio.pause();
       audio.removeAttribute("src");
       audio.load();
@@ -66,6 +77,9 @@ function useMediaSession() {
       for (const [action] of handlers) {
         try { navigator.mediaSession.setActionHandler(action, null); } catch { /* unsupported action */ }
       }
+      // Signed out: the lock screen must not keep showing what was playing.
+      navigator.mediaSession.metadata = null;
+      navigator.mediaSession.playbackState = "none";
     };
   }, []);
 
@@ -177,7 +191,8 @@ function SignedInPlayer({ username }: { username: string }) {
     const others = "BroadcastChannel" in window ? new BroadcastChannel("anpan-music") : null;
     const announce = () => others?.postMessage("playing");
     audio.addEventListener("play", announce);
-    if (others) others.onmessage = () => audio.pause();
+    // Through the store, so a track still being checked after a failure does not start again.
+    if (others) others.onmessage = () => useMusicStore.getState().pause();
     return () => {
       for (const [name, fn] of on) audio.removeEventListener(name, fn);
       audio.removeEventListener("play", announce);

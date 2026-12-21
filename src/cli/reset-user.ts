@@ -11,10 +11,14 @@ export async function runResetUser(): Promise<never> {
   // Keys and linked identities first and by hand: this database runs without `PRAGMA
   // foreign_keys`, so the schema's ON DELETE CASCADE would not remove them, and they would
   // sit there unusable.
-  await db.delete(apiKeys);
-  await db.delete(oidcLinks);
-  MusicPlaylistStore.deleteAll();
-  await db.delete(users);
+  // One transaction with the users themselves: stopped half way, a reset that had already
+  // removed the playlists would leave accounts that still exist without them.
+  db.transaction(tx => {
+    tx.delete(apiKeys).run();
+    tx.delete(oidcLinks).run();
+    MusicPlaylistStore.deleteAll(tx);
+    tx.delete(users).run();
+  });
   // The new admin starts without two-factor sign-in, so a requirement for it described an
   // account that is gone; it is cleared. The other sign-in settings are the server's and stay:
   // setup works from the local network whatever they say.

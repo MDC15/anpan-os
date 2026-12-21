@@ -164,6 +164,11 @@ let pauses = 0;
  * in the next one's player, so each captures this first and drops its result if it moved.
  */
 let session = 0;
+/**
+ * Counts the times a new queue was asked for. An open that is slow (a playlist, a folder, an
+ * m3u) or a save that is out when another open starts must not act on what came after it.
+ */
+let openings = 0;
 
 export interface MusicState {
   queue:    Queue;
@@ -284,6 +289,17 @@ export const useMusicStore = create<MusicState>((set, get) => {
     loadCurrent(true);
   }
 
+  /**
+   * `playlist` was just changed on the server by something other than the queue. When the queue
+   * came from it, they now agree or differ, and the Save button must say which. The queue itself
+   * is not touched: it plays on.
+   */
+  function differsFrom(playlist: PlaylistDetail): void {
+    const source = get().source;
+    if (source?.kind !== "playlist" || source.id !== playlist.id) return;
+    set({ modified: !sameQueue(get().queue, playlist.tracks.map(t => t.path)) });
+  }
+
   /** The queue changed in a way that makes it differ from its saved playlist. */
   function edited(queue: Queue): void {
     set(s => ({ queue, modified: s.source?.kind === "playlist" ? true : s.modified }));
@@ -308,13 +324,15 @@ export const useMusicStore = create<MusicState>((set, get) => {
 
     openFiles: (paths, startAt = 0, name = null) => {
       if (paths.length === 0) return;
+      openings++;
       start(queueOf(toTracks(paths), startAt, get().queue.shuffled), { kind: "temp", name });
     },
 
     openM3u: async (path) => {
       const then = session;
+      const mine = ++openings;
       const { data, error } = await api.api.music.m3u.get({ query: { path } });
-      if (then !== session) return false;
+      if (then !== session || mine !== openings) return false;
       if (error || !data) { toast(errorText(error, "Could not read the playlist file"), "error"); return false; }
       if (data.tracks.length === 0) { toast(`${fileName(path)} lists no local tracks`, "info"); return false; }
       const tracks: QueueTrack[] = data.tracks.map(t => ({
@@ -327,8 +345,9 @@ export const useMusicStore = create<MusicState>((set, get) => {
 
     playFolder: async (path) => {
       const then = session;
+      const mine = ++openings;
       const { data, error } = await api.api.files.list.get({ query: { path } });
-      if (then !== session) return false;
+      if (then !== session || mine !== openings) return false;
       if (error || !Array.isArray(data)) { toast(errorText(error, "Could not list the folder"), "error"); return false; }
       const files = (data as { name: string; path: string; isDir: boolean }[])
         .filter(e => !e.isDir && !e.name.startsWith(".") && isPlayableAudio(e.name))
@@ -340,8 +359,9 @@ export const useMusicStore = create<MusicState>((set, get) => {
 
     openPlaylist: async (id, startAt = 0) => {
       const then = session;
+      const mine = ++openings;
       const p = await get().fetchPlaylist(id);
-      if (!p || then !== session) return;
+      if (!p || then !== session || mine !== openings) return;
       if (p.tracks.length === 0) { toast(`"${p.name}" is empty`, "info"); return; }
       const tracks: QueueTrack[] = p.tracks.map(t => ({
         path: t.path, title: null, ...(t.available ? {} : { unavailable: true }),
@@ -526,13 +546,15 @@ export const useMusicStore = create<MusicState>((set, get) => {
 
     saveQueueAs: async (name) => {
       const then = session;
+      const mine = openings;
       const paths = get().queue.tracks.map(t => t.path);
       const { data, error } = await api.api.music.playlists.post({ name, paths });
       if (then !== session) return null;
       if (error || !data) return errorText(error, "Could not save the playlist");
-      // Only a queue still as it was sent is the saved playlist; one edited meanwhile stays
-      // unsaved, so a later Save writes what is in it now.
-      if (sameQueue(get().queue, paths)) set({ source: { kind: "playlist", id: data.id, name: data.name }, modified: false });
+      // Only the queue that was sent, as it was sent, is the saved playlist: one edited
+      // meanwhile stays unsaved so a later Save writes what is in it now, and one opened
+      // anew (even with the same tracks) is not this one.
+      if (mine === openings && sameQueue(get().queue, paths)) set({ source: { kind: "playlist", id: data.id, name: data.name }, modified: false });
       toast(`Saved as "${data.name}"`);
       void get().loadPlaylists();
       return null;
@@ -542,11 +564,13 @@ export const useMusicStore = create<MusicState>((set, get) => {
       const source = get().source;
       if (source?.kind !== "playlist") return;
       const then = session;
+      const mine = openings;
       const paths = get().queue.tracks.map(t => t.path);
       const { error } = await api.api.music.playlists({ id: String(source.id) }).patch({ paths });
       if (then !== session) return;
       if (error) { toast(errorText(error, "Could not save the playlist"), "error"); return; }
-      if (sameQueue(get().queue, paths)) set({ modified: false });
+      const now = get().source;
+      if (mine === openings && now?.kind === "playlist" && now.id === source.id && sameQueue(get().queue, paths)) set({ modified: false });
       toast(`Saved "${source.name}"`);
       void get().loadPlaylists();
     },
@@ -566,6 +590,7 @@ export const useMusicStore = create<MusicState>((set, get) => {
       const { data, error } = await api.api.music.playlists({ id: String(id) }).tracks.post({ paths });
       if (then !== session) return null;
       if (error || !data) return errorText(error, "Could not add to the playlist");
+      differsFrom(data);
       toast(`${paths.length === 1 ? "1 track" : `${paths.length} tracks`} added to "${data.name}"`);
       void get().loadPlaylists();
       return null;
@@ -587,6 +612,7 @@ export const useMusicStore = create<MusicState>((set, get) => {
       const { data, error } = await api.api.music.playlists({ id: String(id) }).patch({ paths });
       if (then !== session) return null;
       if (error || !data) { toast(errorText(error, "Could not save the playlist"), "error"); return null; }
+      differsFrom(data);
       void get().loadPlaylists();
       return data;
     },

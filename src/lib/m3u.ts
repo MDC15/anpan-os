@@ -72,8 +72,10 @@ export function parseM3u(text: string, playlistPath: string): M3uEntry[] {
 
     const uriPath = fromUri(line);
     if (uriPath === null) { title = null; continue; }
+    // Judged on the line as written, before its separators change: "\\\\nas\\share\\x.mp3" is a
+    // network share and "C:x.mp3" a drive-relative path, and neither is a file under here.
+    if (uriPath === undefined && (/^\\\\/.test(line) || /^[a-z]:/i.test(line))) { title = null; continue; }
     let path = uriPath ?? line.replace(/\\/g, "/");
-    if (/^[a-z]:\//i.test(path)) { title = null; continue; }
     // A NUL cannot be in a path, and would cut it short wherever it reached the OS.
     if (path.includes("\0")) { title = null; continue; }
     path = isAbsolute(path) ? resolve(path) : resolve(base, path);

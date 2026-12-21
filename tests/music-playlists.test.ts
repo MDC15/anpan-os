@@ -152,6 +152,14 @@ describe("playlist CRUD", () => {
     expect((await send(alice, "PATCH", `/api/music/playlists/${other.id}`, { name: "OTHER" })).status).toBe(200);
   });
 
+  test("case is folded for accented letters too, on create and on rename", async () => {
+    expect((await send(alice, "POST", "/api/music/playlists", { name: "Été", paths: [] })).status).toBe(201);
+    expect((await send(alice, "POST", "/api/music/playlists", { name: "été", paths: [] })).status).toBe(409);
+    const b = await (await send(alice, "POST", "/api/music/playlists", { name: "Hiver", paths: [] })).json() as PlaylistView;
+    expect((await send(alice, "PATCH", `/api/music/playlists/${b.id}`, { name: "ÉTÉ" })).status).toBe(409);
+    expect((await send(alice, "PATCH", `/api/music/playlists/${b.id}`, { name: "HIVER" })).status).toBe(200);
+  });
+
   test("relative or NUL-bearing track paths are refused", async () => {
     expect((await send(alice, "POST", "/api/music/playlists", { name: "Rel", paths: ["Album/01 One.mp3"] })).status).toBe(422);
     expect((await send(alice, "POST", "/api/music/playlists", { name: "Nul", paths: ["/a\0b"] })).status).toBe(422);

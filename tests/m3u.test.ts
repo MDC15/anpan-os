@@ -36,6 +36,11 @@ describe("parseM3u", () => {
     expect(parseM3u(text, "/p.m3u").map(e => e.path)).toEqual(["/abs/d.mp3", "/abs/e.mp3"]);
   });
 
+  test("a network share or a drive-relative path names no file here; a plain relative one does", () => {
+    const text = ["\\\\nas\\share\\a.mp3", "C:Music\\b.mp3", "Album\\c.mp3"].join("\n");
+    expect(parseM3u(text, "/p/p.m3u").map(e => e.path)).toEqual(["/p/Album/c.mp3"]);
+  });
+
   test("a title is not carried past the entry it precedes", () => {
     expect(parseM3u("#EXTINF:1,T\n#EXTGRP:x\none.mp3\ntwo.mp3", "/p.m3u")).toEqual([
       { path: "/one.mp3", title: "T" },

@@ -6,6 +6,9 @@ reviews:
     # Review each push to an open pull request. The plan allows about one included review an
     # hour, so batch fixes into one push; "@coderabbitai review" still asks for one on demand.
     auto_incremental_review: true
+    # No pause after a number of reviewed pushes (the default is five): this is the review
+    # asked for on every push.
+    auto_pause_after_reviewed_commits: 0
   path_instructions:
     # What matters for this project, so reviews spend less on unlikely cases.
     - path: "**/*"
@@ -27,6 +30,13 @@ reviews:
           links, owner and mode untouched). A crash during that last write is not covered;
           that is the price of not renaming a new file over the old one. For the same reason a
           full copy left behind by a crash carries no record of its target.
+        - Music Player: a saved playlist edited from two places at once (the track editor and
+          Files) is last-writer-wins, as is the queue saved in the browser. No revision check.
+        - Music Player: the browser keeps the queue under the username, so a new account that
+          reuses a name on the same browser profile sees the old one's queue. Server-side data
+          is not affected, and the account reset is run by the person who owns that browser.
+        - Music Player: the play button's state during the instant between choosing a track and
+          the browser reporting that it plays.
         - A download already streaming while its tags are saved: the same file is rewritten
           under the reader, which may get a short file and fetch it again. Documented in the
           helper; a snapshot per download is not worth a rare overlap.

@@ -32,16 +32,20 @@ export class PlaylistLimitError extends Error {}
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
+/**
+ * A name as compared for uniqueness: composed, and lower-cased by Unicode rules. SQLite's own
+ * lower() only knows ASCII, so "Été" and "été" would pass as different names.
+ */
+const fold = (name: string): string => name.normalize("NFC").toLocaleLowerCase("en");
+
 /** Whether `userId` has another playlist (not `exceptId`) whose name matches, case aside. */
 function nameTaken(tx: Tx, userId: number, name: string, exceptId?: number): boolean {
-  const row = tx.select({ id: musicPlaylists.id }).from(musicPlaylists)
-    .where(and(
-      eq(musicPlaylists.userId, userId),
-      sql`lower(${musicPlaylists.name}) = lower(${name})`,
-      exceptId === undefined ? undefined : sql`${musicPlaylists.id} <> ${exceptId}`,
-    ))
-    .get();
-  return row !== undefined;
+  const wanted = fold(name);
+  // A user keeps at most MAX_PLAYLISTS_PER_USER of them, so comparing here is cheap.
+  return tx.select({ id: musicPlaylists.id, name: musicPlaylists.name }).from(musicPlaylists)
+    .where(eq(musicPlaylists.userId, userId))
+    .all()
+    .some(row => row.id !== exceptId && fold(row.name) === wanted);
 }
 
 /** Replace a playlist's tracks with `paths`, in that order. */
@@ -177,10 +181,11 @@ export class MusicPlaylistStore {
   }
 
   /** Every playlist and track, of every user — for --reset-user, which removes all users. */
-  static deleteAll(): void {
-    db.transaction(tx => {
+  static deleteAll(within?: Tx): void {
+    const wipe = (tx: Tx) => {
       tx.delete(musicPlaylistItems).run();
       tx.delete(musicPlaylists).run();
-    });
+    };
+    if (within) wipe(within); else db.transaction(wipe);
   }
 }

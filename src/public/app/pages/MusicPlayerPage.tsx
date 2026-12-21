@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ChevronDown, ChevronUp, ListMusic, Pencil, Play, Plus, Save, Trash2, X, FolderOpen,
 } from "lucide-react";
@@ -259,26 +259,46 @@ function PlaylistRow({ playlist, expanded, onToggle }: { playlist: PlaylistSumma
 /** A saved playlist's tracks, editable in place: each change is saved at once. */
 function PlaylistTracks({ id, playlistId, updatedAt }: { id: string; playlistId: number; updatedAt: string }) {
   const [detail, setDetail] = useState<PlaylistDetail | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
   const { fetchPlaylist, setPlaylistTracks, openPlaylist } = useMusicStore.getState();
+  /**
+   * Shared by the reads and the edits of this list: whichever started last owns it. A read
+   * that began before an edit would otherwise bring back the tracks the edit removed, and
+   * the next edit would save them again.
+   */
+  const latest = useRef(0);
 
   // Read again when the playlist changes elsewhere (tracks added from Files, a rename).
   useEffect(() => {
-    let live = true;
-    void fetchPlaylist(playlistId).then(d => { if (live) setDetail(d); });
-    return () => { live = false; };
-  }, [playlistId, updatedAt, fetchPlaylist]);
+    const mine = ++latest.current;
+    setFailed(false);
+    void fetchPlaylist(playlistId).then(d => {
+      if (mine !== latest.current) return;
+      if (d) setDetail(d); else setFailed(true);
+    });
+  }, [playlistId, updatedAt, attempt, fetchPlaylist]);
 
+  if (!detail && failed) {
+    return (
+      <p id={id} className="px-3 pb-3 text-xs text-red-400">
+        Could not load this playlist.{" "}
+        <button type="button" onClick={() => setAttempt(n => n + 1)} className="underline hover:text-red-300 focus-visible:outline-2 focus-visible:outline-amber-500">Try again</button>
+      </p>
+    );
+  }
   if (!detail) return <p id={id} className="px-3 pb-3 text-xs text-gray-500">Loading…</p>;
   if (detail.tracks.length === 0) {
     return <p id={id} className="px-3 pb-3 text-xs text-gray-500">Empty. Add music from Files: right-click audio files and choose “Add to Playlist…”.</p>;
   }
 
   const save = async (paths: string[]) => {
+    const mine = ++latest.current;
     setBusy(true);
     const updated = await setPlaylistTracks(playlistId, paths);
     setBusy(false);
-    if (updated) setDetail(updated);
+    if (updated && mine === latest.current) setDetail(updated);
   };
   const paths = detail.tracks.map(t => t.path);
   const without = (i: number) => paths.filter((_, j) => j !== i);
