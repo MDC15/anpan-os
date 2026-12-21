@@ -114,14 +114,14 @@ export function SeekBar({ compact = false }: { compact?: boolean }) {
   );
 }
 
-/** Mute button and volume slider. */
-export function VolumeControl() {
+/** Mute button and volume slider; `wide` stretches the slider across its container. */
+export function VolumeControl({ wide = false }: { wide?: boolean }) {
   const volume = useMusicStore(s => s.volume);
   const muted  = useMusicStore(s => s.muted);
   const { setVolume, toggleMute } = useMusicStore.getState();
   const silent = muted || volume === 0;
   return (
-    <div className="flex items-center gap-1.5">
+    <div className={`flex items-center gap-1.5 ${wide ? "w-full" : ""}`}>
       <button type="button" onClick={toggleMute} aria-pressed={muted} aria-label={muted ? "Unmute" : "Mute"} title={muted ? "Unmute" : "Mute"}
         className={`${ICON_BTN} w-8 h-8`}>
         {silent ? <VolumeX size={16} aria-hidden="true" /> : <Volume2 size={16} aria-hidden="true" />}
@@ -132,7 +132,7 @@ export function VolumeControl() {
         onChange={e => setVolume(Number(e.target.value))}
         aria-label="Volume"
         aria-valuetext={`${Math.round((muted ? 0 : volume) * 100)}%`}
-        className="w-20 accent-amber-500 h-1 cursor-pointer"
+        className={`${wide ? "flex-1 min-w-0" : "w-20"} accent-amber-500 h-1 cursor-pointer`}
       />
     </div>
   );
@@ -143,9 +143,11 @@ export function VolumeControl() {
  * failed load of one cover does not hide the next.
  */
 export function CoverArt({ path, hasArt, className }: { path: string | null; hasArt: boolean; className: string }) {
+  const version = useMusicStore(s => (path ? s.artVersions[path] ?? 0 : 0));
+  const src = path ? artUrl(path, version) : null;
   const [failed, setFailed] = useState<string | null>(null);
-  if (path && hasArt && failed !== path) {
-    return <img key={path} src={artUrl(path)} alt="" onError={() => setFailed(path)} className={`${className} object-cover`} />;
+  if (src && hasArt && failed !== src) {
+    return <img key={src} src={src} alt="" onError={() => setFailed(src)} className={`${className} object-cover`} />;
   }
   return (
     <div className={`${className} flex items-center justify-center bg-gray-800 text-gray-600`} aria-hidden="true">

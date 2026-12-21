@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  ChevronDown, ChevronUp, ListMusic, Pencil, Play, Plus, Save, Trash2, X, FolderOpen,
+  ChevronDown, ChevronUp, ListMusic, Pencil, Play, Plus, Save, Tags, Trash2, X, FolderOpen,
 } from "lucide-react";
+import { Id3EditorDialog } from "../files/Id3EditorDialog";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { useMusicStore, fileName } from "../../stores/musicStore";
 import type { PlaylistDetail, PlaylistSummary } from "../../stores/musicStore";
@@ -20,6 +21,10 @@ const ROW_ICON = "inline-flex items-center justify-center w-7 h-7 pointer-coarse
 /** Cover, title, seek bar and transport. */
 export function NowPlayingTab({ onShowInFiles }: { onShowInFiles: (path: string) => void }) {
   const { track, meta } = useNowPlaying();
+  /** The track whose tags are being edited; kept apart from the current one, which may move on. */
+  const [editing, setEditing] = useState<string | null>(null);
+  // The tag editor writes ID3, which is MP3's: other formats are not offered it (as in Files).
+  const taggable = track !== null && !track.unavailable && /\.mp3$/i.test(track.path);
   return (
     <div className="p-5 flex flex-col items-center gap-4">
       <CoverArt path={track?.path ?? null} hasArt={meta?.hasArt ?? false} className="w-56 h-56 max-h-[40dvh] max-w-[40dvh] sm:w-44 sm:h-44 rounded-xl shadow-2xl" />
@@ -30,9 +35,16 @@ export function NowPlayingTab({ onShowInFiles }: { onShowInFiles: (path: string)
           </p>
           <p className="text-sm text-gray-400 truncate">{[meta?.artist, meta?.album].filter(Boolean).join(" · ") || "\u00a0"}</p>
           {track.unavailable && <p className="text-xs text-red-400 mt-1">This file cannot be played (missing, moved, or unsupported).</p>}
-          <button type="button" onClick={() => onShowInFiles(track.path)} className={`${SMALL_BTN} mt-2 text-gray-500 hover:text-white hover:bg-gray-800`}>
-            <FolderOpen size={12} aria-hidden="true" /> Show in Files
-          </button>
+          <div className="mt-2 flex items-center justify-center gap-1 flex-wrap">
+            <button type="button" onClick={() => onShowInFiles(track.path)} className={`${SMALL_BTN} text-gray-500 hover:text-white hover:bg-gray-800`}>
+              <FolderOpen size={12} aria-hidden="true" /> Show in Files
+            </button>
+            {taggable && (
+              <button type="button" onClick={() => setEditing(track.path)} className={`${SMALL_BTN} text-gray-500 hover:text-white hover:bg-gray-800`}>
+                <Tags size={12} aria-hidden="true" /> Edit tags…
+              </button>
+            )}
+          </div>
         </div>
       ) : (
         <div className="text-center">
@@ -44,7 +56,15 @@ export function NowPlayingTab({ onShowInFiles }: { onShowInFiles: (path: string)
       )}
       <div className="w-full max-w-md"><SeekBar /></div>
       <TransportButtons large />
-      <VolumeControl />
+      <div className="w-full max-w-md"><VolumeControl wide /></div>
+      {editing && (
+        <Id3EditorDialog
+          key={editing}
+          path={editing}
+          onClose={() => setEditing(null)}
+          onSaved={() => void useMusicStore.getState().refreshMeta(editing)}
+        />
+      )}
     </div>
   );
 }

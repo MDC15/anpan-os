@@ -48,7 +48,8 @@ export function sheetClosed(): Promise<void> {
 /**
  * The expanded Music Player: three tabs (now playing, the queue, the playlists) in one column.
  *
- * On a wide screen a card in the bottom-right corner, above the player bar, with the page
+ * On a wide screen a card in the bottom-right corner, in place of the player bar (which steps
+ * aside while it is up), with the page
  * beside it still in use: it is not modal, and Escape (from inside it) puts it away. On a phone
  * a sheet over nearly the whole screen, put away by its button, a tap above it, Escape or Back.
  *
@@ -77,7 +78,11 @@ export function PlayerPanel({ onShowInFiles }: { onShowInFiles: (path: string) =
     const back = opener.current;
     opener.current = null;
     const active = document.activeElement;
-    if (back?.isConnected && (!active || active === document.body)) back.focus();
+    if (active && active !== document.body) return;
+    // The bar's button that opened it was hidden while it was up and is a new element now:
+    // focus goes to that one, which is where the player went.
+    const target = back?.isConnected ? back : document.querySelector<HTMLElement>(`[aria-controls="${PLAYER_PANEL_ID}"]`);
+    target?.focus();
   }, [open]);
 
   // Back on a phone, with the sheet up: it closes the sheet, and the page stays as it was.

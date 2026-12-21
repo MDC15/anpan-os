@@ -67,8 +67,12 @@ export function streamUrl(path: string): string {
 }
 
 /** Where a track's embedded cover is served. */
-export function artUrl(path: string): string {
-  return `/api/files/audio-art?path=${encodeURIComponent(path)}`;
+/**
+ * The embedded cover of `path`. `version` changes the address after the cover was edited, so
+ * an image already shown is fetched again instead of kept from the page's image cache.
+ */
+export function artUrl(path: string, version = 0): string {
+  return `/api/files/audio-art?path=${encodeURIComponent(path)}${version ? `&v=${version}` : ""}`;
 }
 
 /** The file name of a path, without its folder. */
@@ -189,6 +193,8 @@ export interface MusicState {
   duration: number;
   /** Tags of tracks, by path, once read; null when they could not be. */
   meta:     Record<string, AudioMeta | null>;
+  /** How many times each file's tags were edited here, for {@link artUrl}'s version. */
+  artVersions: Record<string, number>;
 
   playlists:      PlaylistSummary[];
   playlistsState: "idle" | "loading" | "loaded" | "error";
@@ -261,6 +267,8 @@ export interface MusicState {
   deletePlaylist:   (id: number) => Promise<boolean>;
 
   loadMeta: (path: string) => Promise<void>;
+  /** The tags of `path` changed (edited from the player): read them, and its cover, again. */
+  refreshMeta: (path: string) => Promise<void>;
 
   /**
    * Show the expanded player, on `tab`. Without one it stays on the tab last shown, but with
@@ -334,6 +342,7 @@ export const useMusicStore = create<MusicState>((set, get) => {
     position: 0,
     duration: 0,
     meta: {},
+    artVersions: {},
     playlists: [],
     playlistsState: "idle",
     owner: null,
@@ -667,6 +676,14 @@ export const useMusicStore = create<MusicState>((set, get) => {
     closePanel:  () => set({ panelOpen: false }),
     setPanelTab: (tab) => set({ panelTab: tab }),
 
+    refreshMeta: async (path) => {
+      set(s => {
+        const { [path]: _stale, ...meta } = s.meta;
+        return { meta, artVersions: { ...s.artVersions, [path]: (s.artVersions[path] ?? 0) + 1 } };
+      });
+      await get().loadMeta(path);
+    },
+
     openSaveDialog:     () => set({ saveDialogOpen: true }),
     closeSaveDialog:    () => set({ saveDialogOpen: false }),
     openAddToPlaylist:  (paths) => { if (paths.length) set({ addToPlaylistPaths: paths }); },
@@ -702,7 +719,7 @@ export const useMusicStore = create<MusicState>((set, get) => {
       engine?.stop();
       set({
         queue: EMPTY_QUEUE, source: null, modified: false, repeat: "off", volume: 1, muted: false,
-        playing: false, position: 0, duration: 0, meta: {}, playlists: [], playlistsState: "idle",
+        playing: false, position: 0, duration: 0, meta: {}, artVersions: {}, playlists: [], playlistsState: "idle",
         owner: null, saveDialogOpen: false, addToPlaylistPaths: null, panelOpen: false, panelTab: "playing",
       });
     },

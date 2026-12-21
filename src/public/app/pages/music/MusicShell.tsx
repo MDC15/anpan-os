@@ -92,7 +92,7 @@ function useMediaSession() {
       title:  trackLabel(track, meta?.title),
       artist: meta?.artist ?? "",
       album:  meta?.album ?? "",
-      artwork: meta?.hasArt ? [{ src: new URL(artUrl(track.path), location.origin).href }] : [],
+      artwork: meta?.hasArt ? [{ src: new URL(artUrl(track.path, useMusicStore.getState().artVersions[track.path]), location.origin).href }] : [],
     });
   }, [track, meta]);
 
@@ -185,7 +185,9 @@ export function MusicShell() {
 function SignedInPlayer({ username }: { username: string }) {
   const audioRef = useRef<HTMLAudioElement>(null);
   const { path, navigate } = useRouter();
-  const barShown = useMusicStore(s => s.queue.tracks.length > 0);
+  // One player on screen at a time: the bar steps aside while the expanded player is up, and
+  // the page gets its room back (the card floats over it, in the corner the bar used).
+  const barShown = useMusicStore(s => s.queue.tracks.length > 0 && !s.panelOpen);
 
   /**
    * Files at the folder of `file`, in this tab. On a phone the sheet steps aside first (and

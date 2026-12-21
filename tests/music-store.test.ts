@@ -1,5 +1,5 @@
 import { test, expect, beforeEach, afterEach, afterAll } from "bun:test";
-import { attachAudioEngine, useMusicStore } from "../src/public/app/stores/musicStore";
+import { artUrl, attachAudioEngine, useMusicStore } from "../src/public/app/stores/musicStore";
 import type { AudioEngine } from "../src/public/app/stores/musicStore";
 import { currentTrack } from "../src/public/app/lib/music-queue";
 import { useToastStore } from "../src/public/app/stores/toastStore";
@@ -413,4 +413,18 @@ test("the expanded player opens on the tab asked for, else the last one, else th
   store().reset();
   expect(store().panelOpen).toBe(false);
   expect(store().panelTab).toBe("playing");
+});
+
+test("after a tag edit the track's tags are read again and its cover gets a new address", async () => {
+  let title = "Old";
+  routes["GET /api/files/audio-meta"] = () => Response.json({ title, artist: null, album: null, hasArt: true });
+  store().openFiles(["/m/a.mp3"]);
+  await new Promise(r => setTimeout(r, 0));
+  expect(store().meta["/m/a.mp3"]?.title).toBe("Old");
+  const before = artUrl("/m/a.mp3", store().artVersions["/m/a.mp3"]);
+
+  title = "New";
+  await store().refreshMeta("/m/a.mp3");
+  expect(store().meta["/m/a.mp3"]?.title).toBe("New");
+  expect(artUrl("/m/a.mp3", store().artVersions["/m/a.mp3"])).not.toBe(before);
 });
