@@ -169,6 +169,8 @@ let session = 0;
  * m3u) or a save that is out when another open starts must not act on what came after it.
  */
 let openings = 0;
+/** Counts the times the queue was actually replaced, which a request that came to nothing does not. */
+let replaced = 0;
 
 export interface MusicState {
   queue:    Queue;
@@ -285,6 +287,7 @@ export const useMusicStore = create<MusicState>((set, get) => {
 
   /** Replace the queue with a new temporary or saved one, and start it. */
   function start(queue: Queue, source: MusicSource): void {
+    replaced++;
     set({ queue, source, modified: false });
     loadCurrent(true);
   }
@@ -465,6 +468,7 @@ export const useMusicStore = create<MusicState>((set, get) => {
     },
 
     clearQueue: () => {
+      replaced++;
       autoplayPending = false;
       engine?.stop();
       set({ queue: { ...EMPTY_QUEUE, shuffled: get().queue.shuffled }, source: null, modified: false, playing: false, position: 0, duration: 0 });
@@ -546,15 +550,15 @@ export const useMusicStore = create<MusicState>((set, get) => {
 
     saveQueueAs: async (name) => {
       const then = session;
-      const mine = openings;
+      const mine = replaced;
       const paths = get().queue.tracks.map(t => t.path);
       const { data, error } = await api.api.music.playlists.post({ name, paths });
       if (then !== session) return null;
       if (error || !data) return errorText(error, "Could not save the playlist");
       // Only the queue that was sent, as it was sent, is the saved playlist: one edited
-      // meanwhile stays unsaved so a later Save writes what is in it now, and one opened
-      // anew (even with the same tracks) is not this one.
-      if (mine === openings && sameQueue(get().queue, paths)) set({ source: { kind: "playlist", id: data.id, name: data.name }, modified: false });
+      // meanwhile stays unsaved so a later Save writes what is in it now, and one replaced
+      // (even by the same tracks) is not this one.
+      if (mine === replaced && sameQueue(get().queue, paths)) set({ source: { kind: "playlist", id: data.id, name: data.name }, modified: false });
       toast(`Saved as "${data.name}"`);
       void get().loadPlaylists();
       return null;
@@ -564,13 +568,13 @@ export const useMusicStore = create<MusicState>((set, get) => {
       const source = get().source;
       if (source?.kind !== "playlist") return;
       const then = session;
-      const mine = openings;
+      const mine = replaced;
       const paths = get().queue.tracks.map(t => t.path);
       const { error } = await api.api.music.playlists({ id: String(source.id) }).patch({ paths });
       if (then !== session) return;
       if (error) { toast(errorText(error, "Could not save the playlist"), "error"); return; }
       const now = get().source;
-      if (mine === openings && now?.kind === "playlist" && now.id === source.id && sameQueue(get().queue, paths)) set({ modified: false });
+      if (mine === replaced && now?.kind === "playlist" && now.id === source.id && sameQueue(get().queue, paths)) set({ modified: false });
       toast(`Saved "${source.name}"`);
       void get().loadPlaylists();
     },

@@ -373,3 +373,16 @@ test("editing the playlist the queue came from, in the panel, marks the queue as
   await store().setPlaylistTracks(4, ["/m/z.mp3"]);
   expect(store().modified).toBe(false);
 });
+
+test("a save still counts when an open that was asked for meanwhile came to nothing", async () => {
+  routes["POST /api/music/playlists"] = body =>
+    Response.json({ id: 7, name: (body as { name: string }).name, trackCount: 1, createdAt: "", updatedAt: "", tracks: [] }, { status: 201 });
+  routes["GET /api/music/playlists"] = () => Response.json({ playlists: [] });
+  routes["GET /api/files/list"] = () => Response.json([]); // an empty folder
+  store().openFiles(["/m/a.mp3"]);
+  const saving = store().saveQueueAs("Mix");
+  expect(await store().playFolder("/m/empty")).toBe(false);
+  await saving;
+  expect(store().source).toEqual({ kind: "playlist", id: 7, name: "Mix" });
+  expect(store().modified).toBe(false);
+});

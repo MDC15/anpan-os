@@ -269,9 +269,12 @@ function PlaylistTracks({ id, playlistId, updatedAt }: { id: string; playlistId:
    * the next edit would save them again.
    */
   const latest = useRef(0);
+  /** An edit is being saved: its answer is the newest state there is, so no read runs beside it. */
+  const saving = useRef(false);
 
   // Read again when the playlist changes elsewhere (tracks added from Files, a rename).
   useEffect(() => {
+    if (saving.current) return;
     const mine = ++latest.current;
     setFailed(false);
     void fetchPlaylist(playlistId).then(d => {
@@ -294,11 +297,18 @@ function PlaylistTracks({ id, playlistId, updatedAt }: { id: string; playlistId:
   }
 
   const save = async (paths: string[]) => {
-    const mine = ++latest.current;
+    // Reads begun before this are out of date from here on, and none starts until it is done.
+    latest.current++;
+    saving.current = true;
     setBusy(true);
     const updated = await setPlaylistTracks(playlistId, paths);
+    saving.current = false;
     setBusy(false);
-    if (updated && mine === latest.current) setDetail(updated);
+    if (updated) {
+      // What the server answered is the list now; a read already out would show an older one.
+      latest.current++;
+      setDetail(updated);
+    }
   };
   const paths = detail.tracks.map(t => t.path);
   const without = (i: number) => paths.filter((_, j) => j !== i);
