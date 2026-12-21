@@ -439,7 +439,8 @@ test("a tag read that was out before a refresh does not bring back the old tags"
   await store().refreshMeta("/m/a.mp3"); // the second, answered at once
   expect(store().meta["/m/a.mp3"]?.title).toBe("New");
   release(Response.json({ title: "Old", artist: null, album: null, hasArt: false }));
-  await new Promise(r => setTimeout(r, 0));
+  // Several turns, so the late answer has been through the api layer and the store before we look.
+  for (let i = 0; i < 5; i++) await new Promise(r => setTimeout(r, 0));
   expect(store().meta["/m/a.mp3"]?.title).toBe("New");
 });
 
