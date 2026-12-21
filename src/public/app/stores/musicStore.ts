@@ -469,6 +469,7 @@ export const useMusicStore = create<MusicState>((set, get) => {
 
     clearQueue: () => {
       replaced++;
+      openings++; // an open still out must not bring the queue back
       autoplayPending = false;
       engine?.stop();
       set({ queue: { ...EMPTY_QUEUE, shuffled: get().queue.shuffled }, source: null, modified: false, playing: false, position: 0, duration: 0 });

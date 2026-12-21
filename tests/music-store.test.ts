@@ -386,3 +386,15 @@ test("a save still counts when an open that was asked for meanwhile came to noth
   expect(store().source).toEqual({ kind: "playlist", id: 7, name: "Mix" });
   expect(store().modified).toBe(false);
 });
+
+test("clearing the queue cancels an open that is still out", async () => {
+  routes["GET /api/music/playlists/3"] = () => Response.json({
+    id: 3, name: "Slow", trackCount: 1, createdAt: "", updatedAt: "", tracks: [{ path: "/m/late.mp3", available: true }],
+  });
+  const slow = store().openPlaylist(3);
+  store().clearQueue();
+  await slow;
+  expect(paths()).toEqual([]);
+  expect(store().source).toBeNull();
+  expect(calls.some(c => c.includes("late.mp3"))).toBe(false);
+});

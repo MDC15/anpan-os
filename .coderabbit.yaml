@@ -35,6 +35,13 @@ reviews:
         - Music Player: the browser keeps the queue under the username, so a new account that
           reuses a name on the same browser profile sees the old one's queue. Server-side data
           is not affected, and the account reset is run by the person who owns that browser.
+        - A migration that an older binary cannot open: every schema change does that, and a
+          rollback restores the database from the backup taken before the update.
+        - Music Player: Save writes the queue over its playlist on purpose; after the playlist
+          is changed elsewhere (Files) the queue shows as differing so Save is offered, and
+          what Save does is the user's choice.
+        - --reset-user while the server runs: it is for a stopped service, and does not try to
+          coordinate with a running one.
         - Music Player: the play button's state during the instant between choosing a track and
           the browser reporting that it plays.
         - A download already streaming while its tags are saved: the same file is rewritten

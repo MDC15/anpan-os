@@ -106,6 +106,11 @@ export function AddToPlaylistDialog() {
   const open = paths !== null;
   /** Which opening of this dialog a request belongs to, as in PlaylistNameDialog. */
   const opening = useRef(0);
+  /** The same for the "New playlist" dialog inside it, which opens and closes on its own. */
+  const creation = useRef(0);
+  useEffect(() => {
+    if (open && creating) creation.current++;
+  }, [open, creating]);
 
   useEffect(() => {
     if (!open) return;
@@ -173,9 +178,11 @@ export function AddToPlaylistDialog() {
         submitLabel="Create"
         onSubmit={async name => {
           const mine = opening.current;
+          const child = creation.current;
           const failure = await useMusicStore.getState().createPlaylist(name, paths ?? []);
-          // Only the opening that asked may close the dialog; a newer one keeps its selection.
-          if (!failure && mine === opening.current) useMusicStore.getState().closeAddToPlaylist();
+          // Only the openings that asked, of both dialogs, may close them; a newer one keeps its
+          // selection and its draft.
+          if (!failure && mine === opening.current && child === creation.current) useMusicStore.getState().closeAddToPlaylist();
           return failure;
         }}
         onClose={() => setCreating(false)}
