@@ -795,7 +795,9 @@ export function filesPlugin(jwtSecret: string) {
           "X-Content-Type-Options": "nosniff",
           "Content-Length": String(pic.data.length),
           // Private: this is the user's own library, not something a shared proxy may hold.
-          "Cache-Control": "private, max-age=300",
+          // Not cached without asking: a cover replaced from the Files menu would otherwise stay
+          // the old one in a reopened preview, which has no way to know. A cover is small.
+          "Cache-Control": "private, no-cache",
         },
       });
     }, { query: t.Object({ path: t.String() }) })

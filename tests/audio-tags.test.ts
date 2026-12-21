@@ -1,5 +1,5 @@
 import { test, expect, describe, beforeAll, afterAll, afterEach, spyOn } from "bun:test";
-import { mkdtempSync, rmSync, copyFileSync, readFileSync, writeFileSync, readdirSync, chmodSync, statSync } from "node:fs";
+import { mkdtempSync, rmSync, copyFileSync, readFileSync, writeFileSync, readdirSync, chmodSync, statSync, linkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import NodeID3 from "node-id3";
@@ -194,6 +194,13 @@ describe("artwork", () => {
     expect(common.picture?.[0]?.format).toBe("image/jpeg");
   });
 
+  test("the cover is not cached without asking, so a replaced one shows when the preview reopens", async () => {
+    const path = freshMp3();
+    await call("PUT", "audio-art", { form: artForm(path, PNG, "image/png") });
+    const { res } = await call("GET", "audio-art", { query: path });
+    expect(res.headers.get("cache-control")).toBe("private, no-cache");
+  });
+
   test("writing tags afterwards keeps the artwork", async () => {
     const path = freshMp3();
     await call("PUT", "audio-art", { form: artForm(path, PNG, "image/png") });
@@ -259,5 +266,18 @@ describe("a rewrite is staged beside the file", () => {
     expect(statSync(path).mode & 0o777).toBe(0o640);
     expect((await readTags(path)).body?.title).toBe("Staged");
     expect(leftovers()).toEqual([]);
+  });
+
+  test("it is the same file afterwards: a second name for it shows the new tags too", async () => {
+    const path = freshMp3();
+    const second = `${path}.link.mp3`;
+    linkSync(path, second);
+    const inode = statSync(path).ino;
+    expect((await writeTags(path, { title: "Shared" })).status).toBe(200);
+    expect(statSync(path).ino).toBe(inode);
+    expect(statSync(second).ino).toBe(inode);
+    expect((await readTags(second)).body?.title).toBe("Shared");
+    expect((await call("PUT", "audio-art", { form: artForm(path, PNG, "image/png") })).status).toBe(200);
+    expect((await readTags(second)).body?.art).toMatchObject({ mime: "image/png" });
   });
 });

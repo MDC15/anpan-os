@@ -21,5 +21,7 @@ reviews:
           then artwork saved as two calls, asking for revision or ETag checks.
         - Embedded pictures beyond the first: node-id3 0.2.9 reads and writes one picture per
           file, so a back cover is lost on any tag save. A known limit of the library.
-        - What a rewritten MP3 does not keep from the old file: access ACLs, extended attributes
-          and extra hard links. Only owner, group and mode are carried over, on purpose.
+        - Crash-atomicity of ID3 rewrites. The tag is built on a copy, then written into the
+          original in place, so the file stays the same file (ACLs, extended attributes, hard
+          links, owner and mode untouched). A crash during that last write is not covered;
+          that is the price of not renaming a new file over the old one.

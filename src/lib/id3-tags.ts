@@ -1,4 +1,4 @@
-import { chmodSync, chownSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import NodeID3 from "node-id3";
 import { parseFile } from "music-metadata";
@@ -85,44 +85,48 @@ export function sniffArtType(bytes: Uint8Array): ArtType | null {
 }
 
 /**
- * Run `rewrite` on a copy of `file` and put the copy in the original's place only if it worked.
+ * Run `rewrite` on a copy of `file`, and write the result over the original only if it worked.
  *
  * node-id3 truncates the file it is given and then writes it back, so a failure part-way (a
  * full disk, a file too large to hold) would leave the audio cut short. On a copy beside the
  * original, the same failure costs nothing: the copy is deleted and the original is untouched.
- * The copy takes the original's owner and mode before it replaces it, and is not used if it
- * cannot; a symlinked path is followed so the link stays a link.
  *
- * Only the owner, group and mode carry over. Access ACLs, extended attributes and hard links
- * stay with the old file: a second name for it goes on showing the old tags. A music library
- * on a home server has none of these, and carrying them would take a tool per platform.
+ * The finished bytes then go into the original in place, not by renaming the copy over it, so
+ * it stays the same file: its ACLs, extended attributes, owner, mode and hard links are all
+ * as they were, and a second name for it shows the new tags too. The copy is deleted first,
+ * returning the space it held: having been made, it proved the disk holds a file this size.
+ * Should that last write fail anyway, the original bytes are put back. What an in-place write
+ * does not have is a rename's atomicity: a crash during it leaves a cut-short file, as a
+ * plain in-place edit always could. A symlinked path is followed.
+ *
+ * The copy is made beside the file, so the folder must be writable; a read-only folder around
+ * a writable file is refused, with the system's message.
  *
  * node-id3 keeps one picture per file (0.2.9 reads and writes a single APIC frame), so any
  * rewrite here, a title edit included, leaves one picture: the one it read.
  */
 function rewriteStaged<T>(file: string, rewrite: (staged: string) => T): T {
   const target = realpathSync(file);
-  const info = statSync(target);
   // Not built from the file's name: a name near the filesystem's limit has no room for a suffix.
   const staged = join(dirname(target), `.${crypto.randomUUID()}.id3tmp`);
+  const original = readFileSync(target);
+  let result: T;
+  let rewritten: Buffer;
   try {
-    // Private from the first byte: the copy has the process's group, not the original's, until
-    // chown below, and must not be readable by it in the meantime.
-    writeFileSync(staged, readFileSync(target), { flag: "wx", mode: 0o600 });
-    const result = rewrite(staged);
-    // Giving the copy the original's owner is refused to anyone but root, for a file that is not
-    // theirs. Replacing it anyway would hand the file to someone else, so it is not replaced.
-    try { chownSync(staged, info.uid, info.gid); } catch {
-      throw new Error("Cannot keep this file's owner when rewriting it; edit it as its owner or as root");
-    }
-    // After the owner: chown clears the set-ID bits it is not asked to keep.
-    chmodSync(staged, info.mode & 0o7777);
-    renameSync(staged, target);
-    return result;
-  } catch (err) {
+    // Private from the first byte: nobody else has any business reading a half-made copy.
+    writeFileSync(staged, original, { flag: "wx", mode: 0o600 });
+    result = rewrite(staged);
+    rewritten = readFileSync(staged);
+  } finally {
     rmSync(staged, { force: true });
+  }
+  try {
+    writeFileSync(target, rewritten);
+  } catch (err) {
+    try { writeFileSync(target, original); } catch { /* the disk is as full as it was: nothing more to try */ }
     throw err;
   }
+  return result;
 }
 
 /** A node-id3 result: true, or the error it returned instead of throwing. */
