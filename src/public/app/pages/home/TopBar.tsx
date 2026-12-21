@@ -17,6 +17,7 @@ import { UpdatesMenu } from "./UpdatesMenu";
 import { JobsMenu } from "./JobsMenu";
 import { AnpanLogo } from "../../components/AnpanLogo";
 import { ThemeMenu } from "../../components/ThemeMenu";
+import { useMusicStore } from "../../stores/musicStore";
 
 interface NavItem {
   icon: React.ReactNode;
@@ -31,7 +32,7 @@ interface NavItem {
 
 const MENU_ITEMS: NavItem[] = [
   { icon: <LayoutGrid   size={14} />, label: "Home",       path: "/",       section: "Navigation" },
-  { icon: <FolderOpen   size={14} />, label: "Files",      path: "/files",  section: "Navigation", newTab: true },
+  { icon: <FolderOpen   size={14} />, label: "Files",      path: "/files",  section: "Navigation" },
   { icon: <ShoppingBag  size={14} />, label: "App Store",  path: "/store",  section: "Navigation" },
   { icon: <Archive      size={14} />, label: "Backups",    path: "/backups", section: "Navigation" },
   { icon: <Music        size={14} />, label: "Music Player", path: "/music", section: "Navigation" },
@@ -131,6 +132,9 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
       setCleanupOpen(true);
     } else if (path === "/ports") {
       setPortsOpen(true);
+    } else if (path === "/music") {
+      // Not a page: the player opens over this one, which stays where it is.
+      useMusicStore.getState().openPanel();
     } else {
       onNavigate(path);
     }

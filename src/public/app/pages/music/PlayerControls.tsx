@@ -29,7 +29,7 @@ export function useNowPlaying() {
 const ICON_BTN = "inline-flex items-center justify-center rounded-full text-gray-300 hover:text-white hover:bg-gray-800 transition-colors disabled:opacity-40 disabled:hover:bg-transparent focus-visible:outline-2 focus-visible:outline-amber-500";
 
 /**
- * Shuffle, previous, play/pause, next, repeat: larger on the player page, and in the
+ * Shuffle, previous, play/pause, next, repeat: larger in the expanded player, and in the
  * mini-player on a phone only previous, play/pause and next, for room.
  */
 export function TransportButtons({ large = false }: { large?: boolean }) {

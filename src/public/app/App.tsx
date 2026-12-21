@@ -15,8 +15,8 @@ import { AccountPage }      from "./pages/AccountPage";
 import { BackupsPage }      from "./pages/BackupsPage";
 import { TerminalPage }     from "./pages/TerminalPage";
 import { ServerSettingsPage } from "./pages/ServerSettingsPage";
-import { MusicPlayerPage }  from "./pages/MusicPlayerPage";
 import { MusicShell }       from "./pages/music/MusicShell";
+import { useMusicStore }    from "./stores/musicStore";
 
 /**
  * The app: the current page, and over any of them a restart or shutdown in progress. The
@@ -76,7 +76,20 @@ function CurrentPage() {
   if (path === "/settings" || path.startsWith("/settings/")) return <><ServerSettingsPage onNavigate={navigate} /><ToastContainer /></>;
   if (path.startsWith("/terminal")) return <><TerminalPage onNavigate={navigate} /><ToastContainer /></>;
   if (path.startsWith("/backups")) return <><BackupsPage onNavigate={navigate} /><ToastContainer /></>;
-  if (path === "/music" || path.startsWith("/music/")) return <><MusicPlayerPage onNavigate={navigate} /><ToastContainer /></>;
+  if (path === "/music" || path.startsWith("/music/")) return <MusicRedirect />;
 
   return <><HomePage onNavigate={navigate} /><ToastContainer /></>;
+}
+
+/**
+ * The Music Player was a page at /music, and is now a panel over any page: an address saved
+ * from then opens it over Home instead.
+ */
+function MusicRedirect() {
+  useEffect(() => {
+    history.replaceState(null, "", "/");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    useMusicStore.getState().openPanel();
+  }, []);
+  return null;
 }

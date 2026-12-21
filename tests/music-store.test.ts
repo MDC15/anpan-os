@@ -398,3 +398,19 @@ test("clearing the queue cancels an open that is still out", async () => {
   expect(store().source).toBeNull();
   expect(calls.some(c => c.includes("late.mp3"))).toBe(false);
 });
+
+test("the expanded player opens on the tab asked for, else the last one, else the playlists when nothing is queued", () => {
+  store().openPanel();
+  expect(store().panelOpen).toBe(true);
+  expect(store().panelTab).toBe("playlists");
+  store().closePanel();
+  store().openFiles(["/m/a.mp3"]);
+  store().openPanel("playing");
+  store().setPanelTab("queue");
+  store().closePanel();
+  store().openPanel();
+  expect(store().panelTab).toBe("queue");
+  store().reset();
+  expect(store().panelOpen).toBe(false);
+  expect(store().panelTab).toBe("playing");
+});

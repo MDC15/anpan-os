@@ -1,11 +1,13 @@
 import { useEffect, useRef } from "react";
-import { Maximize2, X } from "lucide-react";
+import { ChevronUp, ChevronDown, X } from "lucide-react";
 import { useRouter } from "../../router";
 import { useAuthStore } from "../../stores/authStore";
 import { attachAudioEngine, artUrl, useMusicStore } from "../../stores/musicStore";
 import type { AudioEngine } from "../../stores/musicStore";
 import { CoverArt, SeekBar, TransportButtons, VolumeControl, formatTime, trackLabel, useNowPlaying } from "./PlayerControls";
 import { AddToPlaylistDialog, SaveQueueDialog } from "./PlaylistDialogs";
+import { PLAYER_PANEL_ID, PlayerPanel, sheetClosed } from "./PlayerPanel";
+import { useFileStore } from "../../stores/fileStore";
 
 /** Height of the mini-player bar; pages leave this much room at the bottom while it shows. */
 const BAR_HEIGHT = "4rem";
@@ -100,9 +102,20 @@ function useMediaSession() {
   }, [track, playing]);
 }
 
-/** The compact player shown at the foot of every page but the player's own. */
-function MiniPlayer({ onOpen }: { onOpen: () => void }) {
+/** The folder of a path, for "Show in Files". */
+function folderOf(path: string): string {
+  const i = path.lastIndexOf("/");
+  return i <= 0 ? "/" : path.slice(0, i);
+}
+
+/**
+ * The player bar at the foot of every page while anything is queued. It opens and closes the
+ * expanded player (PlayerPanel) above it.
+ */
+function MiniPlayer() {
   const { track, meta } = useNowPlaying();
+  const expanded = useMusicStore(s => s.panelOpen);
+  const toggle = () => { const s = useMusicStore.getState(); if (s.panelOpen) s.closePanel(); else s.openPanel(); };
   const position = useMusicStore(s => s.position);
   const duration = useMusicStore(s => s.duration);
   if (!track) return null;
@@ -119,7 +132,8 @@ function MiniPlayer({ onOpen }: { onOpen: () => void }) {
       <div className="sm:hidden absolute inset-x-0 top-0 h-0.5 bg-gray-800" aria-hidden="true">
         <div className="h-full bg-amber-500" style={{ width: `${duration > 0 ? (position / duration) * 100 : 0}%` }} />
       </div>
-      <button type="button" onClick={onOpen} title="Open the Music Player"
+      <button type="button" onClick={toggle} title={expanded ? "Minimize the Music Player" : "Open the Music Player"}
+        aria-expanded={expanded} aria-controls={PLAYER_PANEL_ID}
         className="flex items-center gap-3 min-w-0 flex-1 sm:flex-none sm:w-64 text-left rounded-lg focus-visible:outline-2 focus-visible:outline-amber-500">
         <CoverArt path={track.path} hasArt={meta?.hasArt ?? false} className="w-10 h-10 rounded-md shrink-0" />
         <span className="min-w-0">
@@ -132,12 +146,16 @@ function MiniPlayer({ onOpen }: { onOpen: () => void }) {
       <TransportButtons />
       <div className="hidden sm:block flex-1 min-w-0"><SeekBar compact /></div>
       <div className="hidden lg:block"><VolumeControl /></div>
-      <button type="button" onClick={onOpen} aria-label="Open the Music Player" title="Open the Music Player"
-        className="hidden sm:inline-flex w-8 h-8 items-center justify-center rounded-full text-gray-400 hover:text-white hover:bg-gray-800">
-        <Maximize2 size={15} aria-hidden="true" />
+      <button type="button" onClick={toggle} aria-expanded={expanded} aria-controls={PLAYER_PANEL_ID}
+        aria-label={expanded ? "Minimize the Music Player" : "Open the Music Player"} title={expanded ? "Minimize" : "Open the Music Player"}
+        className="w-8 h-8 pointer-coarse:w-11 pointer-coarse:h-11 inline-flex items-center justify-center rounded-full text-gray-400 hover:text-white hover:bg-gray-800 focus-visible:outline-2 focus-visible:outline-amber-500">
+        {expanded ? <ChevronDown size={16} aria-hidden="true" /> : <ChevronUp size={16} aria-hidden="true" />}
       </button>
-      <button type="button" onClick={() => useMusicStore.getState().clearQueue()} aria-label="Stop and close the player" title="Stop and close"
-        className="w-8 h-8 pointer-coarse:w-11 pointer-coarse:h-11 inline-flex items-center justify-center rounded-full text-gray-500 hover:text-white hover:bg-gray-800">
+      {/* Stop and close: the queue goes, and the expanded player with it (the queue tab's own
+          Clear keeps it open, where the playlists are still to hand). */}
+      <button type="button" onClick={() => { const s = useMusicStore.getState(); s.clearQueue(); s.closePanel(); }}
+        aria-label="Stop and close the player" title="Stop and close"
+        className="w-8 h-8 pointer-coarse:w-11 pointer-coarse:h-11 inline-flex items-center justify-center rounded-full text-gray-500 hover:text-white hover:bg-gray-800 focus-visible:outline-2 focus-visible:outline-amber-500">
         <X size={15} aria-hidden="true" />
       </button>
     </section>
@@ -146,8 +164,9 @@ function MiniPlayer({ onOpen }: { onOpen: () => void }) {
 
 /**
  * The Music Player's part of the app shell, mounted once beside the pages so it outlives
- * every navigation: the <audio> element, the mini-player bar, the playlist dialogs, the OS
- * media controls, and saving the player's state for the next visit.
+ * every navigation: the <audio> element, the player bar, the expanded player over the page
+ * (PlayerPanel), the playlist dialogs, the OS media controls, and saving the player's state
+ * for the next visit.
  *
  * Only while signed in: on sign-out the player stops and forgets its state (the state saved
  * for that user stays in localStorage and comes back when they sign in again).
@@ -166,8 +185,27 @@ export function MusicShell() {
 function SignedInPlayer({ username }: { username: string }) {
   const audioRef = useRef<HTMLAudioElement>(null);
   const { path, navigate } = useRouter();
-  const hasQueue = useMusicStore(s => s.queue.tracks.length > 0);
-  const barShown = hasQueue && !(path === "/music" || path.startsWith("/music/"));
+  const barShown = useMusicStore(s => s.queue.tracks.length > 0);
+
+  /**
+   * Files at the folder of `file`, in this tab. On a phone the sheet steps aside first (and
+   * its history entry with it, before the address changes), so the folder is what shows;
+   * beside a wide screen's card it stays open.
+   */
+  const showInFiles = async (file: string) => {
+    const folder = folderOf(file);
+    if (window.matchMedia("(max-width: 639.98px)").matches) {
+      const gone = sheetClosed();
+      useMusicStore.getState().closePanel();
+      await gone;
+    }
+    if (path === "/files" || path.startsWith("/files/")) {
+      void useFileStore.getState().navigateTo(folder);
+    } else {
+      useFileStore.getState().setPendingPath(folder);
+      navigate("/files");
+    }
+  };
 
   // The engine first, so restoring can already load the track it resumes.
   useEffect(() => {
@@ -235,7 +273,8 @@ function SignedInPlayer({ username }: { username: string }) {
   return (
     <>
       <audio ref={audioRef} preload="metadata" className="hidden" />
-      {barShown && <MiniPlayer onOpen={() => navigate("/music")} />}
+      {barShown && <MiniPlayer />}
+      <PlayerPanel onShowInFiles={file => void showInFiles(file)} />
       <SaveQueueDialog />
       <AddToPlaylistDialog />
     </>

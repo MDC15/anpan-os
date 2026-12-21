@@ -12,14 +12,13 @@ import { isM3u, isPlayableAudio, useMusicStore } from "../../stores/musicStore";
  * - An .m3u/.m3u8 file: Open in Music Player, as a temporary playlist of its tracks.
  * - A folder: Play folder, a temporary playlist of its audio files.
  *
- * Renders nothing for other entries. Opening navigates to the player; the queue changes
- * stay in Files, since the player keeps playing whichever page is shown.
+ * Renders nothing for other entries. Opening shows the player over Files, which stays where
+ * it is; the queue changes leave it minimized.
  */
-export function MusicMenuItems({ entry, targets, onClose, onNavigate }: {
+export function MusicMenuItems({ entry, targets, onClose }: {
   entry: FileEntry;
   targets: readonly FileEntry[];
   onClose: () => void;
-  onNavigate: (path: string) => void;
 }) {
   const music = useMusicStore.getState;
 
@@ -28,7 +27,7 @@ export function MusicMenuItems({ entry, targets, onClose, onNavigate }: {
       <>
         <CtxItem label="Play folder" icon={<Music size={14} />} onClick={() => {
           onClose();
-          void music().playFolder(entry.path).then(opened => { if (opened) onNavigate("/music"); });
+          void music().playFolder(entry.path).then(opened => { if (opened) music().openPanel("playing"); });
         }} />
         <CtxSep />
       </>
@@ -40,7 +39,7 @@ export function MusicMenuItems({ entry, targets, onClose, onNavigate }: {
       <>
         <CtxItem label="Open in Music Player" icon={<Music size={14} />} onClick={() => {
           onClose();
-          void music().openM3u(entry.path).then(opened => { if (opened) onNavigate("/music"); });
+          void music().openM3u(entry.path).then(opened => { if (opened) music().openPanel("playing"); });
         }} />
         <CtxSep />
       </>
@@ -58,7 +57,7 @@ export function MusicMenuItems({ entry, targets, onClose, onNavigate }: {
       <CtxItem label="Open in Music Player" icon={<Music size={14} />} onClick={() => {
         onClose();
         music().openFiles(paths);
-        onNavigate("/music");
+        music().openPanel("playing");
       }} />
       <CtxItem label={`Play Next${count}`} icon={<ListStart size={14} />} onClick={() => { onClose(); music().playNext(paths); }} />
       <CtxItem label={`Add${count} to Queue`} icon={<ListEnd size={14} />} onClick={() => { onClose(); music().addToQueue(paths); }} />

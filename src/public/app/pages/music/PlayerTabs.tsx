@@ -2,66 +2,27 @@ import { useEffect, useRef, useState } from "react";
 import {
   ChevronDown, ChevronUp, ListMusic, Pencil, Play, Plus, Save, Trash2, X, FolderOpen,
 } from "lucide-react";
-import { useRouter } from "../router";
-import { TopBar } from "./home/TopBar";
-import { ConfirmDialog } from "../components/ConfirmDialog";
-import { useStacksStore } from "../stores/stacksStore";
-import { useFileStore } from "../stores/fileStore";
-import { useMusicStore, fileName } from "../stores/musicStore";
-import type { PlaylistDetail, PlaylistSummary } from "../stores/musicStore";
-import { currentIndex } from "../lib/music-queue";
-import { CoverArt, SeekBar, TransportButtons, VolumeControl, trackLabel, useNowPlaying } from "./music/PlayerControls";
-import { PlaylistNameDialog } from "./music/PlaylistDialogs";
+import { ConfirmDialog } from "../../components/ConfirmDialog";
+import { useMusicStore, fileName } from "../../stores/musicStore";
+import type { PlaylistDetail, PlaylistSummary } from "../../stores/musicStore";
+import { currentIndex } from "../../lib/music-queue";
+import { CoverArt, SeekBar, TransportButtons, VolumeControl, trackLabel, useNowPlaying } from "./PlayerControls";
+import { PlaylistNameDialog } from "./PlaylistDialogs";
 
-const PANEL = "bg-gray-900 border border-gray-800 rounded-2xl";
+/**
+ * The three tabs of the expanded Music Player (PlayerPanel): what is playing, the queue, and
+ * the saved playlists. Each fills a narrow column, and its panel scrolls it.
+ */
+
 const SMALL_BTN = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs transition-colors disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-amber-500";
 const ROW_ICON = "inline-flex items-center justify-center w-7 h-7 pointer-coarse:w-10 pointer-coarse:h-10 rounded-md text-gray-500 hover:text-white hover:bg-gray-800 disabled:opacity-30 disabled:hover:bg-transparent focus-visible:outline-2 focus-visible:outline-amber-500";
 
-/** The folder of a path, for "Show in Files". */
-function folderOf(path: string): string {
-  const i = path.lastIndexOf("/");
-  return i <= 0 ? "/" : path.slice(0, i);
-}
-
-/**
- * The Music Player page: what is playing, the queue, and the saved playlists.
- *
- * Opened with nothing queued (from Home, or the menu) it is a place to manage and start
- * playlists. Music opened from Files arrives here as a temporary playlist, already playing;
- * playback itself lives in the app shell (MusicShell), so leaving this page does not stop it.
- */
-export function MusicPlayerPage({ onNavigate }: { onNavigate: (path: string) => void }) {
-  const { path } = useRouter();
-  const version = useStacksStore(s => s.version);
-  // The top bar's version comes from the stacks store, which only loads it on initialize.
-  useEffect(() => { useStacksStore.getState().initialize(); }, []);
-  useEffect(() => { void useMusicStore.getState().loadPlaylists(); }, []);
-
-  const showInFiles = (file: string) => {
-    useFileStore.getState().setPendingPath(folderOf(file));
-    onNavigate("/files");
-  };
-
-  return (
-    <div className="flex flex-col h-app bg-gray-950 text-white overflow-hidden">
-      <TopBar version={version} onNavigate={onNavigate} currentPath={path} showUpdates={false} />
-      <main className="flex-1 min-h-0 overflow-y-auto px-4 py-6 sm:px-6">
-        <h1 className="sr-only">Music Player</h1>
-        <div className="grid gap-5 items-start lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] xl:grid-cols-[22rem_minmax(0,1fr)_minmax(0,1fr)]">
-          <NowPlaying onShowInFiles={showInFiles} />
-          <QueuePanel />
-          <PlaylistsPanel />
-        </div>
-      </main>
-    </div>
-  );
-}
-
-function NowPlaying({ onShowInFiles }: { onShowInFiles: (path: string) => void }) {
+/** Cover, title, seek bar and transport. */
+export function NowPlayingTab({ onShowInFiles }: { onShowInFiles: (path: string) => void }) {
   const { track, meta } = useNowPlaying();
   return (
-    <section aria-label="Now playing" className={`${PANEL} p-5 flex flex-col items-center gap-4 lg:col-span-2 xl:col-span-1`}>
-      <CoverArt path={track?.path ?? null} hasArt={meta?.hasArt ?? false} className="w-48 h-48 sm:w-56 sm:h-56 rounded-xl shadow-2xl" />
+    <div className="p-5 flex flex-col items-center gap-4">
+      <CoverArt path={track?.path ?? null} hasArt={meta?.hasArt ?? false} className="w-56 h-56 max-h-[40dvh] max-w-[40dvh] sm:w-44 sm:h-44 rounded-xl shadow-2xl" />
       {track ? (
         <div className="text-center min-w-0 w-full">
           <p className={`text-lg font-semibold truncate ${track.unavailable ? "text-gray-500 line-through" : "text-white"}`} title={track.path}>
@@ -84,11 +45,12 @@ function NowPlaying({ onShowInFiles }: { onShowInFiles: (path: string) => void }
       <div className="w-full max-w-md"><SeekBar /></div>
       <TransportButtons large />
       <VolumeControl />
-    </section>
+    </div>
   );
 }
 
-function QueuePanel() {
+/** The queue: save it, clear it, and reorder, remove or jump to its tracks. */
+export function QueueTab() {
   const queue = useMusicStore(s => s.queue);
   const source = useMusicStore(s => s.source);
   const modified = useMusicStore(s => s.modified);
@@ -103,8 +65,8 @@ function QueuePanel() {
     : source.name ? `Temporary playlist · ${source.name}` : "Temporary playlist";
 
   return (
-    <section aria-labelledby="queue-heading" className={`${PANEL} p-4 min-w-0`}>
-      <h2 id="queue-heading" className="text-sm font-semibold text-gray-200 truncate" title={heading}>{heading}</h2>
+    <div className="p-4 min-w-0">
+      <h2 className="text-sm font-semibold text-gray-200 truncate" title={heading}>{heading}</h2>
       <div className="flex items-center gap-1 flex-wrap mt-1 mb-3">
         <p className="text-xs text-gray-500 mr-auto">
           {n} {n === 1 ? "track" : "tracks"}
@@ -130,7 +92,7 @@ function QueuePanel() {
       {n === 0 ? (
         <p className="text-sm text-gray-500 py-6 text-center">The queue is empty.</p>
       ) : (
-        <ol className="space-y-0.5 max-h-[60vh] overflow-y-auto pr-1">
+        <ol className="space-y-0.5">
           {queue.tracks.map((t, i) => {
             const isCurrent = i === cur;
             const label = trackLabel(t, meta[t.path]?.title);
@@ -162,20 +124,23 @@ function QueuePanel() {
           })}
         </ol>
       )}
-    </section>
+    </div>
   );
 }
 
-function PlaylistsPanel() {
+/** The saved playlists: play, rename, delete, and edit each one's tracks in place. */
+export function PlaylistsTab() {
   const playlists = useMusicStore(s => s.playlists);
   const state = useMusicStore(s => s.playlistsState);
   const [creating, setCreating] = useState(false);
   const [openId, setOpenId] = useState<number | null>(null);
+  // Fresh each time the tab is shown: another tab or device may have changed them.
+  useEffect(() => { void useMusicStore.getState().loadPlaylists(); }, []);
 
   return (
-    <section aria-labelledby="playlists-heading" className={`${PANEL} p-4 min-w-0`}>
+    <div className="p-4 min-w-0">
       <div className="flex items-center gap-2 mb-3">
-        <h2 id="playlists-heading" className="text-sm font-semibold text-gray-200 flex-1">Playlists</h2>
+        <h2 className="text-sm font-semibold text-gray-200 flex-1">Playlists</h2>
         <button type="button" onClick={() => setCreating(true)} className={`${SMALL_BTN} text-gray-300 hover:text-white hover:bg-gray-800`}>
           <Plus size={12} aria-hidden="true" /> New playlist
         </button>
@@ -200,7 +165,7 @@ function PlaylistsPanel() {
         onSubmit={name => useMusicStore.getState().createPlaylist(name, [])}
         onClose={() => setCreating(false)}
       />
-    </section>
+    </div>
   );
 }
 

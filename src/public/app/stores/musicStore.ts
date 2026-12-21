@@ -172,6 +172,9 @@ let openings = 0;
 /** Counts the times the queue was actually replaced, which a request that came to nothing does not. */
 let replaced = 0;
 
+/** The tabs of the expanded player. */
+export type PlayerTab = "playing" | "queue" | "playlists";
+
 export interface MusicState {
   queue:    Queue;
   source:   MusicSource | null;
@@ -196,6 +199,10 @@ export interface MusicState {
   saveDialogOpen:     boolean;
   /** Paths waiting for "Add to Playlist…" to pick a playlist; null when not asked. */
   addToPlaylistPaths: string[] | null;
+
+  /** The expanded player is showing (a card in the corner; a sheet on a phone). */
+  panelOpen: boolean;
+  panelTab:  PlayerTab;
 
   // ── Opening music ──────────────────────────────────────────────────────────
   /** A new temporary playlist of `paths`, played from `start`. */
@@ -254,6 +261,14 @@ export interface MusicState {
   deletePlaylist:   (id: number) => Promise<boolean>;
 
   loadMeta: (path: string) => Promise<void>;
+
+  /**
+   * Show the expanded player, on `tab`. Without one it stays on the tab last shown, but with
+   * nothing queued it opens on the playlists, the only tab with something to do.
+   */
+  openPanel:  (tab?: PlayerTab) => void;
+  closePanel: () => void;
+  setPanelTab: (tab: PlayerTab) => void;
 
   openSaveDialog:     () => void;
   closeSaveDialog:    () => void;
@@ -324,6 +339,8 @@ export const useMusicStore = create<MusicState>((set, get) => {
     owner: null,
     saveDialogOpen: false,
     addToPlaylistPaths: null,
+    panelOpen: false,
+    panelTab: "playing",
 
     openFiles: (paths, startAt = 0, name = null) => {
       if (paths.length === 0) return;
@@ -643,6 +660,13 @@ export const useMusicStore = create<MusicState>((set, get) => {
       set(s => ({ meta: { ...s.meta, [path]: data as AudioMeta } }));
     },
 
+    openPanel: (tab) => set(s => ({
+      panelOpen: true,
+      panelTab: tab ?? (s.queue.tracks.length === 0 ? "playlists" : s.panelTab),
+    })),
+    closePanel:  () => set({ panelOpen: false }),
+    setPanelTab: (tab) => set({ panelTab: tab }),
+
     openSaveDialog:     () => set({ saveDialogOpen: true }),
     closeSaveDialog:    () => set({ saveDialogOpen: false }),
     openAddToPlaylist:  (paths) => { if (paths.length) set({ addToPlaylistPaths: paths }); },
@@ -679,7 +703,7 @@ export const useMusicStore = create<MusicState>((set, get) => {
       set({
         queue: EMPTY_QUEUE, source: null, modified: false, repeat: "off", volume: 1, muted: false,
         playing: false, position: 0, duration: 0, meta: {}, playlists: [], playlistsState: "idle",
-        owner: null, saveDialogOpen: false, addToPlaylistPaths: null,
+        owner: null, saveDialogOpen: false, addToPlaylistPaths: null, panelOpen: false, panelTab: "playing",
       });
     },
   };
