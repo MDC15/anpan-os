@@ -40,7 +40,8 @@ reviews:
           downgraded; restoring a database from a backup is a separate, manual step.
         - Music Player: a queue kept in the browser across a restore of the database from an
           older backup may name a playlist id that now belongs to another playlist of the same
-          account; reopening the playlist or saving the queue as a new one is the remedy.
+          account; reopening the playlist or saving the queue as a new one is the remedy. The
+          same holds for a playlist list, editor or Files picker left open across the restore.
         - Music Player: Save writes the queue over its playlist on purpose; after the playlist
           is changed elsewhere (Files) the queue shows as differing so Save is offered, and
           what Save does is the user's choice.

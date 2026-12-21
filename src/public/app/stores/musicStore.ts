@@ -177,8 +177,10 @@ let openings = 0;
 const metaReads = new Map<string, number>();
 /** Counts the times the queue was actually replaced, which a request that came to nothing does not. */
 let replaced = 0;
-/** Counts the edits made to a saved playlist's tracks, so a read begun before one is known to be out of date. */
-let playlistWrites = 0;
+/** Counts the edits made to each saved playlist's tracks, so a read begun before one of its own is known to be out of date. */
+const playlistWrites = new Map<number, number>();
+const writesTo = (id: number): number => playlistWrites.get(id) ?? 0;
+const wrote = (id: number): void => { playlistWrites.set(id, writesTo(id) + 1); };
 
 /** The tabs of the expanded player. */
 export type PlayerTab = "playing" | "queue" | "playlists";
@@ -340,9 +342,9 @@ export const useMusicStore = create<MusicState>((set, get) => {
    * holds `paths`. Only while the queue is still the one that was started from them.
    */
   async function reconcile(id: number, paths: readonly string[]): Promise<void> {
-    const then = session, mine = replaced, writes = playlistWrites;
+    const then = session, mine = replaced, writes = writesTo(id);
     const { data, error } = await api.api.music.playlists({ id: String(id) }).get();
-    if (error || !data || then !== session || mine !== replaced || writes !== playlistWrites || !sameQueue(get().queue, paths)) return;
+    if (error || !data || then !== session || mine !== replaced || writes !== writesTo(id) || !sameQueue(get().queue, paths)) return;
     differsFrom(data);
   }
 
@@ -624,13 +626,17 @@ export const useMusicStore = create<MusicState>((set, get) => {
       if (source?.kind !== "playlist") return;
       const then = session;
       const mine = replaced;
+      const before = writesTo(source.id);
       const paths = get().queue.tracks.map(t => t.path);
       const { error } = await api.api.music.playlists({ id: String(source.id) }).patch({ paths });
       if (then !== session) return;
       if (error) { toast(errorText(error, "Could not save the playlist"), "error"); return; }
-      playlistWrites++;
+      // Another edit of this playlist answered while this one was out: which was committed
+      // last is not known from the order of the answers, so the queue is not called saved.
+      const alone = before === writesTo(source.id);
+      wrote(source.id);
       const now = get().source;
-      if (mine === replaced && now?.kind === "playlist" && now.id === source.id && sameQueue(get().queue, paths)) set({ modified: false });
+      if (alone && mine === replaced && now?.kind === "playlist" && now.id === source.id && sameQueue(get().queue, paths)) set({ modified: false });
       toast(`Saved "${source.name}"`);
       void get().loadPlaylists();
     },
@@ -650,7 +656,7 @@ export const useMusicStore = create<MusicState>((set, get) => {
       const { data, error } = await api.api.music.playlists({ id: String(id) }).tracks.post({ paths });
       if (then !== session) return null;
       if (error || !data) return errorText(error, "Could not add to the playlist");
-      playlistWrites++;
+      wrote(id);
       differsFrom(data);
       toast(`${paths.length === 1 ? "1 track" : `${paths.length} tracks`} added to "${data.name}"`);
       void get().loadPlaylists();
@@ -673,7 +679,7 @@ export const useMusicStore = create<MusicState>((set, get) => {
       const { data, error } = await api.api.music.playlists({ id: String(id) }).patch({ paths });
       if (then !== session) return null;
       if (error || !data) { toast(errorText(error, "Could not save the playlist"), "error"); return null; }
-      playlistWrites++;
+      wrote(id);
       differsFrom(data);
       void get().loadPlaylists();
       return data;

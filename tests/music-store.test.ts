@@ -504,3 +504,46 @@ test("a late answer from before a playlist edit does not clear the queue's diffe
   for (let i = 0; i < 5; i++) await new Promise(res => setTimeout(res, 0));
   expect(store().modified).toBe(true);
 });
+
+test("an edit to another playlist does not cancel the comparison for the one being played", async () => {
+  const detail = (id: number, paths: string[]) => Response.json({
+    id, name: `P${id}`, trackCount: paths.length, createdAt: "", updatedAt: "",
+    tracks: paths.map(path => ({ path, available: true })),
+  });
+  const shown = { id: 3, name: "P3", trackCount: 2, createdAt: "", updatedAt: "",
+    tracks: ["/m/a.mp3", "/m/b.mp3"].map(path => ({ path, available: true })) };
+  let release!: (r: Response) => void;
+  const late = new Promise<Response>(resolve => { release = resolve; });
+  const r = routes as Record<string, (body: unknown, url: URL) => Response | Promise<Response>>;
+  r["GET /api/music/playlists/3"] = () => late;
+  r["PATCH /api/music/playlists/4"] = body => detail(4, (body as { paths: string[] }).paths);
+  r["GET /api/music/playlists"] = () => Response.json({ playlists: [] });
+
+  store().openPlaylistTracks(shown, 0);
+  await store().setPlaylistTracks(4, ["/m/z.mp3"]); // another playlist, edited meanwhile
+  release(detail(3, ["/m/b.mp3", "/m/a.mp3"])); // the saved order differs from what plays
+  for (let i = 0; i < 5; i++) await new Promise(res => setTimeout(res, 0));
+  expect(store().modified).toBe(true);
+});
+
+test("a save acknowledged after a later edit of the same playlist does not clear the queue's mark", async () => {
+  const detail = (paths: string[]) => Response.json({
+    id: 3, name: "Mine", trackCount: paths.length, createdAt: "", updatedAt: "",
+    tracks: paths.map(path => ({ path, available: true })),
+  });
+  let release!: (r: Response) => void;
+  const slow = new Promise<Response>(resolve => { release = resolve; });
+  const r = routes as Record<string, (body: unknown, url: URL) => Response | Promise<Response>>;
+  r["PATCH /api/music/playlists/3"] = () => slow; // the save, acknowledged last
+  r["POST /api/music/playlists/3/tracks"] = () => detail(["/m/a.mp3", "/m/b.mp3", "/m/c.mp3"]);
+  r["GET /api/music/playlists"] = () => Response.json({ playlists: [] });
+
+  store().openFiles(["/m/a.mp3", "/m/b.mp3"]);
+  useMusicStore.setState({ source: { kind: "playlist", id: 3, name: "Mine" }, modified: true });
+  const saving = store().saveQueueToSource();
+  await store().addToPlaylist(3, ["/m/c.mp3"]); // committed after the save, reported before its reply
+  expect(store().modified).toBe(true);
+  release(detail(["/m/a.mp3", "/m/b.mp3"]));
+  await saving;
+  expect(store().modified).toBe(true);
+});
