@@ -141,6 +141,35 @@ test("a track that cannot play is marked and skipped while playing", async () =>
   expect(now()).toBe("/m/b.mp3");
 });
 
+test("a track that fails while it is playing is skipped; one that fails while paused is not", async () => {
+  routes["GET /api/files/download"] = () => Response.json({ error: "Not found" }, { status: 404 });
+  store().openFiles(["/m/gone.mp3", "/m/b.mp3"]);
+  store().onPlaying(true); // started: no autoplay is pending any more
+  await store().onError();
+  expect(now()).toBe("/m/b.mp3");
+
+  store().openFiles(["/m/gone.mp3", "/m/b.mp3"]);
+  store().onPlaying(true);
+  store().pause();
+  store().onPlaying(false);
+  calls = [];
+  await store().onError();
+  expect(store().queue.tracks[0]!.unavailable).toBe(true);
+  expect(now()).toBe("/m/gone.mp3");
+  expect(calls).toEqual([]);
+});
+
+test("pausing while a failed track is being checked keeps it paused", async () => {
+  routes["GET /api/files/download"] = () => Response.json({ error: "Not found" }, { status: 404 });
+  store().openFiles(["/m/gone.mp3", "/m/b.mp3"]);
+  const failing = store().onError();
+  store().pause();
+  await failing;
+  expect(store().queue.tracks[0]!.unavailable).toBe(true);
+  expect(now()).toBe("/m/gone.mp3");
+  expect(calls.some(c => c.startsWith("load /m/b.mp3"))).toBe(false);
+});
+
 test("an ended session or a lost connection pauses, marking nothing", async () => {
   routes["GET /api/files/download"] = () => Response.json({ error: "Unauthorized" }, { status: 401 });
   store().openFiles(["/m/a.mp3", "/m/b.mp3"]);
@@ -252,4 +281,41 @@ test("clearing the queue stops playback and forgets the temporary playlist", () 
   expect(paths()).toEqual([]);
   expect(store().source).toBeNull();
   expect(calls.at(-1)).toBe("stop");
+});
+
+test("a save does not mark the queue saved if it changed while the request was out", async () => {
+  routes["POST /api/music/playlists"] = body =>
+    Response.json({ id: 7, name: (body as { name: string }).name, trackCount: 1, createdAt: "", updatedAt: "", tracks: [] }, { status: 201 });
+  routes["GET /api/music/playlists"] = () => Response.json({ playlists: [] });
+  store().openFiles(["/m/a.mp3"]);
+  const saving = store().saveQueueAs("Mix");
+  store().addToQueue(["/m/b.mp3"]);
+  await saving;
+  expect(requests.find(r => r.method === "POST")?.body).toEqual({ name: "Mix", paths: ["/m/a.mp3"] });
+  expect(paths()).toEqual(["/m/a.mp3", "/m/b.mp3"]);
+  expect(store().source?.kind).toBe("temp");
+
+  // Saving back to a playlist: the same, the edit stays unsaved.
+  routes["PATCH /api/music/playlists/9"] = body => Response.json({ id: 9, name: "Old", trackCount: 1, createdAt: "", updatedAt: "", tracks: [], ...(body as object) });
+  useMusicStore.setState({ source: { kind: "playlist", id: 9, name: "Old" }, modified: true });
+  const back = store().saveQueueToSource();
+  store().addToQueue(["/m/c.mp3"]);
+  await back;
+  expect(store().modified).toBe(true);
+});
+
+test("answers that arrive after signing out are not applied to the next user", async () => {
+  routes["GET /api/music/playlists"] = () => Response.json({ playlists: [{ id: 1, name: "Alice's", trackCount: 1, createdAt: "", updatedAt: "" }] });
+  routes["GET /api/music/playlists/3"] = () => Response.json({
+    id: 3, name: "Alice's", trackCount: 1, createdAt: "", updatedAt: "", tracks: [{ path: "/m/a.mp3", available: true }],
+  });
+  store().restore("alice");
+  const loading = store().loadPlaylists();
+  const opening = store().openPlaylist(3);
+  store().reset();
+  store().restore("bob");
+  await Promise.all([loading, opening]);
+  expect(store().playlists).toEqual([]);
+  expect(paths()).toEqual([]);
+  expect(store().source).toBeNull();
 });

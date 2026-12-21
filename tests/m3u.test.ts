@@ -25,6 +25,17 @@ describe("parseM3u", () => {
     ]);
   });
 
+  test("a file: URI for another host or a Windows drive names no file here", () => {
+    const text = [
+      "file://nas/share/a.mp3",
+      "file:///C:/Music/b.mp3",
+      "file:///d:/c.mp3",
+      "file://localhost/abs/d.mp3",
+      "file:///abs/e.mp3",
+    ].join("\n");
+    expect(parseM3u(text, "/p.m3u").map(e => e.path)).toEqual(["/abs/d.mp3", "/abs/e.mp3"]);
+  });
+
   test("a title is not carried past the entry it precedes", () => {
     expect(parseM3u("#EXTINF:1,T\n#EXTGRP:x\none.mp3\ntwo.mp3", "/p.m3u")).toEqual([
       { path: "/one.mp3", title: "T" },

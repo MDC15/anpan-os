@@ -38,7 +38,12 @@ function fromUri(line: string): string | null | undefined {
   if (!scheme || scheme.length === 1) return undefined;
   if (scheme.toLowerCase() !== "file") return null;
   try {
-    return decodeURIComponent(new URL(line).pathname);
+    const url = new URL(line);
+    // file://nas/share/x.mp3 names a file on another machine, not /share/x.mp3 here.
+    if (url.hostname !== "" && url.hostname.toLowerCase() !== "localhost") return null;
+    const path = decodeURIComponent(url.pathname);
+    // file:///C:/Music/x.mp3 has a drive in it, as a bare "C:\\…" entry does.
+    return /^\/[a-z]:\//i.test(path) ? null : path;
   } catch {
     return null;
   }

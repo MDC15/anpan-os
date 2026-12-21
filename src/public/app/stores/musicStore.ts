@@ -151,8 +151,19 @@ function errorText(error: { value: unknown; status: number } | null, fallback: s
 const toast = (message: string, type: "success" | "error" | "info" = "success") =>
   useToastStore.getState().push(message, type);
 
+/** Whether the queue still holds exactly `paths`, in order. */
+const sameQueue = (queue: Queue, paths: readonly string[]): boolean =>
+  queue.tracks.length === paths.length && queue.tracks.every((t, i) => t.path === paths[i]);
+
 /** Set when a track was loaded to play, until it does: an error then moves on to the next. */
 let autoplayPending = false;
+/** Counts pauses, so a check that began before one can tell that playback was since stopped. */
+let pauses = 0;
+/**
+ * Counts sign-outs and owner changes. A request made for one user must not leave its answer
+ * in the next one's player, so each captures this first and drops its result if it moved.
+ */
+let session = 0;
 
 export interface MusicState {
   queue:    Queue;
@@ -301,7 +312,9 @@ export const useMusicStore = create<MusicState>((set, get) => {
     },
 
     openM3u: async (path) => {
+      const then = session;
       const { data, error } = await api.api.music.m3u.get({ query: { path } });
+      if (then !== session) return false;
       if (error || !data) { toast(errorText(error, "Could not read the playlist file"), "error"); return false; }
       if (data.tracks.length === 0) { toast(`${fileName(path)} lists no local tracks`, "info"); return false; }
       const tracks: QueueTrack[] = data.tracks.map(t => ({
@@ -313,7 +326,9 @@ export const useMusicStore = create<MusicState>((set, get) => {
     },
 
     playFolder: async (path) => {
+      const then = session;
       const { data, error } = await api.api.files.list.get({ query: { path } });
+      if (then !== session) return false;
       if (error || !Array.isArray(data)) { toast(errorText(error, "Could not list the folder"), "error"); return false; }
       const files = (data as { name: string; path: string; isDir: boolean }[])
         .filter(e => !e.isDir && !e.name.startsWith(".") && isPlayableAudio(e.name))
@@ -324,8 +339,9 @@ export const useMusicStore = create<MusicState>((set, get) => {
     },
 
     openPlaylist: async (id, startAt = 0) => {
+      const then = session;
       const p = await get().fetchPlaylist(id);
-      if (!p) return;
+      if (!p || then !== session) return;
       if (p.tracks.length === 0) { toast(`"${p.name}" is empty`, "info"); return; }
       const tracks: QueueTrack[] = p.tracks.map(t => ({
         path: t.path, title: null, ...(t.available ? {} : { unavailable: true }),
@@ -372,6 +388,7 @@ export const useMusicStore = create<MusicState>((set, get) => {
       engine?.play();
     },
     pause: () => {
+      pauses++;
       autoplayPending = false;
       engine?.pause();
     },
@@ -457,7 +474,10 @@ export const useMusicStore = create<MusicState>((set, get) => {
     onError: async () => {
       const failed = currentTrack(get().queue);
       if (!failed) return;
-      const wanted = autoplayPending;
+      // Wanted if playback was about to start or was going on; a pause during the check
+      // below withdraws it, and a failure while paused never had it.
+      const wanted = autoplayPending || get().playing;
+      const pausedAt = pauses;
       let status: number;
       try {
         const res = await fetch(streamUrl(failed.path), { headers: { range: "bytes=0-0" } });
@@ -476,7 +496,7 @@ export const useMusicStore = create<MusicState>((set, get) => {
       }
       const { queue, repeat } = get();
       const index = currentIndex(queue);
-      autoplayPending = wanted;
+      autoplayPending = wanted && pausedAt === pauses;
       const marked = markUnavailable(queue, index);
       set({ queue: marked, playing: false });
       if (!autoplayPending) return;
@@ -488,23 +508,31 @@ export const useMusicStore = create<MusicState>((set, get) => {
     },
 
     loadPlaylists: async () => {
+      const then = session;
       set(s => ({ playlistsState: s.playlistsState === "loaded" ? "loaded" : "loading" }));
       const { data, error } = await api.api.music.playlists.get();
+      if (then !== session) return;
       if (error || !data) { set({ playlistsState: "error" }); return; }
       set({ playlists: data.playlists, playlistsState: "loaded" });
     },
 
     fetchPlaylist: async (id) => {
+      const then = session;
       const { data, error } = await api.api.music.playlists({ id: String(id) }).get();
+      if (then !== session) return null;
       if (error || !data) { toast(errorText(error, "Could not open the playlist"), "error"); return null; }
       return data;
     },
 
     saveQueueAs: async (name) => {
+      const then = session;
       const paths = get().queue.tracks.map(t => t.path);
       const { data, error } = await api.api.music.playlists.post({ name, paths });
+      if (then !== session) return null;
       if (error || !data) return errorText(error, "Could not save the playlist");
-      set({ source: { kind: "playlist", id: data.id, name: data.name }, modified: false });
+      // Only a queue still as it was sent is the saved playlist; one edited meanwhile stays
+      // unsaved, so a later Save writes what is in it now.
+      if (sameQueue(get().queue, paths)) set({ source: { kind: "playlist", id: data.id, name: data.name }, modified: false });
       toast(`Saved as "${data.name}"`);
       void get().loadPlaylists();
       return null;
@@ -513,16 +541,20 @@ export const useMusicStore = create<MusicState>((set, get) => {
     saveQueueToSource: async () => {
       const source = get().source;
       if (source?.kind !== "playlist") return;
+      const then = session;
       const paths = get().queue.tracks.map(t => t.path);
       const { error } = await api.api.music.playlists({ id: String(source.id) }).patch({ paths });
+      if (then !== session) return;
       if (error) { toast(errorText(error, "Could not save the playlist"), "error"); return; }
-      set({ modified: false });
+      if (sameQueue(get().queue, paths)) set({ modified: false });
       toast(`Saved "${source.name}"`);
       void get().loadPlaylists();
     },
 
     createPlaylist: async (name, paths) => {
+      const then = session;
       const { data, error } = await api.api.music.playlists.post({ name, paths });
+      if (then !== session) return null;
       if (error || !data) return errorText(error, "Could not create the playlist");
       toast(`Created "${data.name}"`);
       void get().loadPlaylists();
@@ -530,7 +562,9 @@ export const useMusicStore = create<MusicState>((set, get) => {
     },
 
     addToPlaylist: async (id, paths) => {
+      const then = session;
       const { data, error } = await api.api.music.playlists({ id: String(id) }).tracks.post({ paths });
+      if (then !== session) return null;
       if (error || !data) return errorText(error, "Could not add to the playlist");
       toast(`${paths.length === 1 ? "1 track" : `${paths.length} tracks`} added to "${data.name}"`);
       void get().loadPlaylists();
@@ -538,7 +572,9 @@ export const useMusicStore = create<MusicState>((set, get) => {
     },
 
     renamePlaylist: async (id, name) => {
+      const then = session;
       const { data, error } = await api.api.music.playlists({ id: String(id) }).patch({ name });
+      if (then !== session) return null;
       if (error || !data) return errorText(error, "Could not rename the playlist");
       const source = get().source;
       if (source?.kind === "playlist" && source.id === id) set({ source: { ...source, name: data.name } });
@@ -547,14 +583,18 @@ export const useMusicStore = create<MusicState>((set, get) => {
     },
 
     setPlaylistTracks: async (id, paths) => {
+      const then = session;
       const { data, error } = await api.api.music.playlists({ id: String(id) }).patch({ paths });
+      if (then !== session) return null;
       if (error || !data) { toast(errorText(error, "Could not save the playlist"), "error"); return null; }
       void get().loadPlaylists();
       return data;
     },
 
     deletePlaylist: async (id) => {
+      const then = session;
       const { error } = await api.api.music.playlists({ id: String(id) }).delete();
+      if (then !== session) return false;
       if (error) { toast(errorText(error, "Could not delete the playlist"), "error"); return false; }
       const source = get().source;
       // The queue plays on, now unsaved.
@@ -566,8 +606,9 @@ export const useMusicStore = create<MusicState>((set, get) => {
     loadMeta: async (path) => {
       if (path in get().meta) return;
       set(s => ({ meta: { ...s.meta, [path]: null } }));
+      const then = session;
       const { data, error } = await api.api.files["audio-meta"].get({ query: { path } });
-      if (error || !data) return;
+      if (then !== session || error || !data) return;
       set(s => ({ meta: { ...s.meta, [path]: data as AudioMeta } }));
     },
 
@@ -578,6 +619,7 @@ export const useMusicStore = create<MusicState>((set, get) => {
 
     restore: (owner) => {
       if (get().owner === owner) return;
+      session++;
       const saved = parseSaved(storage()?.getItem(STORAGE_PREFIX + owner) ?? null);
       set({ owner });
       if (!saved) return;
@@ -600,6 +642,7 @@ export const useMusicStore = create<MusicState>((set, get) => {
     },
 
     reset: () => {
+      session++;
       autoplayPending = false;
       engine?.stop();
       set({

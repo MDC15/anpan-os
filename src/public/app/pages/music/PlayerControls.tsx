@@ -100,6 +100,8 @@ export function SeekBar({ compact = false }: { compact?: boolean }) {
         aria-valuetext={`${formatTime(shown)} of ${formatTime(max)}`}
         onPointerDown={() => setDragging(true)}
         onPointerUp={e => { setDragging(false); commit(Number((e.target as HTMLInputElement).value)); }}
+        // A cancelled drag (a touch taken over by a scroll, say) seeks nowhere and lets go.
+        onPointerCancel={() => { setDragging(false); setScrub(null); }}
         onChange={e => {
           const v = Number(e.target.value);
           if (dragging) setScrub(v);
