@@ -133,7 +133,10 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
     } else if (path === "/ports") {
       setPortsOpen(true);
     } else if (path === "/music") {
-      // Not a page: the player opens over this one, which stays where it is.
+      // Not a page: the player opens over this one, which stays where it is. The menu item
+      // is removed with the menu, so the Menu button, which stays, takes focus first and is
+      // where it returns when the player is put away (as askPower does).
+      btnRef.current?.focus();
       useMusicStore.getState().openPanel();
     } else {
       onNavigate(path);

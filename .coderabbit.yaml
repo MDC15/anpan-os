@@ -35,8 +35,12 @@ reviews:
         - Music Player: the browser keeps the queue under the username, so a new account that
           reuses a name on the same browser profile sees the old one's queue. Server-side data
           is not affected, and the account reset is run by the person who owns that browser.
-        - A migration that an older binary cannot open: every schema change does that, and a
-          rollback restores the database from the backup taken before the update.
+        - A migration that an older binary cannot open: every schema change does that. The
+          installer's rollback replaces the binary only and warns that the database is not
+          downgraded; restoring a database from a backup is a separate, manual step.
+        - Music Player: a queue kept in the browser across a restore of the database from an
+          older backup may name a playlist id that now belongs to another playlist of the same
+          account; reopening the playlist or saving the queue as a new one is the remedy.
         - Music Player: Save writes the queue over its playlist on purpose; after the playlist
           is changed elsewhere (Files) the queue shows as differing so Save is offered, and
           what Save does is the user's choice.

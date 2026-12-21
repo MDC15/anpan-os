@@ -173,6 +173,8 @@ let session = 0;
  * m3u) or a save that is out when another open starts must not act on what came after it.
  */
 let openings = 0;
+/** The newest tag read begun for each file; an older one that answers later is dropped. */
+const metaReads = new Map<string, number>();
 /** Counts the times the queue was actually replaced, which a request that came to nothing does not. */
 let replaced = 0;
 
@@ -219,6 +221,11 @@ export interface MusicState {
   playFolder:  (path: string) => Promise<boolean>;
   /** Play a saved playlist from `start`. */
   openPlaylist: (id: number, start?: number) => Promise<void>;
+  /**
+   * Play `playlist` as it is shown, from `start`, without reading it again: a position the
+   * user clicked belongs to the list they saw, which another tab may have reordered since.
+   */
+  openPlaylistTracks: (playlist: PlaylistDetail, start?: number) => void;
   playNext:    (paths: string[]) => void;
   addToQueue:  (paths: string[]) => void;
 
@@ -391,6 +398,11 @@ export const useMusicStore = create<MusicState>((set, get) => {
       const mine = ++openings;
       const p = await get().fetchPlaylist(id);
       if (!p || then !== session || mine !== openings) return;
+      get().openPlaylistTracks(p, startAt);
+    },
+
+    openPlaylistTracks: (p, startAt = 0) => {
+      openings++;
       if (p.tracks.length === 0) { toast(`"${p.name}" is empty`, "info"); return; }
       const tracks: QueueTrack[] = p.tracks.map(t => ({
         path: t.path, title: null, ...(t.available ? {} : { unavailable: true }),
@@ -664,8 +676,10 @@ export const useMusicStore = create<MusicState>((set, get) => {
       if (path in get().meta) return;
       set(s => ({ meta: { ...s.meta, [path]: null } }));
       const then = session;
+      const mine = (metaReads.get(path) ?? 0) + 1;
+      metaReads.set(path, mine);
       const { data, error } = await api.api.files["audio-meta"].get({ query: { path } });
-      if (then !== session || error || !data) return;
+      if (then !== session || mine !== metaReads.get(path) || error || !data) return;
       set(s => ({ meta: { ...s.meta, [path]: data as AudioMeta } }));
     },
 

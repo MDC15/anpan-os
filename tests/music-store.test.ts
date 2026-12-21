@@ -428,3 +428,31 @@ test("after a tag edit the track's tags are read again and its cover gets a new 
   expect(store().meta["/m/a.mp3"]?.title).toBe("New");
   expect(artUrl("/m/a.mp3", store().artVersions["/m/a.mp3"])).not.toBe(before);
 });
+
+test("a tag read that was out before a refresh does not bring back the old tags", async () => {
+  let release!: (r: Response) => void;
+  const slowOld = new Promise<Response>(resolve => { release = resolve; });
+  let calls = 0;
+  (routes as Record<string, (body: unknown, url: URL) => Response | Promise<Response>>)["GET /api/files/audio-meta"] = () =>
+    ++calls === 1 ? slowOld : Response.json({ title: "New", artist: null, album: null, hasArt: false });
+  store().openFiles(["/m/a.mp3"]); // the first read, still out
+  await store().refreshMeta("/m/a.mp3"); // the second, answered at once
+  expect(store().meta["/m/a.mp3"]?.title).toBe("New");
+  release(Response.json({ title: "Old", artist: null, album: null, hasArt: false }));
+  await new Promise(r => setTimeout(r, 0));
+  expect(store().meta["/m/a.mp3"]?.title).toBe("New");
+});
+
+test("a playlist track clicked in the editor plays from the list that was shown, not a fresh one", async () => {
+  const shown = {
+    id: 3, name: "Mine", trackCount: 3, createdAt: "", updatedAt: "",
+    tracks: ["/m/a.mp3", "/m/b.mp3", "/m/c.mp3"].map(path => ({ path, available: true })),
+  };
+  // The server's list has been reordered since; it must not be asked.
+  routes["GET /api/music/playlists/3"] = () => Response.json({ ...shown, tracks: [...shown.tracks].reverse() });
+  store().openPlaylistTracks(shown, 1);
+  expect(requests).toEqual([]);
+  expect(now()).toBe("/m/b.mp3");
+  expect(store().source).toEqual({ kind: "playlist", id: 3, name: "Mine" });
+  expect(paths()).toEqual(["/m/a.mp3", "/m/b.mp3", "/m/c.mp3"]);
+});

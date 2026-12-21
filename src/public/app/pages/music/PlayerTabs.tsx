@@ -247,7 +247,7 @@ function PlaylistTracks({ id, playlistId, updatedAt }: { id: string; playlistId:
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
-  const { fetchPlaylist, setPlaylistTracks, openPlaylist } = useMusicStore.getState();
+  const { fetchPlaylist, setPlaylistTracks, openPlaylistTracks } = useMusicStore.getState();
   /**
    * Shared by the reads and the edits of this list: whichever started last owns it. A read
    * that began before an edit would otherwise bring back the tracks the edit removed, and
@@ -306,7 +306,7 @@ function PlaylistTracks({ id, playlistId, updatedAt }: { id: string; playlistId:
         const label = fileName(t.path).replace(/\.[^.]+$/, "");
         return (
           <li key={`${i}-${t.path}`} className="flex items-center gap-1 rounded-md hover:bg-gray-800/60">
-            <button type="button" onClick={() => void openPlaylist(playlistId, i)} disabled={!t.available}
+            <button type="button" onClick={() => openPlaylistTracks(detail, i)} disabled={!t.available}
               title={t.path} aria-label={`Play ${label}${t.available ? "" : " (unavailable)"}`}
               className="flex-1 min-w-0 flex items-center gap-2 py-1 pl-2 text-left rounded focus-visible:outline-2 focus-visible:outline-amber-500 disabled:cursor-not-allowed">
               <span className="w-5 text-right text-[11px] tabular-nums text-gray-600 shrink-0" aria-hidden="true">{i + 1}</span>

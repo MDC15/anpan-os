@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import { ChevronDown } from "lucide-react";
 import { anyDialogOpen } from "../../components/Dialog";
 import { useMusicStore } from "../../stores/musicStore";
@@ -17,6 +17,18 @@ const TABS: { id: PlayerTab; label: string }[] = [
 /** Below Tailwind's `sm`: the player is a sheet over the page rather than a card beside it. */
 const NARROW = "(max-width: 639.98px)";
 const isNarrow = () => window.matchMedia(NARROW).matches;
+
+function subscribeNarrow(callback: () => void) {
+  const query = window.matchMedia(NARROW);
+  query.addEventListener("change", callback);
+  return () => query.removeEventListener("change", callback);
+}
+/** Whether the player is a sheet (a phone) rather than a card beside the page. */
+function useNarrow(): boolean {
+  return useSyncExternalStore(subscribeNarrow, isNarrow, () => false);
+}
+
+const TABBABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 // ── The phone's back button ─────────────────────────────────────────────────
 //
@@ -64,12 +76,17 @@ export function PlayerPanel({ onShowInFiles }: { onShowInFiles: (path: string) =
   const tabRefs = useRef<Partial<Record<PlayerTab, HTMLButtonElement | null>>>({});
   /** What had focus when the panel opened, to give it back when it closes. */
   const opener = useRef<HTMLElement | null>(null);
+  const panelRef = useRef<HTMLElement>(null);
+  const narrow = useNarrow();
 
   // Opening: the history entry on a phone, and focus to the tab shown. Closing: the entry
   // away again, and focus back where it was, unless the user has moved it elsewhere.
   useEffect(() => {
     if (open) {
-      opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      // Not the body: opened from the bar, its button is removed as the panel mounts and focus
+      // has already fallen to the body, which is no place to give it back to.
+      const active = document.activeElement;
+      opener.current = active instanceof HTMLElement && active !== document.body ? active : null;
       sheetOpened();
       tabRefs.current[useMusicStore.getState().panelTab]?.focus();
       return;
@@ -118,9 +135,21 @@ export function PlayerPanel({ onShowInFiles }: { onShowInFiles: (path: string) =
   };
   // Escape from inside puts it away; a dialog opened from it takes the key first.
   const onKey = (e: React.KeyboardEvent) => {
-    if (e.key !== "Escape" || e.defaultPrevented || anyDialogOpen()) return;
-    e.preventDefault();
-    closePanel();
+    if (e.defaultPrevented || anyDialogOpen()) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closePanel();
+      return;
+    }
+    // A sheet covers the page, which must not be reachable behind it: Tab turns round at its
+    // ends. The card beside the page leaves Tab alone.
+    if (e.key !== "Tab" || !narrow || !panelRef.current) return;
+    const tabbable = [...panelRef.current.querySelectorAll<HTMLElement>(TABBABLE)].filter(el => el.getClientRects().length > 0);
+    const first = tabbable[0], last = tabbable[tabbable.length - 1];
+    if (!first || !last) return;
+    const active = document.activeElement;
+    if (e.shiftKey && (active === first || active === panelRef.current)) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && active === last) { e.preventDefault(); first.focus(); }
   };
 
   return (
@@ -130,7 +159,11 @@ export function PlayerPanel({ onShowInFiles }: { onShowInFiles: (path: string) =
       <div className="sm:hidden fixed inset-0 z-40 bg-black/50" aria-hidden="true" onClick={closePanel} />
       <section
         id={PLAYER_PANEL_ID}
+        ref={panelRef}
         aria-label="Music Player"
+        // A sheet is a modal dialog to a screen reader; the card beside the page is not.
+        role={narrow ? "dialog" : undefined}
+        aria-modal={narrow ? true : undefined}
         onKeyDown={onKey}
         className={[
           "fixed z-40 flex flex-col bg-gray-900 border border-gray-800 shadow-2xl overflow-hidden",
