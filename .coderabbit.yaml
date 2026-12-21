@@ -1,0 +1,31 @@
+# yaml-language-server: $schema=https://www.coderabbit.ai/integrations/schema.v2.json
+reviews:
+  # "chill" is the default, kept explicit here. Use "quiet" for only the most important findings.
+  profile: chill
+  auto_review:
+    # No automatic re-review on each push. Ask with "@coderabbitai review".
+    auto_incremental_review: false
+  path_instructions:
+    # What matters for this project, so reviews spend less on unlikely cases.
+    - path: "**/*"
+      instructions: |
+        anpan-os is a self-hosted home server OS run by one person or a few trusted admins.
+        Report security, permission and data-loss problems in full.
+        Leave out races that need two admins changing the same item within moments,
+        unless they lose data or cross a permission boundary.
+        Also leave out, as decided in earlier reviews:
+        - Path checks that can be raced: a file or symlink swapped for another inside the files
+          root between the guardPath check and the open. That needs another process with write
+          access to the folder, which is outside what this project defends against.
+        - A file replaced by another writer between two requests of one action, such as tags and
+          then artwork saved as two calls, asking for revision or ETag checks.
+        - Embedded pictures beyond the first: node-id3 0.2.9 reads and writes one picture per
+          file, so a back cover is lost on any tag save. A known limit of the library.
+        - Crash-atomicity of ID3 rewrites. The tag is built on a copy, then written into the
+          original in place, so the file stays the same file (ACLs, extended attributes, hard
+          links, owner and mode untouched). A crash during that last write is not covered;
+          that is the price of not renaming a new file over the old one. For the same reason a
+          full copy left behind by a crash carries no record of its target.
+        - A download already streaming while its tags are saved: the same file is rewritten
+          under the reader, which may get a short file and fetch it again. Documented in the
+          helper; a snapshot per download is not worth a rare overlap.

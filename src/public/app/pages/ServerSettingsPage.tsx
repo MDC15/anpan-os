@@ -80,7 +80,7 @@ export function ServerSettingsPage({ onNavigate }: { onNavigate: (path: string) 
                       aria-current={active ? "page" : undefined}
                       className={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm whitespace-nowrap transition-colors ${TARGET} ${
                         active
-                          ? "bg-gray-800 text-white font-medium shadow-[inset_0_-2px_0_var(--color-amber-400)] md:shadow-[inset_3px_0_0_var(--color-amber-400)]"
+                          ? "bg-gray-800 text-white font-medium shadow-[inset_0_-2px_0_var(--ink-amber-400)] md:shadow-[inset_3px_0_0_var(--ink-amber-400)]"
                           : "text-gray-400 hover:text-white hover:bg-gray-800/60"
                       }`}
                     >

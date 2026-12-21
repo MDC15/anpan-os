@@ -185,7 +185,8 @@ export function TerminalPage({ onNavigate }: { onNavigate: (path: string) => voi
         )}
 
         {/* The padding is outside the element xterm measures, or the last row would be cut off. */}
-        <div className="flex-1 min-h-0 p-2">
+        {/* Dark in both themes: programs in a terminal pick their colors for a dark screen. */}
+        <div data-theme="dark" className="flex-1 min-h-0 p-2 bg-gray-950">
           <div ref={hostRef} className="h-full overflow-hidden [font-variant-ligatures:none]" />
         </div>
       </main>

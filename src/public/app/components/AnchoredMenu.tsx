@@ -49,10 +49,14 @@ export function AnchoredMenu({ anchor, onClose, label, className = "", children 
     };
   }, [anchor]);
 
-  // Focus the first action once the menu is visible: a hidden element cannot take focus.
+  // Focus the first action, or the checked one of a set of choices, once the menu is
+  // visible: a hidden element cannot take focus.
   const placed = pos !== null;
   useEffect(() => {
-    if (placed) menuRef.current?.querySelector<HTMLElement>(ACTION)?.focus({ preventScroll: true });
+    if (!placed) return;
+    const menu = menuRef.current;
+    (menu?.querySelector<HTMLElement>('[aria-checked="true"]') ?? menu?.querySelector<HTMLElement>(ACTION))
+      ?.focus({ preventScroll: true });
   }, [placed]);
 
   // Hand focus back to the trigger — unless something else took it, such as the dialog an

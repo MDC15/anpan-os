@@ -1,4 +1,4 @@
-import React, { useState, useRef } from "react";
+import React, { useEffect, useState, useRef } from "react";
 import { Dialog } from "../../components/Dialog";
 import { useFileStore } from "../../stores/fileStore";
 import type { SambaShare } from "./types";
@@ -21,14 +21,15 @@ function EditShareDialogInner({ share, onClose }: Omit<Props, "open">) {
   const [busy,     setBusy]     = useState(false);
   const isSubmittingRef = useRef(false);
 
+  // An error from something done earlier is not this form's.
+  useEffect(() => { setSambaError(""); }, [setSambaError]);
+
   async function handleSubmit() {
     if (isSubmittingRef.current) return;
     isSubmittingRef.current = true;
     setBusy(true);
-    setSambaError("");
     try {
-      await editShare(share.name, { comment, readOnly, guestOk });
-      if (!useFileStore.getState().sambaError) onClose();
+      if (await editShare(share.name, { comment, readOnly, guestOk })) onClose();
     } finally {
       setBusy(false);
       isSubmittingRef.current = false;

@@ -134,7 +134,7 @@ function RepoRow({ repo, refreshing, deleting, onToggle, onRefresh, onDelete }: 
         aria-checked={repo.enabled}
         aria-label={repo.enabled ? "Disable repository" : "Enable repository"}
         className={`w-9 h-5 rounded-full transition-colors shrink-0 relative ${
-          repo.enabled ? "bg-blue-600" : "bg-gray-700"
+          repo.enabled ? "bg-blue-600" : "bg-switch-off"
         }`}
       >
         <span

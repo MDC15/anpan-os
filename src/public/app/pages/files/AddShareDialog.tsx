@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Dialog } from "../../components/Dialog";
 import { useFileStore } from "../../stores/fileStore";
 
@@ -12,7 +12,7 @@ interface Props {
 function AddShareDialogInner({
   onClose, initialName = "", initialPath = "",
 }: Omit<Props, "open"> & { initialName: string; initialPath: string }) {
-  const { addShare, setNewShare, setSambaError, sambaError, loadShares, sambaBackend } = useFileStore();
+  const { addShare, setSambaError, sambaError, sambaBackend } = useFileStore();
 
   const [name,            setName]           = useState(initialName);
   const [path,            setPath]           = useState(initialPath);
@@ -23,6 +23,9 @@ function AddShareDialogInner({
   const [readOnly,        setReadOnly]       = useState(false);
   const [guestOk,         setGuestOk]        = useState(true);
   const [busy,            setBusy]           = useState(false);
+
+  // An error from something done earlier is not this form's.
+  useEffect(() => { setSambaError(""); }, [setSambaError]);
 
   const nameValid = !name || /^[a-zA-Z0-9_-]+$/.test(name);
 
@@ -35,15 +38,9 @@ function AddShareDialogInner({
   async function handleSubmit() {
     if (!canSubmit) return;
     setBusy(true);
-    setSambaError("");
-    setNewShare({ name, path, comment, readOnly, guestOk });
     try {
-      await addShare();
-      // addShare() catches its own errors and sets sambaError; close only on success
-      if (!useFileStore.getState().sambaError) {
-        await loadShares();
-        onClose();
-      }
+      // A refusal is left in sambaError, and the form stays open with what was typed.
+      if (await addShare({ name, path, comment, readOnly, guestOk })) onClose();
     } finally {
       setBusy(false);
     }

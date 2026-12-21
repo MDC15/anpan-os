@@ -19,6 +19,16 @@ function labelFor(name: string): string {
   }
 }
 
+/**
+ * The pgrep arguments that find the process called `name`.
+ *
+ * `-x` compares against the process name, which macOS cuts short at 16 characters, so a
+ * longer name (Homebrew's "samba-dot-org-smbd") is matched on the command line instead.
+ */
+export function pgrepArgs(name: string): string[] {
+  return name.length > 15 ? ["-f", `(^|/)${name}( |$)`] : ["-x", name];
+}
+
 export class LaunchdServiceProvider implements ServiceProvider {
   readonly id    = "launchd" as const;
   readonly label = "launchd";
@@ -39,7 +49,7 @@ export class LaunchdServiceProvider implements ServiceProvider {
   async state(name: string): Promise<ServiceState> {
     const label = labelFor(name);
     const [running, loaded] = await Promise.all([
-      Bun.$`pgrep -x ${name}`.quiet().nothrow(),
+      Bun.$`pgrep ${pgrepArgs(name)}`.quiet().nothrow(),
       Bun.$`launchctl print system/${label}`.quiet().nothrow(),
     ]);
 

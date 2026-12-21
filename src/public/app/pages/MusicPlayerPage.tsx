@@ -43,7 +43,7 @@ export function MusicPlayerPage({ onNavigate }: { onNavigate: (path: string) => 
   };
 
   return (
-    <div className="flex flex-col h-app bg-gray-950 text-white overflow-hidden [color-scheme:dark]">
+    <div className="flex flex-col h-app bg-gray-950 text-white overflow-hidden">
       <TopBar version={version} onNavigate={onNavigate} currentPath={path} showUpdates={false} />
       <main className="flex-1 min-h-0 overflow-y-auto px-4 py-6 sm:px-6">
         <h1 className="sr-only">Music Player</h1>
