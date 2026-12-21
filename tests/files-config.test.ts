@@ -183,3 +183,14 @@ test("a stored bookmark with an empty path can be renamed and removed, not added
   expect(await stored()).toEqual([]);
 });
 
+
+test("GET /api/files/home names the root, so the address bar can tell which folders open", async () => {
+  const spy = spyOn(config, "filesRoot", "get").mockReturnValue(`${root}/`);
+  restoreRoot = () => spy.mockRestore();
+  const files = createTestClient().api.files as unknown as {
+    home: { get: (o: unknown) => Promise<{ data: { path: string; root: string } | null }> };
+  };
+  const { data } = await files.home.get({ headers: { cookie } });
+  // Resolved, so the trailing slash in the config does not reach the client.
+  expect(data?.root).toBe(root);
+});

@@ -726,13 +726,15 @@ export function filesPlugin(jwtSecret: string) {
       detail: { summary: "Extract a zip, tar or tar.gz archive (starts a job)" },
     })
 
-    // GET /api/files/home — return homedir if within filesRoot, else filesRoot
+    // GET /api/files/home — return homedir if within filesRoot, else filesRoot. The root
+    // comes along so the address bar can tell which of its folders the user may open.
     .get("/home", () => {
+      const root = resolve(config.filesRoot);
       try {
         const guarded = guardPath(homedir());
-        return { path: guarded };
+        return { path: guarded, root };
       } catch {
-        return { path: config.filesRoot };
+        return { path: config.filesRoot, root };
       }
     })
 

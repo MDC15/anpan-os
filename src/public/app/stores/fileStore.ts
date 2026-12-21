@@ -183,7 +183,6 @@ export interface NewShare {
 interface FileState {
   // ── Navigation ────────────────────────────────────────────────────────────
   currentPath:  string;
-  addressValue: string;
   entries:      FileEntry[];
   loadingDir:   boolean;
   navError:     string;
@@ -191,6 +190,8 @@ interface FileState {
   homePath:     string;
   /** Whether `homePath` has been read; until then it is only the "/" it starts as. */
   homeLoaded:   boolean;
+  /** The file manager's root (config files.root): folders above it cannot be opened. */
+  filesRoot:    string;
   loadHomePath: () => Promise<void>;
 
   // ── Preview ───────────────────────────────────────────────────────────────
@@ -359,7 +360,6 @@ interface FileState {
   setFilterQuery: (v: string) => void;
 
   // Setters
-  setAddressValue:      (v: string) => void;
   setNavError:          (v: string) => void;
   setDrawerEntry:       (e: FileEntry | null) => void;
   setFileContent:       (v: string) => void;
@@ -479,20 +479,20 @@ function settleArchiveJobs(jobs: ReturnType<typeof useJobsStore.getState>["jobs"
 
 export const useFileStore = create<FileState>((set, get) => ({
   currentPath:  "/",
-  addressValue: "/",
   entries:      [],
   loadingDir:   false,
   navError:     "",
   navHistory:   { stack: [], idx: -1 },
   homePath:     "/",
   homeLoaded:   false,
+  filesRoot:    "/",
 
   loadHomePath: () => {
     homeRequest ??= (async () => {
       try {
         const { data } = await api.api.files.home.get();
-        const path = (data as { path?: string } | null)?.path;
-        if (path) set({ homePath: path, homeLoaded: true });
+        const { path, root } = (data as { path?: string; root?: string } | null) ?? {};
+        if (path) set({ homePath: path, homeLoaded: true, ...(root ? { filesRoot: root } : {}) });
       } finally {
         homeRequest = null;
       }
@@ -680,7 +680,7 @@ export const useFileStore = create<FileState>((set, get) => ({
         ? new Set([...get().selectedPaths].filter(p => listed.has(p)))
         : new Set<string>();
       set({
-        entries: data2, currentPath: trimmed, addressValue: trimmed,
+        entries: data2, currentPath: trimmed,
         selectedPaths,
         ...(samePath ? {} : { filterQuery: "" }),
       });
@@ -1232,7 +1232,6 @@ export const useFileStore = create<FileState>((set, get) => ({
 
   // ── Setters ───────────────────────────────────────────────────────────────
 
-  setAddressValue:      (addressValue) => set({ addressValue }),
   setNavError:          (navError)     => set({ navError }),
   setDrawerEntry:       (drawerEntry)  => set({ drawerEntry }),
   setFileContent:       (fileContent)  => set({ fileContent }),
