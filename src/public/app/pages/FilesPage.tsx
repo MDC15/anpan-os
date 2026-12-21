@@ -432,7 +432,10 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
 
         <main
           ref={listingRef}
-          className="flex-1 min-w-0 px-3 sm:px-5 py-4 overflow-auto"
+          // No top padding under the list: its sticky header has to meet the top edge, as a
+          // sticky element stops at the inside of its scroller's padding and rows would show
+          // through the gap. The header's own padding keeps the same space before scrolling.
+          className={`flex-1 min-w-0 px-3 sm:px-5 pb-4 overflow-auto ${viewMode === "list" && !loadingDir ? "" : "pt-4"}`}
           onContextMenu={(e) => { e.preventDefault(); setCtxMenu({ x: e.clientX, y: e.clientY, entry: null }); }}
         >
           {loadingDir ? (
