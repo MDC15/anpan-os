@@ -3,8 +3,9 @@ reviews:
   # "chill" is the default, kept explicit here. Use "quiet" for only the most important findings.
   profile: chill
   auto_review:
-    # No automatic re-review on each push. Ask with "@coderabbitai review".
-    auto_incremental_review: false
+    # Review each push to an open pull request. The plan allows about one included review an
+    # hour, so batch fixes into one push; "@coderabbitai review" still asks for one on demand.
+    auto_incremental_review: true
   path_instructions:
     # What matters for this project, so reviews spend less on unlikely cases.
     - path: "**/*"
