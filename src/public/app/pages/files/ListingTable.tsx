@@ -39,19 +39,21 @@ export function ListingTable(props: RowProps) {
 
   return (
     <table className="w-full text-sm">
-      <thead>
+      {/* Stays at the top of the listing while it scrolls (the listing scrolls on its own, below
+          the toolbar), in the page's color so rows pass under it, with a hairline beneath. */}
+      <thead className="sticky top-0 z-10 bg-gray-950 shadow-[0_1px_0_var(--color-gray-800)]">
         <tr className="text-left text-gray-600 text-xs uppercase tracking-wide">
-          <th className="pb-2 pr-3 w-8">
+          <th className="pt-1 pb-2 pr-3 w-8">
             <input
               ref={(el) => { if (el) el.indeterminate = someSelected && !allSelected; }}
               type="checkbox" checked={allSelected} onChange={onToggleSelectAll}
               className="w-3.5 h-3.5 rounded accent-blue-500 cursor-pointer"
             />
           </th>
-          <th className="pb-2 pr-4 font-medium">Name</th>
-          <th className="pb-2 pr-4 font-medium w-16 hidden sm:table-cell">Type</th>
-          <th className="pb-2 pr-4 font-medium w-20 text-right">Size</th>
-          <th className="pb-2 font-medium w-20 text-right hidden sm:table-cell">Modified</th>
+          <th className="pt-1 pb-2 pr-4 font-medium">Name</th>
+          <th className="pt-1 pb-2 pr-4 font-medium w-16 hidden sm:table-cell">Type</th>
+          <th className="pt-1 pb-2 pr-4 font-medium w-20 text-right">Size</th>
+          <th className="pt-1 pb-2 font-medium w-20 text-right hidden sm:table-cell">Modified</th>
         </tr>
       </thead>
       <tbody>
