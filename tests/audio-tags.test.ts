@@ -1,5 +1,5 @@
 import { test, expect, describe, beforeAll, afterAll, afterEach, spyOn } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync, copyFileSync, readFileSync, writeFileSync, readdirSync, chmodSync, statSync, linkSync, symlinkSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, copyFileSync, readFileSync, writeFileSync, readdirSync, chmodSync, statSync, linkSync, symlinkSync, lstatSync } from "node:fs";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -110,8 +110,12 @@ describe("GET /api/files/audio-tags", () => {
 
     // A link to a real MP3 under another name is still an MP3.
     const link = join(root, "link-to-real.mp3");
-    symlinkSync(freshMp3(), link);
+    const target = freshMp3();
+    symlinkSync(target, link);
     expect((await writeTags(link, { title: "Through a link" })).status).toBe(200);
+    // The target holds the tags, and the link is still a link rather than a copy that replaced it.
+    expect(NodeID3.read(target).title).toBe("Through a link");
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
   });
 
   test("an ID3v2.4 date (TDRC) stands in for the year, and a new year replaces it", async () => {
