@@ -8,7 +8,7 @@ import { ChevronLeft, ChevronRight, FolderUp, House, LayoutGrid, List,
          FolderOpen, FolderInput, Pencil, Download, Archive, PackageOpen, ShieldCheck, Info,
          Trash2, FolderPlus, Upload, Share2, FolderMinus,
          Copy, Scissors, ClipboardPaste, PanelLeft, FolderSearch, RefreshCw,
-         Bookmark, X, Settings2, Check, Eye, EyeOff, AudioLines, Search } from "lucide-react";
+         Bookmark, X, Settings2, Check, Eye, EyeOff, AudioLines, Search, Tags } from "lucide-react";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Dialog }        from "../components/Dialog";
 import { SidePanel, useSidePanel } from "../components/SidePanel";
@@ -27,6 +27,7 @@ import { UploadProgressDialog } from "./files/UploadProgressDialog";
 import { OperationProgressDialog } from "./files/OperationProgressDialog";
 import { FileInfoPanel }  from "./files/FileInfoPanel";
 import { FileBrowserConfigDialog } from "./files/FileBrowserConfigDialog";
+import { Id3EditorDialog } from "./files/Id3EditorDialog";
 
 /**
  * Render the main file manager UI including navigation controls, the left side panel (bookmarks, drives, Samba, info), the file listing (list/grid), and all related dialogs and context menus.
@@ -187,6 +188,8 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
 
   /** The archive "Extract to…" is choosing a folder for. */
   const [extractToEntry, setExtractToEntry] = useState<FileEntry | null>(null);
+  /** The MP3 whose tags are open in the ID3 editor. */
+  const [id3Target, setId3Target] = useState<FileEntry | null>(null);
 
   // All shared paths (including external) — used for visual badge on FileIcon
   const allSharedPaths = new Set(shares.map(s => s.path));
@@ -528,6 +531,11 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
         {archiveJob && <JobView jobId={archiveJob.id} logHeight="h-40" />}
       </Dialog>
 
+      {/* Mounted per file, like the picker below: it loads the tags when it mounts. */}
+      {id3Target && (
+        <Id3EditorDialog key={id3Target.path} path={id3Target.path} onClose={() => setId3Target(null)} />
+      )}
+
       {/* Mounted per opening, so nothing of a previous one (its folder above all) carries over. */}
       {extractToEntry && (
         <PathPickerDialog
@@ -600,6 +608,9 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
                 )}
                 {ctxMenu.entry.ext === "flac" && (
                   <CtxItem label="Convert to MP3" icon={<AudioLines size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); void convertFlac(e.path); }} />
+                )}
+                {!ctxMenu.entry.isDir && ctxMenu.entry.ext === "mp3" && (
+                  <CtxItem label="Edit ID3 tags…" icon={<Tags size={14} />} onClick={() => { setId3Target(ctxMenu.entry!); setCtxMenu(null); }} />
                 )}
                 {ctxMenu.entry.isDir && (
                   <CtxItem label="Convert FLACs to MP3" icon={<AudioLines size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); void convertFlacFolder(e.path); }} />
