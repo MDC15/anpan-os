@@ -115,6 +115,13 @@ export const probes = { tcc: openTccDb };
  * is the file's ordinary permission bits, which an unprivileged process meets with or without
  * the grant, and a missing file or any other error proves nothing either, so those are
  * "unknown" and callers say nothing rather than warn on a guess.
+ *
+ * Why EPERM is the answer for a missing grant, and not EACCES: the database is world-readable
+ * (-rw-r--r-- root:wheel, seen on a Mac mini), so the mode bits never refuse it and the only
+ * thing that can is the privacy protection, which answers EPERM. The daemon is root, which
+ * the mode bits do not stop at all. Not re-checked on every macOS release: if one ever
+ * answered EACCES here, the status would read "unknown" and nothing would be said, which is
+ * the safe way to be wrong.
  */
 export async function fullDiskAccessStatus(
   platform: NodeJS.Platform = host.platform,
