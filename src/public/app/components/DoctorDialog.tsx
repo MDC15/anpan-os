@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import {
   CheckCircle, XCircle, Loader2, RefreshCw, AlertCircle,
   ShieldCheck, ShieldAlert, User, Terminal, FolderOpen, ChevronRight,
@@ -132,7 +132,8 @@ async function runMissingStacksCheck(set: (i: number, patch: Partial<Check>) => 
 const FDA_FIX =
   "macOS blocks anpan-os from Desktop, Documents, Downloads, iCloud Drive and external or " +
   "network volumes. Open System Settings → Privacy & Security → Full Disk Access, add the " +
-  "anpan-os program, turn it on, then restart the service. A new binary after an update may need it again.";
+  "anpan-os program, turn it on, then restart the service. A new binary after an update may need it again. " +
+  "It is a broad permission: it also lets anpan-os read protected data such as Messages and Mail.";
 
 function applySambaChecks(env: EnvInfo, set: (i: number, patch: Partial<Check>) => void) {
   // macOS has an smbd — Apple's — that ignores smb.conf entirely. Saying "not found on
@@ -251,6 +252,8 @@ export function DoctorDialog({ open, onClose }: {
   const [fda, setFda] = useState<"granted" | "denied" | null>(null);
   const [sourcesOpen, setSourcesOpen] = useState(false);
   const [missingOpen, setMissingOpen] = useState(false);
+  /** Counts the runs, so an answer to an older one does not overwrite the current one's results. */
+  const runId = useRef(0);
 
   const setCheck = (i: number, patch: Partial<Check>) =>
     setChecks(prev => prev.map((c, idx) => (idx === i ? { ...c, ...patch } : c)));
@@ -260,6 +263,8 @@ export function DoctorDialog({ open, onClose }: {
     setChecks(INITIAL_CHECKS);
     setConfigDir(null);
     setFda(null);
+
+    const thisRun = ++runId.current;
 
     await Promise.all([
       runComposeSourceCheck(setCheck),
@@ -273,21 +278,23 @@ export function DoctorDialog({ open, onClose }: {
         } catch { /* ignore */ }
       }),
       // reload() fetches env + tools in one shot and updates the store
-      systemStore.reload().then(() => {
-        api.api.system.environment.get().then(({ data }) => {
-          if (data && typeof data === "object" && "samba" in data) {
-            const env = data as EnvInfo;
-            applySambaChecks(env, setCheck);
-            setFda(env.fullDiskAccess === "granted" || env.fullDiskAccess === "denied" ? env.fullDiskAccess : null);
-          }
-        }).catch(() => {
-          setCheck(4, { status: "error", detail: "Could not check" });
-          setCheck(5, { status: "error", detail: "Could not check" });
-        });
-      }),
+      systemStore.reload().then(() => api.api.system.environment.get().then(({ data }) => {
+        // An answer to an earlier run, arriving after a newer one began, is not this run's.
+        if (thisRun !== runId.current) return;
+        if (data && typeof data === "object" && "samba" in data) {
+          const env = data as EnvInfo;
+          applySambaChecks(env, setCheck);
+          setFda(env.fullDiskAccess === "granted" || env.fullDiskAccess === "denied" ? env.fullDiskAccess : null);
+        }
+      }).catch(() => {
+        if (thisRun !== runId.current) return;
+        setCheck(4, { status: "error", detail: "Could not check" });
+        setCheck(5, { status: "error", detail: "Could not check" });
+      })),
     ]);
 
-    setRunning(false);
+    // Only the newest run ends the "running" state; an older one finishing late does not.
+    if (thisRun === runId.current) setRunning(false);
   };
 
   useEffect(() => {

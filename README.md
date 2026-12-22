@@ -124,9 +124,18 @@ Access first. Until then the Files page refuses those folders, with an error tha
 and the System Doctor shows a "Full Disk Access" warning. To grant it, open System Settings →
 Privacy & Security → Full Disk Access, add `/usr/local/bin/anpan-os` (the + button, or drag
 it in), turn it on, then restart the service with
-`sudo launchctl kickstart -k system/io.anpan.anpan-os`. macOS ties the grant to the binary,
-so after an update replaces it you may need to switch it off and on again, or remove and
-re-add it, and restart.
+`sudo launchctl kickstart -k system/io.anpan.anpan-os`. Those steps are for the installed
+service. If you start `sudo anpan-os` by hand from a terminal, macOS attributes that process
+to the terminal application, so grant Full Disk Access to your terminal instead, then quit and
+reopen it. macOS ties the grant to the binary, so after an update replaces it you may need to
+switch it off and on again, or remove and re-add it, and restart.
+
+The grant is broad: it also lets anpan-os (which runs as root, for everyone who can sign in and
+use Files) read protected data such as Messages, Mail and Safari history, not only the folder
+that failed, and a background service has no narrower choice, as macOS shows its per-folder
+prompts only to programs with a window. The same "Operation not permitted" can also come from a
+locked item or a system-protected one, which the grant does not open; the error says which it
+most likely is.
 
 ---
 

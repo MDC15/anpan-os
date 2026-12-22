@@ -13,7 +13,7 @@ import { DEFAULT_ARCHIVE_LIMITS, archiveKind, compressToZip, extractArchive } fr
 import { parseFile } from "music-metadata";
 import NodeID3 from "node-id3";
 import { ART_MAX_BYTES, ART_TYPES, invalidChange, readEditableTags, removeArt, sniffArtType, writeArt, writeTagChanges } from "../lib/id3-tags";
-import { isPrivacyDenial, privacyDenialMessage, fullDiskAccessStatus } from "../lib/macos-privacy";
+import { classifyDenial, denialMessage, fullDiskAccessStatus, isPrivacyDenial, parseFlags, probes } from "../lib/macos-privacy";
 import { StreamAggregator, drainStream } from "../lib/sse";
 import { abandonUpload, checkChunkQuery, receiveChunk, sweepStaleUploads } from "../lib/chunked-upload";
 import type { SSEMsg } from "../lib/sse";
@@ -258,10 +258,11 @@ function serverError() { return Response.json({ error: "Internal server error" }
  */
 async function privacyBlocked(err: unknown, path: string): Promise<Response | null> {
   if (!isPrivacyDenial(err)) return null;
-  // Asked at the time: the same error comes from a locked or system-protected item even when
-  // the grant is there, and the message must not tell anyone to grant it again.
-  const grant = await fullDiskAccessStatus();
-  return Response.json({ error: privacyDenialMessage(path, process.execPath, grant) }, { status: 403 });
+  // Asked at the time, what can be known of why: the same error comes from a locked or
+  // system-protected item, which no grant opens, so the message says what the evidence supports.
+  const [grant, flags] = await Promise.all([fullDiskAccessStatus(), probes.flags(path)]);
+  const cause = classifyDenial(path, parseFlags(flags), grant);
+  return Response.json({ error: denialMessage(path, cause) }, { status: 403 });
 }
 
 /** Longest single-line tag value accepted; far past any real title or name. */

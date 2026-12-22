@@ -59,29 +59,108 @@ export function fullDiskAccessHint(execPath: string = process.execPath): string 
   ].join("\n");
 }
 
-/**
- * The 403 message for a path macOS refused.
- *
- * "Operation not permitted" is mostly the privacy protection, but a locked item (Finder's
- * "Locked", the immutable flag) or one the system protects (SIP) gives the same error for a
- * write, and Full Disk Access opens neither. So when the grant is already known to be there,
- * the message says that instead of sending anyone to grant it again; otherwise it gives the
- * fix, with the caveat.
- */
-export function privacyDenialMessage(
-  path: string,
-  execPath: string = process.execPath,
-  grant: FullDiskAccess = "unknown",
-): string {
-  if (grant === "granted") {
-    return `macOS refused anpan-os access to ${path} ("Operation not permitted"), although anpan-os has Full Disk Access. `
-      + "The item is probably locked (Finder's Locked option, or the immutable flag) or protected by the system, "
-      + "which Full Disk Access does not open.";
+/** What the evidence says about why macOS refused a path. */
+export type DenialCause =
+  /** In a place the privacy protection guards, unlocked, and the grant is not there: most likely the grant. */
+  | "privacy"
+  /** The item carries the immutable ("locked") flag. */
+  | "locked"
+  /** The item is protected by the system (SIP). */
+  | "system"
+  /** Where the privacy protection would apply, but the grant is there: refused for some other reason. */
+  | "granted-but-refused"
+  /** Nothing to go on. */
+  | "unknown";
+
+/** Flags `ls -ldO` can show for an item, as a list; "-" and anything odd are none. */
+export function parseFlags(line: string): string[] {
+  // "perms links owner group flags size month day time name", the flags a comma-joined word or "-".
+  const field = line.trim().split(/\s+/)[4];
+  if (!field || field === "-" || !/^[a-z,]+$/.test(field)) return [];
+  return field.split(",").filter(Boolean);
+}
+
+/** The flags `ls -ldO` reports for `path`, or "" if it cannot be asked. */
+async function lsFlags(path: string): Promise<string> {
+  try {
+    const proc = Bun.spawn(["/bin/ls", "-ldO", path], { stdout: "pipe", stderr: "ignore", stdin: "ignore", env: { LC_ALL: "C" } });
+    const [out] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    return out;
+  } catch {
+    return "";
   }
-  return `macOS is blocking anpan-os from opening ${path}. `
-    + "Desktop, Documents, Downloads, iCloud Drive and external or network volumes are "
-    + `protected until a program is given Full Disk Access.\n\n${fullDiskAccessHint(execPath)}\n\n`
-    + "If anpan-os already has Full Disk Access, the item is probably locked or protected by the system instead.";
+}
+
+/** What the file's flags and the grant probe look up; replaceable so a test can say what they find. */
+export const probes: { tcc: () => Promise<void>; flags: (path: string) => Promise<string> } = {
+  tcc: openTccDb,
+  flags: lsFlags,
+};
+
+/** Places the privacy protection guards, for anyone's home folder, and external or network volumes. */
+const PRIVACY_PLACES: RegExp[] = [
+  /^\/Users\/[^/]+\/(Desktop|Documents|Downloads)(\/|$)/,
+  /^\/Users\/[^/]+\/Library\/(Mobile Documents|Mail|Messages|Safari)(\/|$)/,
+  /^\/Volumes\/[^/]+(\/|$)/,
+];
+/** The system's own folders, closed even to root by System Integrity Protection. /usr/local is not one. */
+const SYSTEM_PLACES: RegExp[] = [/^\/(System|bin|sbin)(\/|$)/, /^\/usr(?!\/local(\/|$))(\/|$)/];
+
+/** The two lists, open so a test can name a folder of its own as one of the protected places. */
+export const places = { privacy: PRIVACY_PLACES, system: SYSTEM_PLACES };
+
+/**
+ * Why macOS most likely refused `path`, from what can be known: the item's flags (a locked or
+ * restricted item is certain), where it is, and whether anpan-os already has the grant.
+ *
+ * Nothing here proves it: macOS never says which of its protections said no. So the answer is
+ * a likelihood the message words as one, and "privacy" only when the place is one the privacy
+ * protection guards, nothing locks the item, and the grant is not there.
+ */
+export function classifyDenial(path: string, flags: readonly string[], grant: FullDiskAccess): DenialCause {
+  if (flags.some(f => /^(uchg|schg|uimmutable|simmutable)$/.test(f))) return "locked";
+  if (flags.includes("restricted") || places.system.some(re => re.test(path))) return "system";
+  if (places.privacy.some(re => re.test(path))) return grant === "granted" ? "granted-but-refused" : "privacy";
+  return "unknown";
+}
+
+/** What the grant is, in one paragraph: broad, and why a service can have no narrower one. */
+const GRANT_SCOPE =
+  "Full Disk Access is a broad permission: it lets anpan-os (running as root, and used by everyone who can sign in " +
+  "and use Files) read protected data such as Messages, Mail and Safari history, not only the folder that failed. " +
+  "A background service has no narrower choice: macOS shows its per-folder prompts only to programs with a window.";
+
+/**
+ * The 403 message for a path macOS refused, by what is known of why (see classifyDenial).
+ *
+ * "Operation not permitted" is mostly the privacy protection, but a locked item (the immutable
+ * flag, Finder's "Locked") and one the system protects (SIP) give the same error, and
+ * Full Disk Access opens neither. A grant is suggested only where it is the likely remedy,
+ * or where nothing says otherwise, and then as a possibility, with what it opens up.
+ */
+export function denialMessage(path: string, cause: DenialCause, execPath: string = process.execPath): string {
+  switch (cause) {
+    case "locked":
+      return `macOS refused anpan-os access to ${path} ("Operation not permitted"): the item is locked (the immutable flag, `
+        + "Finder's Locked option). Unlock it (Finder → Get Info → untick Locked, or `chflags nouchg <path>` in a terminal) "
+        + "and try again. Full Disk Access does not help with this.";
+    case "system":
+      return `macOS refused anpan-os access to ${path} ("Operation not permitted"): it is protected by macOS itself `
+        + "(System Integrity Protection), which not even root can change, and nothing can be granted to open it.";
+    case "granted-but-refused":
+      return `macOS refused anpan-os access to ${path} ("Operation not permitted"), although anpan-os has Full Disk Access. `
+        + "The privacy protection is not the cause: the item may be locked or restricted by something else, such as a "
+        + "management profile.";
+    case "privacy":
+      return `macOS is blocking anpan-os from opening ${path}. `
+        + "Desktop, Documents, Downloads, iCloud Drive and external or network volumes are protected until a program "
+        + `is given Full Disk Access.\n\n${fullDiskAccessHint(execPath)}\n\n${GRANT_SCOPE}\n\n`
+        + "If anpan-os already has Full Disk Access, the cause is something else, such as a locked item.";
+    case "unknown":
+      return `macOS refused anpan-os access to ${path} ("Operation not permitted"). The cause is not clear from here: `
+        + "it can be macOS's privacy protection, or the item can be locked or protected by the system. "
+        + `If it is the privacy protection, this may fix it:\n\n${fullDiskAccessHint(execPath)}\n\n${GRANT_SCOPE}`;
+  }
 }
 
 /**
@@ -104,9 +183,6 @@ async function openTccDb(): Promise<void> {
   const handle = await open(TCC_DB, "r");
   await handle.close();
 }
-
-/** What the grant probe does; replaceable so a test can say what it finds. */
-export const probes = { tcc: openTccDb };
 
 /**
  * Whether this process has Full Disk Access.

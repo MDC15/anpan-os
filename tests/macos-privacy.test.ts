@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { createTestClient, errMsg, loginAs } from "./helpers";
 import { config } from "../src/config";
 import {
-  fullDiskAccessHint, fullDiskAccessStatus, host, isPrivacyDenial, privacyDenialMessage, probes, terminalFullDiskAccessHint,
+  classifyDenial, denialMessage, fullDiskAccessHint, fullDiskAccessStatus, host, isPrivacyDenial, parseFlags, places, probes,
+  terminalFullDiskAccessHint,
 } from "../src/lib/macos-privacy";
 
 /** What a failed fs call looks like: an Error carrying the errno code. */
@@ -45,20 +46,41 @@ describe("hint text", () => {
     expect(fullDiskAccessHint()).toContain(process.execPath);
   });
 
-  test("the denial message says which folder and carries the hint", () => {
-    const msg = privacyDenialMessage("/Users/me/Documents", "/opt/anpan");
+  test("a likely privacy denial says which folder, the fix, what the grant opens up, and that it is not certain", () => {
+    const msg = denialMessage("/Users/me/Documents", "privacy", "/opt/anpan");
     expect(msg).toContain("macOS is blocking anpan-os from opening /Users/me/Documents");
     expect(msg).toContain(fullDiskAccessHint("/opt/anpan"));
-    // The same error also comes from a locked item, so the fix is not offered as certain.
+    // The grant is broad: Messages, Mail and the like, not only the folder that failed.
+    expect(msg).toMatch(/Messages|Mail/);
     expect(msg).toMatch(/already has Full Disk Access/);
   });
 
-  test("with Full Disk Access already granted, the message does not send anyone to grant it again", () => {
-    const msg = privacyDenialMessage("/Users/me/Documents/x", "/opt/anpan", "granted");
+  test("a locked item is said to be locked, with how to unlock it, and no grant is suggested", () => {
+    const msg = denialMessage("/Users/me/Documents/x", "locked", "/opt/anpan");
     expect(msg).toContain("/Users/me/Documents/x");
-    expect(msg).toMatch(/locked|protected by the system/);
+    expect(msg).toMatch(/locked/i);
+    expect(msg).toMatch(/chflags|Get Info/);
     expect(msg).not.toContain("To fix it");
     expect(msg).not.toContain("/opt/anpan");
+  });
+
+  test("a system-protected item is said to be, and no grant is suggested", () => {
+    const msg = denialMessage("/usr/bin/x", "system", "/opt/anpan");
+    expect(msg).toMatch(/System Integrity Protection|protected by macOS/);
+    expect(msg).not.toContain("To fix it");
+  });
+
+  test("an unclear cause says so, offers the grant as one possibility, and explains its scope", () => {
+    const msg = denialMessage("/Users/me/Somewhere/x", "unknown", "/opt/anpan");
+    expect(msg).toMatch(/not (clear|certain)|cannot tell|unclear/i);
+    expect(msg).toContain("/opt/anpan");
+    expect(msg).toMatch(/Messages|Mail/);
+  });
+
+  test("refused although Full Disk Access is granted: not a privacy problem, nothing to grant", () => {
+    const msg = denialMessage("/Users/me/x", "granted-but-refused", "/opt/anpan");
+    expect(msg).toMatch(/although anpan-os has Full Disk Access/);
+    expect(msg).not.toContain("To fix it");
   });
 
   test("the terminal's own advice names the terminal app, not the service", () => {
@@ -66,6 +88,50 @@ describe("hint text", () => {
     expect(text).toMatch(/terminal/i);
     expect(text).toContain("Full Disk Access");
     expect(text).not.toContain("launchctl");
+  });
+});
+
+describe("parseFlags", () => {
+  test("reads the flags column of ls -ldO", () => {
+    expect(parseFlags("drwx------@ 10 decky  staff  -         320 Sep  9 13:52 /Users/decky/Documents")).toEqual([]);
+    expect(parseFlags("-rw-r--r--  1 decky  staff  uchg      12 Sep  9 13:52 /Users/decky/Documents/a")).toEqual(["uchg"]);
+    expect(parseFlags("drwxr-xr-x  5 root   wheel  restricted,hidden 160 Sep  9 13:52 /usr")).toEqual(["restricted", "hidden"]);
+  });
+  test("an empty or odd answer is no flags", () => {
+    expect(parseFlags("")).toEqual([]);
+    expect(parseFlags("ls: nothing")).toEqual([]);
+  });
+});
+
+describe("classifyDenial", () => {
+  const docs = "/Users/me/Documents/x";
+  test("immutable flags mean locked, whatever the place or the grant", () => {
+    for (const flag of ["uchg", "schg", "uimmutable", "simmutable"]) {
+      expect(classifyDenial(docs, [flag], "denied")).toBe("locked");
+      expect(classifyDenial(docs, [flag], "granted")).toBe("locked");
+    }
+  });
+  test("restricted, or a system folder, means system-protected", () => {
+    expect(classifyDenial("/usr/bin/x", ["restricted"], "unknown")).toBe("system");
+    for (const p of ["/System/Library/x", "/bin/ls", "/sbin/x", "/usr/lib/x"]) expect(classifyDenial(p, [], "unknown")).toBe("system");
+    // /usr/local is the user's, and not protected.
+    expect(classifyDenial("/usr/local/x", [], "unknown")).not.toBe("system");
+  });
+  test("a protected place with no lock and no grant is a likely privacy denial", () => {
+    for (const p of [
+      "/Users/me/Desktop/a", "/Users/me/Documents/a", "/Users/me/Downloads", "/Users/me/Library/Mobile Documents/x",
+      "/Users/me/Library/Mail/x", "/Volumes/Backup/x",
+    ]) {
+      expect(classifyDenial(p, [], "denied")).toBe("privacy");
+      expect(classifyDenial(p, [], "unknown")).toBe("privacy");
+    }
+  });
+  test("the same place with the grant already there is refused for another reason", () => {
+    expect(classifyDenial(docs, [], "granted")).toBe("granted-but-refused");
+  });
+  test("elsewhere, with nothing to go on, is unclear", () => {
+    expect(classifyDenial("/Users/me/Projects/x", [], "denied")).toBe("unknown");
+    expect(classifyDenial("/opt/x", [], "unknown")).toBe("unknown");
   });
 });
 
@@ -123,6 +189,21 @@ function simulate(platform: NodeJS.Platform, denied: string, ops: (keyof typeof 
   }
 }
 
+/** Name `path` as one of the places the privacy protection guards, as /Users/<me>/Documents is. */
+function treatAsProtected(path: string): void {
+  const rule = new RegExp(`^${path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(/|$)`);
+  places.privacy.push(rule);
+  restores.push(() => { places.privacy.splice(places.privacy.indexOf(rule), 1); });
+}
+
+/** What the grant probe and the flags look-up find, in place of this machine's own. */
+function stubProbes(tcc: () => Promise<void>, flags: string): void {
+  const realTcc = probes.tcc, realFlags = probes.flags;
+  probes.tcc = tcc;
+  probes.flags = async () => flags;
+  restores.push(() => { probes.tcc = realTcc; probes.flags = realFlags; });
+}
+
 type FilesClient = {
   list:  { get:  (o: unknown) => Promise<{ error: { value: unknown } | null; status: number; data: unknown }> };
   mkdir: { post: (b: unknown, o: unknown) => Promise<{ error: { value: unknown } | null; status: number }> };
@@ -130,23 +211,48 @@ type FilesClient = {
 const files = () => createTestClient().api.files as unknown as FilesClient;
 
 describe("GET /api/files/list", () => {
-  test("with Full Disk Access granted, the 403 says the item is locked or system-protected", async () => {
+  test("with Full Disk Access granted, the 403 says it is refused for another reason", async () => {
     const docs = join(root, "Documents");
     simulate("darwin", docs);
-    const real = probes.tcc;
-    probes.tcc = async () => {};
-    restores.push(() => { probes.tcc = real; });
+    treatAsProtected(docs);
+    stubProbes(async () => {}, "");
     const { error, status } = await files().list.get({ query: { path: docs }, headers: { cookie } });
     expect(status).toBe(403);
     const msg = errMsg(error?.value);
     expect(msg).toContain(docs);
-    expect(msg).toMatch(/locked|protected by the system/);
+    expect(msg).toMatch(/although anpan-os has Full Disk Access/);
+    expect(msg).not.toContain("To fix it");
+  });
+
+  test("a refusal where nothing says why is called unclear, with the grant offered as one possibility", async () => {
+    const docs = join(root, "Documents");
+    simulate("darwin", docs); // not named a protected place
+    stubProbes(async () => { throw errno("EPERM"); }, "");
+    const { error, status } = await files().list.get({ query: { path: docs }, headers: { cookie } });
+    expect(status).toBe(403);
+    const msg = errMsg(error?.value);
+    expect(msg).toMatch(/not clear/);
+    expect(msg).toContain("Full Disk Access");
+    expect(msg).toMatch(/Messages|Mail/);
+  });
+
+  test("a folder that carries the locked flag is said to be locked, even where the grant is missing", async () => {
+    const docs = join(root, "Documents");
+    simulate("darwin", docs);
+    stubProbes(async () => { throw errno("EPERM"); }, "drwxr-xr-x  2 me  staff  uchg  64 Sep  9 13:52 " + docs);
+    const { error, status } = await files().list.get({ query: { path: docs }, headers: { cookie } });
+    expect(status).toBe(403);
+    const msg = errMsg(error?.value);
+    expect(msg).toMatch(/locked/i);
     expect(msg).not.toContain("To fix it");
   });
 
   test("a folder macOS refuses answers 403 with the Full Disk Access fix, not 'Not found'", async () => {
     const docs = join(root, "Documents");
     simulate("darwin", docs);
+    treatAsProtected(docs);
+    // The grant is missing, whatever this machine's own is; and no lock flag on the folder.
+    stubProbes(async () => { throw errno("EPERM"); }, "");
     const { error, status } = await files().list.get({ query: { path: docs }, headers: { cookie } });
     expect(status).toBe(403);
     const msg = errMsg(error?.value);
