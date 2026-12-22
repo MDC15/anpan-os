@@ -99,13 +99,16 @@ export async function runDoctor(): Promise<never> {
   const isTTY  = process.stdout.isTTY;
   const RESET  = isTTY ? "\x1b[0m"  : "";
   const BOLD   = isTTY ? "\x1b[1m"  : "";
+  // The anpan icon's bun colour as a dot: a terminal cannot draw the SVG, and the bread
+  // emoji it replaced is the old logo. Nothing when output is not a terminal.
+  const MARK   = isTTY ? "\x1b[38;5;172m●\x1b[0m " : "";
   const DIM    = isTTY ? "\x1b[2m"  : "";
   const GREEN  = isTTY ? (Bun.color("green",  "ansi") ?? "") : "";
   const RED    = isTTY ? (Bun.color("red",    "ansi") ?? "") : "";
   const YELLOW = isTTY ? (Bun.color("yellow", "ansi") ?? "") : "";
   const CYAN   = isTTY ? (Bun.color("cyan",   "ansi") ?? "") : "";
 
-  console.log(`\n${BOLD}🍞 anpan-os doctor${RESET}\n`);
+  console.log(`\n${MARK}${BOLD}anpan-os doctor${RESET}\n`);
 
   // ── Host ───────────────────────────────────────────────────────────────────
   //
