@@ -11,37 +11,56 @@ function browserStorage(): Storage | null {
 }
 
 interface BrandingState extends Branding {
-  /** Fetch the public branding and adopt it. A failed fetch keeps what is shown. */
+  /**
+   * Fetch the public branding and adopt it. A failed fetch keeps what is shown, and so does an
+   * answer to a read made before a save was adopted: it is older than that save.
+   */
   load: () => Promise<void>;
-  /** Adopt `branding` (from the server) and remember it for the next visit. */
+  /** Adopt `branding` (from a save, or a read) and remember it for the next visit. */
   apply: (branding: Branding) => void;
 }
+
+/**
+ * How many times a save's answer was adopted by `apply` from outside (the Server settings page).
+ * The public read has no revision to compare, so `load` notes this when it asks and drops its
+ * answer if it moved: whatever it read was the server's state before that save.
+ */
+let adoptedSaves = 0;
 
 /**
  * The login screen's branding, shared by every page: the title for the heading and the tab,
  * the logo and the background. Starts from the copy cached in localStorage, so the first
  * paint already shows the right ones; `load` brings it up to date.
  */
-export const useBrandingStore = create<BrandingState>((set, get) => ({
-  ...readCachedBranding(browserStorage()),
-
-  apply(next) {
+export const useBrandingStore = create<BrandingState>((set, get) => {
+  /** Show `next` and remember it, unless it is what is shown already. */
+  const take = (next: Branding) => {
     const { title, logoUrl, backgroundUrl, cardOpacity, cardBlur } = get();
     if (sameBranding(next, { title, logoUrl, backgroundUrl, cardOpacity, cardBlur })) return;
     set({ title: next.title, logoUrl: next.logoUrl, backgroundUrl: next.backgroundUrl, cardOpacity: next.cardOpacity, cardBlur: next.cardBlur });
     writeCachedBranding(browserStorage(), next);
-  },
+  };
 
-  async load() {
-    try {
-      const { data } = await api.api.branding.get();
-      const branding = parseBranding(data);
-      if (branding) get().apply(branding);
-    } catch {
-      // Offline or the server is restarting: the cached copy, or the default, stays.
-    }
-  },
-}));
+  return {
+    ...readCachedBranding(browserStorage()),
+
+    apply(next) {
+      adoptedSaves++;
+      take(next);
+    },
+
+    async load() {
+      const asked = adoptedSaves;
+      try {
+        const { data } = await api.api.branding.get();
+        const branding = parseBranding(data);
+        if (branding && adoptedSaves === asked) take(branding);
+      } catch {
+        // Offline or the server is restarting: the cached copy, or the default, stays.
+      }
+    },
+  };
+});
 
 // The tab's title follows the branding, on every page. Only while it still shows the brand's
 // own title; see nextTabTitle.

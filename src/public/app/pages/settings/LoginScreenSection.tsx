@@ -56,7 +56,14 @@ export function LoginScreenSection({ hidden }: { hidden: boolean }) {
   const adopt = useCallback((next: View) => {
     // Answers to requests made close together (an upload, then a title) can arrive in either
     // order: one older than what is shown is dropped, not allowed to put the old values back.
-    if (!alive.current || !isNotOlder(next.version, shownVersion.current)) return;
+    if (!alive.current) {
+      // This section has been left, so its page state is not its to set, but the change was
+      // confirmed by the server: the shared branding (the tab title, the browser's saved copy)
+      // is brought up to date from the server instead of left as it was until a reload.
+      void useBrandingStore.getState().load();
+      return;
+    }
+    if (!isNotOlder(next.version, shownVersion.current)) return;
     shownVersion.current = next.version;
     setView(next);
     const branding = parseBranding(next.branding);
