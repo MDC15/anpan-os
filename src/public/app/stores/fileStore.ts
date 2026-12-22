@@ -725,8 +725,10 @@ export const useFileStore = create<FileState>((set, get) => ({
     // Before the settings have loaded the start path is not known yet. The first load's own
     // request is waited on if it is still running.
     if (!get().configLoaded) await get().loadFileBrowserConfig();
-    const startPath = get().fileBrowserConfig.startPath.trim();
-    if (startPath) {
+    // Only blank is tested for: a saved path is a folder's exact name (the settings dialog
+    // trims what is typed), and one ending in a space must not open its unspaced sibling.
+    const startPath = get().fileBrowserConfig.startPath;
+    if (startPath.trim()) {
       if (!listings.current(mine)) return;
       // A start path that is gone, or no longer allowed, leaves Home at the home folder.
       if (await openFolder(startPath) !== "failed") return;

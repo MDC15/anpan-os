@@ -201,6 +201,13 @@ test("a relative path typed in the address bar is refused, and an earlier path s
   expect(store().loadingDir).toBe(false);
 });
 
+test("Home opens the configured start folder exactly, even if its name ends in a space", async () => {
+  configStartPath = "/srv/team ";
+  await store().goHome();
+  expect(listed).toEqual(["/srv/team "]);
+  expect(store().currentPath).toBe("/srv/team ");
+});
+
 test("a folder whose name ends in a space is listed as itself, even typed with a dot segment after it", async () => {
   // "team /." is the folder "team " (with the space), not "team".
   await store().navigateTo("/srv/team /.");
