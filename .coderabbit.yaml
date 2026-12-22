@@ -55,6 +55,10 @@ reviews:
           stores it under whoever the cookie now names, as for any request from that browser.
         - Music Player: the play button's state during the instant between choosing a track and
           the browser reporting that it plays.
+        - Files: two spellings of one folder ("/a/b/../c" and "/a/c") share one key in the store,
+          so an answer for one is an answer for the other. They name the same folder, and
+          differ only if it changes on disk between two requests a moment apart, as the slash
+          spellings ("/a//c") already did.
         - A download already streaming while its tags are saved: the same file is rewritten
           under the reader, which may get a short file and fetch it again. Documented in the
           helper; a snapshot per download is not worth a rare overlap.

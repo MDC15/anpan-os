@@ -627,7 +627,10 @@ export const useFileStore = create<FileState>((set, get) => ({
   // ── Navigation ───────────────────────────────────────────────────────────
 
   loadDirContent: async (path, opts) => {
-    const trimmed = normalizePath(path.trim());
+    // Not trimmed again: what comes here is a folder's name (a listed one, or typed text the
+    // entry point has already trimmed once), and a name may end in a space, which "team /."
+    // resolves to, and which trimming here would turn into another folder.
+    const trimmed = normalizePath(path);
     if (!trimmed) return "failed";
     const navigation = opts?.navigation === true;
     const background = !navigation && opts?.background === true;

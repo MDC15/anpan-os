@@ -51,6 +51,9 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
   const measureRef  = useRef<HTMLOListElement>(null);
   const overflowRef = useRef<HTMLButtonElement>(null);
   // A submit is waiting on the server: the blur the error dialog causes must not end editing.
+  /** What is in the field now, for a submission that finishes after more was typed. */
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
   /** Paths being opened right now: a second Enter can start another before the first answers. */
   const pendingRef = useRef(0);
   /** The newest submission; only it may close the field, as an older answer is about a path no longer asked for. */
@@ -93,6 +96,7 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
   const submit = async () => {
     const mine = session.current;
     const ticket = ++submission.current;
+    const submitted = draft;
     pendingRef.current++;
     let opened: boolean;
     try {
@@ -104,7 +108,8 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
     // opening: that field is a new one, and this answer is not about it. Nor is it the answer
     // of an earlier Enter, once a later one is out: the store reports the earlier path as
     // overtaken, which is no error, and would close the field before the later one fails.
-    if (opened && mine === session.current && ticket === submission.current) {
+    // Nor, if more was typed meanwhile, may it throw that away.
+    if (opened && mine === session.current && ticket === submission.current && draftRef.current === submitted) {
       stopEditing(document.activeElement === inputRef.current);
     }
   };
@@ -154,6 +159,8 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
       <form
         className={`${barClass} focus-within:border-blue-500`}
         onSubmit={(e) => { e.preventDefault(); void submit(); }}
+        // Escape from either control (the field, or the X after it).
+        onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); stopEditing(true); } }}
         // Focus leaving the form (the field, or the X after it) ends the editing; moving
         // between the two (Tab from the field to the X) does not. Kept while a path is being
         // opened, while its error is up (the dialog took focus, and gives it back), and while
@@ -169,7 +176,6 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
           ref={inputRef}
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); stopEditing(true); } }}
           enterKeyHint="go"
           spellCheck={false}
           autoCapitalize="off"
