@@ -51,6 +51,7 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
   const measureRef  = useRef<HTMLOListElement>(null);
   const overflowRef = useRef<HTMLButtonElement>(null);
   // A submit is waiting on the server: the blur the error dialog causes must not end editing.
+  const formRef = useRef<HTMLFormElement>(null);
   /** What is in the field now, for a submission that finishes after more was typed. */
   const draftRef = useRef(draft);
   draftRef.current = draft;
@@ -108,8 +109,11 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
     // opening: that field is a new one, and this answer is not about it. Nor is it the answer
     // of an earlier Enter, once a later one is out: the store reports the earlier path as
     // overtaken, which is no error, and would close the field before the later one fails.
-    // Nor, if more was typed meanwhile, may it throw that away.
-    if (opened && mine === session.current && ticket === submission.current && draftRef.current === submitted) {
+    // Nor, if more was typed meanwhile and the field is still in use, may it throw that away.
+    // Left alone since (clicked away, while the blur was ignored for the pending path), it is
+    // done with, and closes whatever it holds.
+    const inUse = formRef.current?.contains(document.activeElement) ?? false;
+    if (opened && mine === session.current && ticket === submission.current && (draftRef.current === submitted || !inUse)) {
       stopEditing(document.activeElement === inputRef.current);
     }
   };
@@ -157,6 +161,7 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
   if (editing) {
     return (
       <form
+        ref={formRef}
         className={`${barClass} focus-within:border-blue-500`}
         onSubmit={(e) => { e.preventDefault(); void submit(); }}
         // Escape from either control (the field, or the X after it).

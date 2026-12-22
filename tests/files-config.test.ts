@@ -206,3 +206,21 @@ test("GET /api/files/home falls back to the root as one absolute path, even when
   expect(data?.path).toBe(data?.root);
   expect(data?.root?.startsWith("/")).toBe(true);
 });
+
+test("GET /api/files/list keeps a trailing space in the folder name, so \"team \" is not \"team\"", async () => {
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const spy = spyOn(config, "filesRoot", "get").mockReturnValue(root);
+  restoreRoot = () => spy.mockRestore();
+  mkdirSync(join(root, "team"), { recursive: true });
+  mkdirSync(join(root, "team "), { recursive: true });
+  writeFileSync(join(root, "team", "plain.txt"), "a");
+  writeFileSync(join(root, "team ", "spaced.txt"), "b");
+  const files = createTestClient().api.files as unknown as {
+    list: { get: (o: unknown) => Promise<{ data: { name: string }[] | null }> };
+  };
+  const spaced = await files.list.get({ query: { path: join(root, "team ") }, headers: { cookie } });
+  expect(spaced.data?.map(e => e.name)).toEqual(["spaced.txt"]);
+  const plain = await files.list.get({ query: { path: join(root, "team") }, headers: { cookie } });
+  expect(plain.data?.map(e => e.name)).toEqual(["plain.txt"]);
+});
