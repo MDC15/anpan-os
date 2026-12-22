@@ -361,6 +361,14 @@ interface FileState {
 
   // Setters
   setNavError:          (v: string) => void;
+  /**
+   * Refuse a path typed in the address bar that does not start with "/": the server would list
+   * it from its working directory, and the breadcrumbs, built from "/", would then name other
+   * folders than the one on screen. A folder still being opened is dropped, as it would be by
+   * any newer path, so its answer does not move the page after this error. Only typed text is
+   * held to this: a saved start folder or bookmark that is relative keeps working as before.
+   */
+  refusePath:           (path: string) => void;
   setDrawerEntry:       (e: FileEntry | null) => void;
   setFileContent:       (v: string) => void;
   setSaveMsg:           (v: string) => void;
@@ -1236,6 +1244,12 @@ export const useFileStore = create<FileState>((set, get) => ({
   // ── Setters ───────────────────────────────────────────────────────────────
 
   setNavError:          (navError)     => set({ navError }),
+  refusePath: (path) => {
+    wantedPath = null;
+    listings.navigate();
+    set({ navError: `Cannot open "${path}": a path starts with /` });
+    catchUpOnScreen();
+  },
   setDrawerEntry:       (drawerEntry)  => set({ drawerEntry }),
   setFileContent:       (fileContent)  => set({ fileContent }),
   setSaveMsg:           (saveMsg)      => set({ saveMsg }),
@@ -1264,12 +1278,6 @@ async function openFolder(path: string): Promise<ListingResult> {
   // name may end in a space. The address bar trims what was typed, before it gets here.
   const trimmed = normalizePath(path);
   const { loadDirContent, updateLastPath } = useFileStore.getState();
-  // A relative path would be listed from the server's working directory and shown as if it
-  // began at "/": its ancestors would be other folders than the one on screen.
-  if (!trimmed.startsWith("/")) {
-    useFileStore.setState({ navError: `Cannot open "${path.trim()}": a path starts with /` });
-    return "failed";
-  }
   const outcome = await loadDirContent(trimmed, { navigation: true });
   // Overtaken, it is not where the user is: kept out of the history and the last path.
   if (outcome !== "shown") return outcome;

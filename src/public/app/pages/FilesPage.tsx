@@ -140,6 +140,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
 
   /** Open a folder for the address bar; whether it opened, or its error is showing. */
   const openFromAddressBar = async (path: string): Promise<boolean> => {
+    if (!path.startsWith("/")) { useFileStore.getState().refusePath(path); return false; }
     await navigateTo(path);
     return !useFileStore.getState().navError;
   };

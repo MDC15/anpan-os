@@ -180,11 +180,22 @@ test("a folder path from a breadcrumb or the history is opened exactly, trailing
   expect(store().currentPath).toBe("/srv/team ");
 });
 
-test("a path that is not absolute is refused with the usual error, and nothing is listed", async () => {
+test("a relative path from a saved setting or bookmark is still passed on, for the server to resolve", async () => {
   await store().navigateTo("srv/team");
-  expect(listed).toEqual([]);
-  expect(store().navError).toContain("srv/team");
-  expect(store().currentPath).not.toBe("srv/team");
+  expect(listed).toEqual(["srv/team"]);
+});
+
+test("a relative path typed in the address bar is refused, and an earlier path still opening is dropped", async () => {
+  await store().navigateTo("/srv/a5");
+  listDelay.set("/srv/slow5", 150);
+  const going = store().navigateTo("/srv/slow5");
+  store().refusePath("srv/b");
+  await going;
+  expect(listed).not.toContain("srv/b");
+  expect(store().navError).toContain("srv/b");
+  // The slow one answered after the refusal and did not take the page from where it was.
+  expect(store().currentPath).toBe("/srv/a5");
+  expect(store().loadingDir).toBe(false);
 });
 
 test("a folder whose name ends in a space is listed as itself, even typed with a dot segment after it", async () => {

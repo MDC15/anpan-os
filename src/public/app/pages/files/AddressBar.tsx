@@ -114,8 +114,7 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
     // Left alone since (clicked away, while the blur was ignored for the pending path), it is
     // done with, and closes whatever it holds.
     const inUse = formRef.current?.contains(document.activeElement) ?? false;
-    if (mine !== session.current) return;
-    if (opened && ticket === submission.current && (draftRef.current === submitted || !inUse)) {
+    if (mine === session.current && opened && ticket === submission.current && (draftRef.current === submitted || !inUse)) {
       stopEditing(document.activeElement === inputRef.current);
     } else if (pendingRef.current === 0 && !inUse && !useFileStore.getState().navError) {
       // The last of the paths asked for has answered, with focus gone from the field (the blur

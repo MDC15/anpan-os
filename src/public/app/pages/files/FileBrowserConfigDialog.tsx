@@ -2,6 +2,7 @@ import { useState, useEffect, useId } from "react";
 import { FolderOpen } from "lucide-react";
 import { Dialog }        from "../../components/Dialog";
 import { useFileStore }  from "../../stores/fileStore";
+import { submittedPath } from "./breadcrumbs";
 
 interface Props {
   open:    boolean;
@@ -32,7 +33,9 @@ export function FileBrowserConfigDialog({ open, onClose }: Props) {
 
   function handleSave() {
     // Bookmarks are left out: they are saved as they change, from the side panel.
-    void saveFileBrowserConfig({ startPath: startPath.trim(), persistLastPath });
+    // Typed text is trimmed; the field left as "Use current" filled it is that folder's exact
+    // name, which may end in a space (the same rule as the address bar).
+    void saveFileBrowserConfig({ startPath: submittedPath(startPath, currentPath), persistLastPath });
     onClose();
   }
 
