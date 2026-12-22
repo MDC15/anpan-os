@@ -174,6 +174,19 @@ test("after a folder fails to open, the folder still shown refreshes", async () 
   expect(store().loadingDir).toBe(false);
 });
 
+test("a folder path from a breadcrumb or the history is opened exactly, trailing space and all", async () => {
+  await store().navigateTo("/srv/team ");
+  expect(listed).toEqual(["/srv/team "]);
+  expect(store().currentPath).toBe("/srv/team ");
+});
+
+test("a path that is not absolute is refused with the usual error, and nothing is listed", async () => {
+  await store().navigateTo("srv/team");
+  expect(listed).toEqual([]);
+  expect(store().navError).toContain("srv/team");
+  expect(store().currentPath).not.toBe("srv/team");
+});
+
 test("a folder whose name ends in a space is listed as itself, even typed with a dot segment after it", async () => {
   // "team /." is the folder "team " (with the space), not "team".
   await store().navigateTo("/srv/team /.");

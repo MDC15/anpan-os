@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, ChevronsLeft, Pencil, X } from "lucide-react";
 import { AnchoredMenu } from "../../components/AnchoredMenu";
-import { firstVisibleCrumb, pathCrumbs, type Crumb } from "./breadcrumbs";
+import { useFileStore } from "../../stores/fileStore";
+import { firstVisibleCrumb, pathCrumbs, submittedPath, type Crumb } from "./breadcrumbs";
 
 interface AddressBarProps {
   /** The folder on screen. */
@@ -101,7 +102,7 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
     pendingRef.current++;
     let opened: boolean;
     try {
-      opened = await onNavigate(draft);
+      opened = await onNavigate(submittedPath(draft, currentPathRef.current));
     } finally {
       pendingRef.current--;
     }
@@ -113,8 +114,14 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
     // Left alone since (clicked away, while the blur was ignored for the pending path), it is
     // done with, and closes whatever it holds.
     const inUse = formRef.current?.contains(document.activeElement) ?? false;
-    if (opened && mine === session.current && ticket === submission.current && (draftRef.current === submitted || !inUse)) {
+    if (mine !== session.current) return;
+    if (opened && ticket === submission.current && (draftRef.current === submitted || !inUse)) {
       stopEditing(document.activeElement === inputRef.current);
+    } else if (pendingRef.current === 0 && !inUse && !useFileStore.getState().navError) {
+      // The last of the paths asked for has answered, with focus gone from the field (the blur
+      // was ignored while they were out, and an answer that was overtaken closes nothing
+      // itself): the field is done with, unless the newest path failed and its text is kept.
+      stopEditing(false);
     }
   };
 

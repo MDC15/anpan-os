@@ -27,6 +27,15 @@ export function isWithinRoot(path: string, root: string): boolean {
 }
 
 /**
+ * The text to open for the address bar's field. Typed text is trimmed (a stray space at either
+ * end is not part of a path someone means to type), but the field left as it was is the folder's
+ * own name, which may end in a space, and must open that folder and not its unspaced sibling.
+ */
+export function submittedPath(draft: string, currentPath: string): string {
+  return draft === currentPath ? draft : draft.trim();
+}
+
+/**
  * The crumbs for `path`: the filesystem root, then each folder down to `path` itself.
  *
  * Paths are split on "/" only, with nothing decoded or trimmed, so names with spaces,
@@ -36,7 +45,8 @@ export function isWithinRoot(path: string, root: string): boolean {
  * @param root - The file manager's root; crumbs above it are shown but not navigable.
  */
 export function pathCrumbs(path: string, root = "/"): Crumb[] {
-  const clean = normalizePath(path.trim() || "/");
+  // Only a blank path is read as the root: a folder's name may begin or end in a space.
+  const clean = normalizePath(path.trim() === "" ? "/" : path);
   const names = clean.split("/").filter(Boolean);
   const paths = ["/", ...names.map((_, i) => `/${names.slice(0, i + 1).join("/")}`)];
   return paths.map((p, i) => {

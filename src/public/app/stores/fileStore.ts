@@ -1260,8 +1260,16 @@ export type { FileState };
 
 /** Open `path`, keeping it in the history and as the last path once it is shown. */
 async function openFolder(path: string): Promise<ListingResult> {
-  const trimmed = normalizePath(path.trim());
+  // Not trimmed: a folder's own path (a breadcrumb, the history, a bookmark) is exact, and a
+  // name may end in a space. The address bar trims what was typed, before it gets here.
+  const trimmed = normalizePath(path);
   const { loadDirContent, updateLastPath } = useFileStore.getState();
+  // A relative path would be listed from the server's working directory and shown as if it
+  // began at "/": its ancestors would be other folders than the one on screen.
+  if (!trimmed.startsWith("/")) {
+    useFileStore.setState({ navError: `Cannot open "${path.trim()}": a path starts with /` });
+    return "failed";
+  }
   const outcome = await loadDirContent(trimmed, { navigation: true });
   // Overtaken, it is not where the user is: kept out of the history and the last path.
   if (outcome !== "shown") return outcome;

@@ -1,11 +1,30 @@
 import { describe, expect, test } from "bun:test";
-import { firstVisibleCrumb, isWithinRoot, pathCrumbs } from "../src/public/app/pages/files/breadcrumbs";
+import { firstVisibleCrumb, isWithinRoot, pathCrumbs, submittedPath } from "../src/public/app/pages/files/breadcrumbs";
 import { parentPath } from "../src/public/app/pages/files/helpers";
 
 /** The crumbs' paths, in order. */
 const paths = (path: string, root?: string) => pathCrumbs(path, root).map(c => c.path);
 /** The crumbs' names, in order. */
 const names = (path: string, root?: string) => pathCrumbs(path, root).map(c => c.name);
+
+describe("names with spaces at an edge", () => {
+  test("a folder named with a trailing space keeps it in its crumb and in its path", () => {
+    const crumbs = pathCrumbs("/srv/team ", "/");
+    expect(crumbs.at(-1)).toMatchObject({ name: "team ", path: "/srv/team ", current: true });
+    expect(pathCrumbs("/srv/team /child", "/")[2]).toMatchObject({ name: "team ", path: "/srv/team " });
+  });
+
+  test("an empty or blank path still reads as the root", () => {
+    expect(pathCrumbs("", "/").map(c => c.name)).toEqual(["/"]);
+    expect(pathCrumbs("   ", "/").map(c => c.name)).toEqual(["/"]);
+  });
+
+  test("typed text is trimmed, but the field left as it was is the folder's exact name", () => {
+    expect(submittedPath("  /srv/data  ", "/srv/team ")).toBe("/srv/data");
+    expect(submittedPath("/srv/team ", "/srv/team ")).toBe("/srv/team ");
+    expect(submittedPath("/srv/team ", "/srv/other")).toBe("/srv/team");
+  });
+});
 
 describe("dot segments", () => {
   test("a path typed with .. has the crumbs of the folder it opens, and Up goes to its parent", () => {

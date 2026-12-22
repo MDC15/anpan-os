@@ -59,6 +59,9 @@ reviews:
           so an answer for one is an answer for the other. They name the same folder, and
           differ only if it changes on disk between two requests a moment apart, as the slash
           spellings ("/a//c") already did.
+        - Files: "last folder" saved by a newer client for a folder whose name ends in a space is
+          restored by an older client (which trims it) as the unspaced sibling, if one exists.
+          It takes a client downgrade, such a folder name and that sibling.
         - A download already streaming while its tags are saved: the same file is rewritten
           under the reader, which may get a short file and fetch it again. Documented in the
           helper; a snapshot per download is not worth a rare overlap.
