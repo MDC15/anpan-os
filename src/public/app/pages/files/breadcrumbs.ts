@@ -45,6 +45,12 @@ export function submittedPath(draft: string, currentPath: string): string {
  * @param root - The file manager's root; crumbs above it are shown but not navigable.
  */
 export function pathCrumbs(path: string, root = "/"): Crumb[] {
+  // A relative path (a saved bookmark or start folder, which the server resolves from its own
+  // working directory) has no ancestors this page can name: drawn from "/", they would be
+  // other folders than the one shown. It is shown as it is.
+  if (path.trim() !== "" && !path.startsWith("/")) {
+    return [{ name: path, path, current: true, navigable: false }];
+  }
   // Only a blank path is read as the root: a folder's name may begin or end in a space.
   const clean = normalizePath(path.trim() === "" ? "/" : path);
   const names = clean.split("/").filter(Boolean);

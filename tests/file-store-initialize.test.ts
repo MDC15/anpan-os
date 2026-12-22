@@ -189,7 +189,10 @@ test("a relative path typed in the address bar is refused, and an earlier path s
   await store().navigateTo("/srv/a5");
   listDelay.set("/srv/slow5", 150);
   const going = store().navigateTo("/srv/slow5");
+  expect(store().loadingDir).toBe(true);
   store().refusePath("srv/b");
+  // Not left showing "Loading…" for a folder that is no longer wanted, while it finishes.
+  expect(store().loadingDir).toBe(false);
   await going;
   expect(listed).not.toContain("srv/b");
   expect(store().navError).toContain("srv/b");

@@ -26,6 +26,13 @@ describe("names with spaces at an edge", () => {
   });
 });
 
+describe("a relative current path", () => {
+  test("is shown as it is, with no ancestors to click: the server resolves it from its own directory, so \"/srv\" would be another folder", () => {
+    const crumbs = pathCrumbs("srv/team", "/");
+    expect(crumbs).toEqual([{ name: "srv/team", path: "srv/team", current: true, navigable: false }]);
+  });
+});
+
 describe("dot segments", () => {
   test("a path typed with .. has the crumbs of the folder it opens, and Up goes to its parent", () => {
     const crumbs = pathCrumbs("/DATA/media/..", "/DATA");

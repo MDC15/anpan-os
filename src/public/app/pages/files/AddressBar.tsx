@@ -224,7 +224,9 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
       className={`${barClass} relative overflow-hidden`}
       // The empty part of the bar (and the current folder's name) switch to editing, as in
       // Explorer; the folder buttons and the pencil do their own thing.
-      onClick={(e) => { if (!(e.target instanceof Element && e.target.closest("button"))) startEditing(); }}
+      // A click on the folder menu's backdrop (which closes it) bubbles up here through its
+      // portal: it is no click on the bar.
+      onClick={(e) => { if (!menuOpen && !(e.target instanceof Element && e.target.closest("button"))) startEditing(); }}
     >
       <nav aria-label="Breadcrumb" className="flex-1 min-w-0 h-full flex px-1">
         <ol ref={listRef} className="flex-1 min-w-0 flex items-center overflow-hidden cursor-text">

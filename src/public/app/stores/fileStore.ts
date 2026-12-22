@@ -1248,6 +1248,9 @@ export const useFileStore = create<FileState>((set, get) => ({
     wantedPath = null;
     listings.navigate();
     set({ navError: `Cannot open "${path}": a path starts with /` });
+    // The folder that was being opened is no longer wanted: "Loading…" stays only for a
+    // listing of the folder on screen.
+    if (!dirRequestsInFlight.has(get().currentPath)) set({ loadingDir: false });
     catchUpOnScreen();
   },
   setDrawerEntry:       (drawerEntry)  => set({ drawerEntry }),
