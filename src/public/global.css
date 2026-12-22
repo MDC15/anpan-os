@@ -29,6 +29,18 @@
   font-display: block;
 }
 
+/*
+ * A page's full height, less the Music Player's bar at the foot of the window while it shows.
+ * MusicShell sets --player-bar-h; pages use h-app / min-h-app in place of h-screen, and the
+ * body's padding keeps a page that scrolls as a whole (Files) clear of the bar too.
+ */
+@utility h-app {
+  height: calc(100dvh - var(--player-bar-h, 0px));
+}
+@utility min-h-app {
+  min-height: calc(100dvh - var(--player-bar-h, 0px));
+}
+
 /* Controls revealed on hover are always shown where there is no hover: phones and tablets. */
 @custom-variant no-hover (@media (hover: none));
 
@@ -41,6 +53,10 @@
 @layer base {
   button, a {
     cursor: pointer;
+  }
+
+  body {
+    padding-bottom: var(--player-bar-h, 0px);
   }
 
   /* Slim scrollbars, in the theme's colors (theme.css) */

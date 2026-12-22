@@ -27,6 +27,7 @@ import { UploadProgressDialog } from "./files/UploadProgressDialog";
 import { OperationProgressDialog } from "./files/OperationProgressDialog";
 import { FileInfoPanel }  from "./files/FileInfoPanel";
 import { FileBrowserConfigDialog } from "./files/FileBrowserConfigDialog";
+import { MusicMenuItems }  from "./files/MusicMenuItems";
 import { Id3EditorDialog } from "./files/Id3EditorDialog";
 
 /**
@@ -227,7 +228,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
   // ── Render ────────────────────────────────────────────────────────────────
 
   return (
-    <div className="min-h-screen bg-gray-950 text-white flex flex-col">
+    <div className="min-h-app bg-gray-950 text-white flex flex-col">
 
       <TopBar
         version={version}
@@ -589,6 +590,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
                 <CtxItem label="Open"   icon={<FolderOpen   size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); e.isDir ? void navigateTo(e.path) : void openFile(e); }} />
                 <CtxItem label="Rename" icon={<Pencil        size={14} />} onClick={() => { const e = ctxMenu.entry!; setRenamingPath(e.path); setRenameValue(e.name); setCtxMenu(null); }} />
                 <CtxSep />
+                <MusicMenuItems entry={ctxMenu.entry} targets={ctxTargets} onClose={() => setCtxMenu(null)} />
                 <CtxItem label={`Copy${ctxCount}`} icon={<Copy size={14} />} onClick={() => {
                   setClipboard("copy", ctxPaths); setCtxMenu(null);
                 }} />
