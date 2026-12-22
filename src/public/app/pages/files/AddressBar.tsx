@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ChevronRight, ChevronsLeft, Pencil } from "lucide-react";
+import { ChevronRight, ChevronsLeft, Pencil, X } from "lucide-react";
 import { AnchoredMenu } from "../../components/AnchoredMenu";
 import { firstVisibleCrumb, pathCrumbs, type Crumb } from "./breadcrumbs";
 
@@ -167,6 +167,19 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
           placeholder="/path/to/directory"
           aria-label="Path"
         />
+        {/* A way out that can be seen: Escape needs a keyboard, and tapping elsewhere does not
+            take focus from a text field on an iPhone. Pressing it must not move focus first
+            (the field losing it would end the editing before the click lands). */}
+        <button
+          type="button"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => stopEditing(true)}
+          aria-label="Back to the folder links"
+          title="Back (Esc)"
+          className="shrink-0 flex items-center justify-center w-7 h-6 pointer-coarse:w-11 pointer-coarse:h-11 mr-0.5 rounded text-gray-400 hover:text-white hover:bg-gray-800 transition-colors focus-visible:outline-2 focus-visible:outline-amber-500"
+        >
+          <X size={14} aria-hidden="true" />
+        </button>
       </form>
     );
   }
