@@ -8,7 +8,7 @@ import { DEFAULT_BRANDING, parseBranding, previewBranding } from "../../lib/bran
 import { savedSignInChoices, type SignInChoices, type SignInPlace } from "../../lib/sign-in-options";
 import { CARD_OPACITY_MAX, CARD_OPACITY_MIN, CARD_OPACITY_READABLE } from "../../../../constants/branding";
 import { useBrandingStore } from "../../stores/brandingStore";
-import { BrandingImageSlot } from "./BrandingImageSlot";
+import { BrandingImageSlot, type BrandingView } from "./BrandingImageSlot";
 import { SettingsWithPreview } from "./SettingsWithPreview";
 import { SignInPreview } from "./SignInPreview";
 
@@ -62,7 +62,7 @@ export function LoginScreenSection({ hidden }: { hidden: boolean }) {
   }, [adopt]);
   useEffect(() => { void load(); }, [load]);
 
-  /** After an image changed: refresh the view, but leave a title being typed alone. */
+  /** Read the view again, leaving a title being typed alone. */
   const refresh = useCallback(async () => {
     try {
       const { data } = await api.api.settings.branding.get();
@@ -71,6 +71,16 @@ export function LoginScreenSection({ hidden }: { hidden: boolean }) {
       // The change itself was confirmed by the image's own message; the next load catches up.
     }
   }, [adopt]);
+
+  /**
+   * After an image changed: adopt the view the server answered with, which is complete, so the
+   * confirmed change shows even if a second request would fail. Only an answer without one
+   * (it always has it) falls back to reading it again. A title being typed is left alone.
+   */
+  const changed = useCallback((answer: BrandingView | undefined) => {
+    if (answer) adopt(answer);
+    else void refresh();
+  }, [adopt, refresh]);
 
   if (!view) {
     return (
@@ -179,11 +189,11 @@ export function LoginScreenSection({ hidden }: { hidden: boolean }) {
         </Section>
 
         <Section title="Logo">
-          <BrandingImageSlot kind="logo" current={view.branding.logoUrl} onChanged={() => void refresh()} onPending={setPendingLogo} />
+          <BrandingImageSlot kind="logo" current={view.branding.logoUrl} onChanged={changed} onPending={setPendingLogo} />
         </Section>
 
         <Section title="Background image">
-          <BrandingImageSlot kind="background" current={view.branding.backgroundUrl} onChanged={() => void refresh()} onPending={setPendingBackground} />
+          <BrandingImageSlot kind="background" current={view.branding.backgroundUrl} onChanged={changed} onPending={setPendingBackground} />
         </Section>
 
         <Section

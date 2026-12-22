@@ -62,6 +62,21 @@ describe("parseBranding", () => {
   });
 });
 
+describe("the tab title follows the brand even when the browser reports it normalised", () => {
+  test("a title with a double space still counts as the brand's own, which document.title reads with one", () => {
+    // document.title collapses runs of ASCII whitespace and trims, so it never equals "Home  Server".
+    expect(nextTabTitle("Home Server", "Home  Server", "Other")).toBe("Other");
+    expect(nextTabTitle(" Home\t Server ", "Home  Server", "Other")).toBe("Other");
+  });
+  test("a page's own title is still left alone", () => {
+    expect(nextTabTitle("Terminal | Home Server", "Home  Server", "Other")).toBe("Terminal | Home Server");
+  });
+  test("the Terminal page's title follows a brand change that arrives while it is open", () => {
+    const previous = tabTitle("anpan-os", "Terminal");
+    expect(nextTabTitle("Terminal | anpan-os", previous, tabTitle("ser8", "Terminal"))).toBe("Terminal | ser8");
+  });
+});
+
 describe("the cache", () => {
   test("round trips", () => {
     const s = storage();

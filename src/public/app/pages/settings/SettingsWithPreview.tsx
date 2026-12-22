@@ -66,7 +66,7 @@ export function SettingsWithPreview({ title, description, hidden, previewTitle, 
           {preview}
         </aside>
       ) : (
-        <Dialog open={open} title={previewTitle} onClose={() => setOpen(false)} size="2xl" height="fill" fullScreenOnPhone>
+        <Dialog open={open} title={previewTitle} onClose={() => setOpen(false)} size="2xl" height="fill" fullScreenOnPhone trapFocus>
           {preview}
         </Dialog>
       )}

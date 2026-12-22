@@ -5,6 +5,9 @@ import { PRIMARY_BUTTON, QUIET_BUTTON } from "../account/styles";
 import { AnpanLogo } from "../../components/AnpanLogo";
 import { formatSize } from "../files/helpers";
 import { api } from "../../lib/api";
+
+/** The login-screen view the admin endpoints answer with (what the settings page adopts). */
+export type BrandingView = NonNullable<Awaited<ReturnType<typeof api.api.settings.branding.get>>["data"]>;
 import { shrinkImage, type ShrinkOptions } from "../../lib/image-resize";
 import {
   BACKGROUND_MAX_BYTES, LOGO_MAX_BYTES, type BrandingImageKind,
@@ -60,7 +63,8 @@ function Scrim() {
 export function BrandingImageSlot({ kind, current, onChanged, onPending }: {
   kind: BrandingImageKind;
   current: string | null;
-  onChanged: () => void;
+  /** Called with the complete view the server answered with, to adopt it as it is. */
+  onChanged: (view: BrandingView | undefined) => void;
   onPending?: (url: string | null) => void;
 }) {
   const spec = KINDS[kind];
@@ -116,14 +120,14 @@ export function BrandingImageSlot({ kind, current, onChanged, onPending }: {
     try {
       const extension = preview.blob.type === "image/jpeg" ? "jpg" : preview.blob.type.replace("image/", "") || "png";
       const file = new File([preview.blob], `${kind}.${extension}`, { type: preview.blob.type });
-      const { error: failed } = await endpoint.put({ file });
+      const { data, error: failed } = await endpoint.put({ file });
       if (failed) {
         setError((failed.value as { error?: string } | null)?.error ?? `Could not upload the ${spec.noun}`);
         return;
       }
       setPreview(null);
       setDone(`The ${spec.noun} was updated.`);
-      onChanged();
+      onChanged(data ?? undefined);
     } catch (e) {
       setError(e instanceof Error ? e.message : `Could not upload the ${spec.noun}`);
     } finally {
@@ -136,14 +140,14 @@ export function BrandingImageSlot({ kind, current, onChanged, onPending }: {
     setError("");
     setDone("");
     try {
-      const { error: failed } = await endpoint.delete();
+      const { data, error: failed } = await endpoint.delete();
       if (failed) {
         setError((failed.value as { error?: string } | null)?.error ?? `Could not remove the ${spec.noun}`);
         return;
       }
       setConfirmRemove(false);
       setDone(kind === "logo" ? "The logo was removed: the anpan icon is shown again." : "The background was removed.");
-      onChanged();
+      onChanged(data ?? undefined);
     } catch (e) {
       setError(e instanceof Error ? e.message : `Could not remove the ${spec.noun}`);
     } finally {

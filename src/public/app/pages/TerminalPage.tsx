@@ -8,7 +8,7 @@ import { PRIMARY_BUTTON, QUIET_BUTTON } from "./account/styles";
 import { TerminalLink, browserTerminalDeps, type TerminalStatus } from "../lib/terminal-link";
 import { useStacksStore } from "../stores/stacksStore";
 import { useBrandingStore } from "../stores/brandingStore";
-import { tabTitle } from "../lib/branding";
+import { nextTabTitle, tabTitle } from "../lib/branding";
 
 /** Bundled, see global.css: shell prompts draw with its icons. */
 const FONT = '"FiraCode Nerd Font Mono"';
@@ -55,8 +55,17 @@ export function TerminalPage({ onNavigate }: { onNavigate: (path: string) => voi
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
+    // The tab's title belongs to this page while it is open, named after the brand. The brand
+    // can still change meanwhile (its first load may answer after sign-in), so the title
+    // follows it, and on leaving the page the tab gets the brand as it is then.
     const pageTitle = document.title;
-    document.title = tabTitle(useBrandingStore.getState().title, "Terminal");
+    const brandAtStart = useBrandingStore.getState().title;
+    document.title = tabTitle(brandAtStart, "Terminal");
+    const unfollowBrand = useBrandingStore.subscribe((state, previous) => {
+      if (state.title !== previous.title) {
+        document.title = nextTabTitle(document.title, tabTitle(previous.title, "Terminal"), tabTitle(state.title, "Terminal"));
+      }
+    });
 
     const term = new Terminal({
       fontFamily: `${FONT}, ui-monospace, monospace`,
@@ -130,7 +139,8 @@ export function TerminalPage({ onNavigate }: { onNavigate: (path: string) => voi
       observer.disconnect();
       link.stop();
       term.dispose();
-      document.title = pageTitle;
+      unfollowBrand();
+      document.title = nextTabTitle(pageTitle, brandAtStart, useBrandingStore.getState().title);
     };
   }, []);
 

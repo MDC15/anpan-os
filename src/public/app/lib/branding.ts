@@ -47,7 +47,16 @@ export function tabTitle(brandTitle: string, page?: string): string {
  * named ("Terminal | ser8") is left to that page.
  */
 export function nextTabTitle(current: string, previous: string, next: string): string {
-  return current === previous ? next : current;
+  return asTabText(current) === asTabText(previous) ? next : current;
+}
+
+/**
+ * A title as `document.title` reads it back: runs of ASCII whitespace collapsed to one space,
+ * and trimmed (the HTML spec's "strip and collapse"). A stored title like "Home  Server" is
+ * therefore never equal to what the tab reports, and must be compared in this form.
+ */
+function asTabText(title: string): string {
+  return title.replace(/[\t\n\f\r ]+/g, " ").trim();
 }
 
 /** One image URL as the server forms it for `kind`; anything else, such as a tampered cache's, is null. */
