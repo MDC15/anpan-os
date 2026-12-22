@@ -61,11 +61,15 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
   const currentPathRef = useRef(currentPath);
   currentPathRef.current = currentPath;
 
+  /** Which editing session this is: one more each time the text field is opened anew. */
+  const session = useRef(0);
+
   const startEditing = useCallback(() => {
     setMenuOpen(false);
     // Already editing (Ctrl+L again): select all again, as a browser's address bar does.
     if (editingRef.current) { inputRef.current?.select(); return; }
     // Entering anew starts from the folder on screen.
+    session.current++;
     setDraft(currentPathRef.current);
     setEditing(true);
   }, []);
@@ -84,6 +88,7 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
   };
 
   const submit = async () => {
+    const mine = session.current;
     submittingRef.current = true;
     let opened: boolean;
     try {
@@ -91,7 +96,9 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
     } finally {
       submittingRef.current = false;
     }
-    if (opened) stopEditing(document.activeElement === inputRef.current);
+    // Escape, then the field opened again and another path typed, while this was still
+    // opening: that field is a new one, and this answer is not about it.
+    if (opened && mine === session.current) stopEditing(document.activeElement === inputRef.current);
   };
 
   // Ctrl+L, the address-bar shortcut of browsers, Explorer and Nautilus. Not taken from a
