@@ -58,6 +58,7 @@ Manage Docker Compose stacks, browse files, monitor system resources, and instal
 - **Auth** — JWT session login; bcrypt password storage; in-app password change
 - **OpenID Connect sign-in** — sign in through any OpenID Connect (OIDC) provider, such as Pocket ID, Authelia, Authentik or Keycloak, once your identity there is linked to your account. See [Authentication settings](#authentication-settings)
 - **Server settings** — how people sign in, changed in the browser without a restart: password everywhere or only on the local network, passkeys, requiring two-factor sign-in, OpenID Connect. See [Authentication settings](#authentication-settings)
+- **Login screen** — a title, logo and background image of your own on the sign-in, setup and passkey screens, and in the browser tab, so two machines are told apart. A theme switcher sits in the corner of those screens. See [Login screen](#login-screen)
 - **Account page** — avatar, password, two-factor sign-in, passkeys, Docker Hub sign-in and API keys in one place, opened from your name in the top bar
 - **API keys** — scoped Bearer tokens so scripts and AI agents can manage stacks through anpan-os, with an OpenAPI description of every route. See [API access](#api-access)
 - **MCP for AI agents** — Claude Code and other MCP clients manage apps through anpan-os at `/api/mcp`, with tools limited by the API key's scope. See [MCP access](#mcp-access)
@@ -352,7 +353,7 @@ A request outside the key's scope gets **403**; a wrong, revoked or expired key 
 Things to know:
 
 - **Treat any `operate` or `full` key like a root password.** A key that can deploy a compose file can mount any host path into a container.
-- **Keys cannot manage keys, change the password, or touch the avatar.** Those routes accept only a signed-in browser.
+- **Keys cannot manage keys, change the password, touch the avatar, or change server settings** (authentication, the login screen). Those routes accept only a signed-in browser.
 - **Changing your password revokes every API key**, the same way it signs out every browser.
 - Each key shows when and from which address it was last used. Every write made with a key is logged as `[api-key] <name> (<id>) <METHOD> <path>` in the service log (`journalctl -u anpan-os`).
 - **Installs, deploys, updates, repairs and CasaOS migrations start a job** and answer `202` with it (`409` with the job in the way when that stack is busy). Follow it with `GET /api/jobs/<id>` (status and log so far) or the event stream `GET /api/jobs/stream` (`curl -N`); stop it with `POST /api/jobs/<id>/cancel`. Compress and extract jobs name files in their titles and logs, so only a `full` key sees them: to a `read` or `operate` key they are not listed, not streamed, and answer `404`. Container logs still stream as Server-Sent Events.
@@ -415,6 +416,19 @@ Any provider that follows OpenID Connect works; the steps use Pocket ID as the e
 5. In **Account → Security**, press **Link** (it is named after the button label, e.g. **Link OpenID Connect**). Only identities linked there can sign in: anpan-os matches the identity's issuer and subject, never an email address or username, so an account at the provider that you did not link gets a refusal. Linking also counts as a successful test.
 
 A provider that runs on this same machine behind the reverse proxy, as Pocket ID often does, is only as available as they are; keep the password on the local network, or a passkey, as the way back in.
+
+
+---
+
+## Login screen
+
+**Server settings → Login screen** changes what everyone sees before they sign in, and it takes effect as soon as it is saved:
+
+- **Title**, shown instead of "anpan-os" as the heading and in the browser tab (so two tabs for two machines are told apart). Blank brings "anpan-os" back, at most 60 characters. anpan-os never puts the machine's name there by itself: the sign-in page can be reached from the internet through a tunnel, and must not announce the host name. **Use this machine's name** fills the field from the host name (without a trailing `.local`), and you then save it.
+- **Logo**, in place of the anpan icon: PNG, JPEG or WebP, up to 1 MB (the browser shrinks a bigger one to 512 px first).
+- **Background image**, behind the sign-in card under a dark layer, so the card and heading stay readable in the light and dark theme: PNG, JPEG or WebP, up to 5 MB (the browser shrinks it to at most 1920 px on its longer side first). SVG is not accepted.
+
+Remove an image and the anpan icon or the plain background comes back. The title, logo and background are **public**: anyone who can reach the server sees them with no sign-in, so put nothing private in them. The images are kept in `branding/` under the runtime directory. They are not part of a system backup (the title is): after a restore, upload them again.
 
 ---
 

@@ -1,25 +1,41 @@
 import { useEffect, useRef, useState } from "react";
-import { LockKeyhole, Settings2, type LucideIcon } from "lucide-react";
+import { LayoutGrid, LockKeyhole, LogIn, Palette, Settings2, type LucideIcon } from "lucide-react";
 import { TopBar } from "./home/TopBar";
 import { AuthenticationSection } from "./settings/AuthenticationSection";
+import { LoginScreenSection } from "./settings/LoginScreenSection";
+import { MainAppSection } from "./settings/MainAppSection";
 import { TARGET } from "./account/styles";
 import { useRouter } from "../router";
 import { useStacksStore } from "../stores/stacksStore";
 
 /**
- * The Server settings screen's sections, in sidebar order. Each lives at `/settings/<id>`.
- * One for now; a new section is a line here and a pane below.
+ * The Server settings screen's sections, in sidebar order. Each lives at `/settings/<id>`; one
+ * in a group is listed under that group's heading, and its id carries the group's path.
+ * A new section is a line here and a pane below.
  */
 const SECTIONS = [
   { id: "authentication", label: "Authentication", icon: LockKeyhole },
-] as const satisfies ReadonlyArray<{ id: string; label: string; icon: LucideIcon }>;
+  { id: "appearance/login-screen", label: "Login screen", icon: LogIn, group: "appearance" },
+  { id: "appearance/main-app", label: "Main app", icon: LayoutGrid, group: "appearance" },
+] as const satisfies ReadonlyArray<{ id: string; label: string; icon: LucideIcon; group?: GroupId }>;
+
+/** The sidebar's group headings: a label, not a page of their own. */
+const GROUPS = {
+  appearance: { label: "Appearance", icon: Palette },
+} as const satisfies Record<string, { label: string; icon: LucideIcon }>;
+type GroupId = keyof typeof GROUPS;
 
 type SectionId = (typeof SECTIONS)[number]["id"];
 
-/** The section a path asks for. Plain `/settings`, and anything unknown, is the first. */
+/**
+ * The section a path asks for. Plain `/settings`, and anything unknown, is the first; a group's
+ * own path (`/settings/appearance`) is its first section.
+ */
 function sectionFromPath(path: string): SectionId {
-  const segment = path.split("/")[2] ?? "";
-  return SECTIONS.find(s => s.id === segment)?.id ?? SECTIONS[0].id;
+  const rest = path.split("/").slice(2).filter(Boolean).join("/");
+  return SECTIONS.find(s => s.id === rest)?.id
+    ?? SECTIONS.find(s => "group" in s && s.group === rest)?.id
+    ?? SECTIONS[0].id;
 }
 
 /**
@@ -70,15 +86,26 @@ export function ServerSettingsPage({ onNavigate }: { onNavigate: (path: string) 
 
           <nav ref={navRef} aria-label="Server settings" className="shrink-0">
             <ul className="flex md:flex-col gap-1">
-              {SECTIONS.map(({ id, label, icon: Icon }) => {
+              {SECTIONS.map((section, i) => {
+                const { id, label, icon: Icon } = section;
+                const group = "group" in section ? section.group : undefined;
+                const previous = SECTIONS[i - 1];
+                // A group's heading before its first section. On a narrow screen, where the
+                // sidebar is a row, the heading is left out and its sections stand in the row.
+                const heading = group && (!previous || !("group" in previous) || previous.group !== group) ? GROUPS[group] : null;
                 const active = id === current;
                 return (
-                  <li key={id}>
+                  <li key={id} className="md:contents">
+                    {heading && (
+                      <p className="hidden md:flex items-center gap-2.5 px-3 pt-3 pb-1 text-[11px] font-semibold uppercase tracking-wide text-gray-500">
+                        <heading.icon size={13} aria-hidden="true" /> {heading.label}
+                      </p>
+                    )}
                     <a
                       href={`/settings/${id}`}
                       onClick={e => open(e, id)}
                       aria-current={active ? "page" : undefined}
-                      className={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm whitespace-nowrap transition-colors ${TARGET} ${
+                      className={`flex items-center gap-2.5 px-3 ${group ? "md:pl-7" : ""} py-2 rounded-lg text-sm whitespace-nowrap transition-colors ${TARGET} ${
                         active
                           ? "bg-gray-800 text-white font-medium shadow-[inset_0_-2px_0_var(--ink-amber-400)] md:shadow-[inset_3px_0_0_var(--ink-amber-400)]"
                           : "text-gray-400 hover:text-white hover:bg-gray-800/60"
@@ -96,6 +123,8 @@ export function ServerSettingsPage({ onNavigate }: { onNavigate: (path: string) 
 
         <main className="flex-1 min-w-0 overflow-y-auto p-4 sm:p-6">
           {shown("authentication") && <AuthenticationSection hidden={current !== "authentication"} onNavigate={onNavigate} />}
+          {shown("appearance/login-screen") && <LoginScreenSection hidden={current !== "appearance/login-screen"} />}
+          {shown("appearance/main-app") && <MainAppSection hidden={current !== "appearance/main-app"} />}
         </main>
       </div>
     </div>
