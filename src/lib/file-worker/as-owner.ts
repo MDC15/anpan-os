@@ -18,7 +18,7 @@ import { constants, type Stats } from "node:fs";
 import { lstat, open, realpath, stat, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { compressToZip, extractArchive, workspaceOptions, type ArchiveLimits, type ArchiveReporter } from "../archives";
-import { removeEnvFile, writeEnvFile, assertEnvFileName } from "../env-files";
+import { EnvFileError, readEnvFile, removeEnvFile, writeEnvFile, assertEnvFileName } from "../env-files";
 import { JobError } from "../jobs";
 import { KeyedLock } from "../keyed-lock";
 import { SYSTEM_PATH } from "../platform";
@@ -222,4 +222,48 @@ export async function writeEnvFileAsOwner(dir: string, name: string, content: st
 export async function removeEnvFileAsOwner(dir: string, name: string): Promise<void> {
   assertEnvFileName(name);
   return envAsOwner(dir, name, { op: "remove-env", dir, name }, held => removeEnvFile(held, name));
+}
+
+/** The operations {@link saveEnvFileKeepingOld} performs; replaced in tests. */
+interface SaveOps {
+  /** The save itself. */
+  write?: (dir: string, name: string, content: string) => Promise<void>;
+  /** Putting the old state back: its content, or null for the file not having existed. */
+  restore?: (dir: string, name: string, before: string | null) => Promise<void>;
+}
+
+/**
+ * Write the env file `name` for a save outside any deploy, and put back what it held if the
+ * write fails in a way that may have changed it.
+ *
+ * A write is in place, so one that fails part way (a worker killed for overrunning its time
+ * cannot put the old content back itself) leaves the new content over the start of the old.
+ * A deploy takes a snapshot first and rolls back from it; this does the same for a plain save.
+ * A refusal (an EnvFileError) is decided before a byte is written, and is passed on as it is,
+ * with nothing put back. If the old content cannot be put back either, the error says so.
+ */
+export async function saveEnvFileKeepingOld(
+  dir: string, name: string, content: string, ops: SaveOps = {},
+): Promise<void> {
+  const write = ops.write ?? writeEnvFileAsOwner;
+  const restore = ops.restore ?? ((d, n, before) => before === null ? removeEnvFileAsOwner(d, n) : writeEnvFileAsOwner(d, n, before));
+  // Read by the server itself, as the env file routes read it (see readEnvFile), and before
+  // the write. A refusal here is the same one the write would have given.
+  const before = await readEnvFile(dir, name);
+  try {
+    await write(dir, name, content);
+  } catch (err) {
+    if (err instanceof EnvFileError) throw err;
+    const reason = err instanceof Error ? err.message : String(err);
+    let putBack = true;
+    try {
+      await restore(dir, name, before);
+    } catch {
+      putBack = false;
+    }
+    throw new Error(
+      putBack ? reason : `${reason}. ${name} could not be put back as it was and may be left partly written: check it.`,
+      { cause: err },
+    );
+  }
 }

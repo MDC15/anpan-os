@@ -40,9 +40,12 @@ function parseIds(text: string | null): number[] | null {
  *
  * A uid with no account (files made inside a container, or by a removed user) is run as
  * that uid with `folderGid`, the group of the folder it owns, and no other group: the
- * kernel's checks then work as well as for any user, and it is given no group it may not be
- * in. The name `id` returns is checked to lead back to `uid`, since a name made of digits
- * could otherwise be taken for another account's uid.
+ * kernel's checks then work as well as for any user. The folder's group is a guess at what
+ * the owner may use, not proof of it, and it is taken on the strength of who can make it so:
+ * only root, or a user in that group, can give a folder a group (as in a container whose
+ * processes run as an arbitrary uid with group 0), so it reflects what the system's owner
+ * set up. The name `id` returns is checked to lead back to `uid`, since a name made of
+ * digits could otherwise be taken for another account's uid.
  */
 export async function lookupIdentity(uid: number, folderGid: number): Promise<Identity> {
   const unknown: Identity = { uid, gid: folderGid, groups: [], name: null };

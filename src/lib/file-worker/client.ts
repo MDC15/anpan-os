@@ -162,8 +162,10 @@ export async function runInWorker(who: Identity, request: WorkerRequest, host: W
   const stderrTail: string[] = [];
   const timers: Timer[] = [];
   const kill = (why: string) => {
-    if (proc.exitCode !== null || proc.signalCode !== null) return;
+    // Recorded even when the worker has already exited: a second answer or a line too long can
+    // still be read from its output after that, and a result with them is not to be trusted.
     protocolError ??= why;
+    if (proc.exitCode !== null || proc.signalCode !== null) return;
     proc.kill("SIGKILL");
   };
 

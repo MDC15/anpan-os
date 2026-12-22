@@ -8,7 +8,7 @@
 import { test, expect, describe, beforeAll, beforeEach, afterAll, spyOn } from "bun:test";
 import { join, resolve } from "node:path";
 import type { Stats } from "node:fs";
-import { chown, link, lstat, mkdir, open, readdir, rm, stat, symlink, chmod, writeFile, type FileHandle } from "node:fs/promises";
+import { chown, link, lstat, mkdir, open, readdir, rm, stat, symlink, chmod, type FileHandle } from "node:fs/promises";
 import { createApp } from "../src/app";
 import { TEST_JWT, loginAs } from "./helpers";
 import { DEFAULT_ENV_FILE, envFileRefs, isEnvFileName, sortEnvFiles } from "../src/constants/env-file";
@@ -27,7 +27,7 @@ const outside = join(config.composeFolder, "..", "envf-outside.env");
 beforeEach(async () => {
   await rm(dir, { recursive: true, force: true });
   await mkdir(dir, { recursive: true });
-  await writeFile(outside, "SECRET=outside\n");
+  await Bun.write(outside, "SECRET=outside\n");
 });
 afterAll(async () => {
   await rm(dir, { recursive: true, force: true });
@@ -105,14 +105,14 @@ describe("env file names", () => {
 
 describe("listing", () => {
   test("regular *.env files, .env first; links, folders and other names are left out", async () => {
-    await writeFile(join(dir, ".env"), "A=1\n");
-    await writeFile(join(dir, "oidc.env"), "B=1\n");
-    await writeFile(join(dir, "gopeed.env"), "C=1\n");
-    await writeFile(join(dir, "notes.txt"), "x");
-    await writeFile(join(dir, "gopeed.env.bak"), "x");
+    await Bun.write(join(dir, ".env"), "A=1\n");
+    await Bun.write(join(dir, "oidc.env"), "B=1\n");
+    await Bun.write(join(dir, "gopeed.env"), "C=1\n");
+    await Bun.write(join(dir, "notes.txt"), "x");
+    await Bun.write(join(dir, "gopeed.env.bak"), "x");
     await mkdir(join(dir, "folder.env"));
     await symlink(outside, join(dir, "linked.env"));
-    await writeFile(join(dir, "docker-compose.yml"),
+    await Bun.write(join(dir, "docker-compose.yml"),
       "services:\n  web:\n    image: nginx\n    env_file:\n      - gopeed.env\n      - path: ./later.env\n        required: false\n      - ../escape.env\n");
 
     const listing = await listEnvFiles(dir);
@@ -124,14 +124,14 @@ describe("listing", () => {
 
   test("a folder that does not exist is null; a compose file that does not parse names nothing", async () => {
     expect(await listEnvFiles(join(dir, "nope"))).toBeNull();
-    await writeFile(join(dir, "docker-compose.yml"), "services: [unclosed");
+    await Bun.write(join(dir, "docker-compose.yml"), "services: [unclosed");
     expect(await listEnvFiles(dir)).toEqual({ files: [], referenced: [] });
   });
 });
 
 describe("reading", () => {
   test("returns the content, or null when the file does not exist", async () => {
-    await writeFile(join(dir, "gopeed.env"), "TOKEN=abc\n");
+    await Bun.write(join(dir, "gopeed.env"), "TOKEN=abc\n");
     expect(await readEnvFile(dir, "gopeed.env")).toBe("TOKEN=abc\n");
     expect(await readEnvFile(dir, "missing.env")).toBeNull();
   });
@@ -158,7 +158,7 @@ describe("writing", () => {
   });
 
   test("an existing file keeps its mode", async () => {
-    await writeFile(join(dir, "shared.env"), "OLD=1\n");
+    await Bun.write(join(dir, "shared.env"), "OLD=1\n");
     await chmod(join(dir, "shared.env"), 0o640);
     await writeEnvFile(dir, "shared.env", "NEW=1\n");
     expect(await Bun.file(join(dir, "shared.env")).text()).toBe("NEW=1\n");
@@ -188,7 +188,7 @@ describe("writing", () => {
 
   test("an existing file is written in place: the same file, so its owner, mode and ACLs stay", async () => {
     const path = join(dir, "shared.env");
-    await writeFile(path, "OLD=1\nLONGER=old content\n");
+    await Bun.write(path, "OLD=1\nLONGER=old content\n");
     await chmod(path, 0o640);
     const before = await stat(path);
     await writeEnvFile(dir, "shared.env", "NEW=1\n");
@@ -201,7 +201,7 @@ describe("writing", () => {
   });
 
   test("a file with another hard link is refused, and neither name changes", async () => {
-    await writeFile(outside, "SECRET=outside\n");
+    await Bun.write(outside, "SECRET=outside\n");
     await link(outside, join(dir, "linked.env"));
     await expect(writeEnvFile(dir, "linked.env", "PWNED=1\n")).rejects.toThrow(/other hard links/);
     expect(await Bun.file(outside).text()).toBe("SECRET=outside\n");
@@ -209,7 +209,7 @@ describe("writing", () => {
 
   test("a write that fails midway puts the old content back", async () => {
     const path = join(dir, "half.env");
-    await writeFile(path, "OLD=1\n");
+    await Bun.write(path, "OLD=1\n");
     const realTruncate = fileHandleProto.truncate;
     let calls = 0;
     const spy = spyOn(fileHandleProto, "truncate").mockImplementation(async function (this: FileHandle, len?: number) {
@@ -226,7 +226,7 @@ describe("writing", () => {
 
   test("saves of one file at once are taken one at a time, so it ends as one whole value", async () => {
     const path = join(dir, "busy.env");
-    await writeFile(path, "OLD=1\n");
+    await Bun.write(path, "OLD=1\n");
     const values = Array.from({ length: 12 }, (_, i) => `V${i}=${"x".repeat((i * 37) % 200)}\n`);
     await Promise.all(values.map(v => writeEnvFileAsOwner(dir, "busy.env", v)));
     expect(values).toContain(await Bun.file(path).text());
@@ -277,7 +277,7 @@ describe("writing", () => {
   });
 
   test("a file already owned as a new one would be is saved without a chown", async () => {
-    await writeFile(join(dir, "mine.env"), "OLD=1\n");
+    await Bun.write(join(dir, "mine.env"), "OLD=1\n");
     const chownSpy = spyOn(fileHandleProto, "chown");
     try {
       await writeEnvFile(dir, "mine.env", "NEW=1\n");
@@ -305,8 +305,8 @@ describe("routes", () => {
   const base = `/api/compose/stacks/${STACK}`;
 
   test("GET envfiles lists the stack's env files, their folder, and whether Files may open it", async () => {
-    await writeFile(join(dir, ".env"), "A=1\n");
-    await writeFile(join(dir, "gopeed.env"), "B=1\n");
+    await Bun.write(join(dir, ".env"), "A=1\n");
+    await Bun.write(join(dir, "gopeed.env"), "B=1\n");
     const res = await call("GET", `${base}/envfiles`);
     expect(res.status).toBe(200);
     expect(res.body.files).toEqual([".env", "gopeed.env"]);
@@ -316,8 +316,8 @@ describe("routes", () => {
   });
 
   test("GET envfile reads .env only; GET envfiles/:file reads the file it names", async () => {
-    await writeFile(join(dir, DEFAULT_ENV_FILE), "A=1\n");
-    await writeFile(join(dir, "gopeed.env"), "B=1\n");
+    await Bun.write(join(dir, DEFAULT_ENV_FILE), "A=1\n");
+    await Bun.write(join(dir, "gopeed.env"), "B=1\n");
     expect((await call("GET", `${base}/envfile`)).body).toEqual({ content: "A=1\n" });
     // A query on the .env route names nothing: it is not read as a file name.
     expect((await call("GET", `${base}/envfile?file=gopeed.env`)).body).toEqual({ content: "A=1\n" });
@@ -331,7 +331,7 @@ describe("routes", () => {
     expect(await Bun.file(join(dir, ".env")).text()).toBe("A=2\n");
     expect(await modeOf(join(dir, ".env"))).toBe(0o600);
 
-    await writeFile(join(dir, "oidc.env"), "OLD=1\n");
+    await Bun.write(join(dir, "oidc.env"), "OLD=1\n");
     await chmod(join(dir, "oidc.env"), 0o640);
     expect((await call("PUT", `${base}/envfiles/oidc.env`, { content: "NEW=1\n" })).status).toBe(200);
     expect(await Bun.file(join(dir, "oidc.env")).text()).toBe("NEW=1\n");
@@ -372,8 +372,8 @@ describe("routes", () => {
   });
 
   test("a redeploy started during a PUT waits for it, so its rollback cannot erase the write", async () => {
-    await writeFile(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
-    await writeFile(join(dir, "oidc.env"), "OLD=1\n");
+    await Bun.write(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
+    await Bun.write(join(dir, "oidc.env"), "OLD=1\n");
     // The PUT's write stalls until the redeploy has been started.
     let writing!: () => void;
     const started = new Promise<void>(r => { writing = r; });
@@ -411,8 +411,8 @@ describe("routes", () => {
   });
 
   test("a redeploy whose env write fails midway still puts that file back as it was", async () => {
-    await writeFile(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
-    await writeFile(join(dir, "oidc.env"), "OLD=1\n");
+    await Bun.write(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
+    await Bun.write(join(dir, "oidc.env"), "OLD=1\n");
     // The write lands, then fails, and so does its own attempt to undo itself: what a worker
     // killed midway leaves. Later truncates (the rollback's) work.
     const realTruncate = fileHandleProto.truncate;
@@ -441,7 +441,7 @@ describe("routes", () => {
   });
 
   test("a redeploy whose env write is refused leaves that name out of its rollback", async () => {
-    await writeFile(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
+    await Bun.write(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
     // Readable, so the redeploy takes its snapshot; refused when written, before a byte goes in.
     await link(outside, join(dir, "linked.env"));
     const spies = [
@@ -475,7 +475,7 @@ describe("routes", () => {
   });
 
   test("a deploy with an env file name that is not one is refused before any job", async () => {
-    await writeFile(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
+    await Bun.write(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
     // The deploy route needs Docker; say it is there, without asking the real one.
     const available = spyOn(commands, "isAvailable").mockResolvedValue(true);
     try {
@@ -491,7 +491,7 @@ describe("routes", () => {
   });
 
   test("a deploy with env file names that differ only in case is refused before any job", async () => {
-    await writeFile(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
+    await Bun.write(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
     const available = spyOn(commands, "isAvailable").mockResolvedValue(true);
     try {
       const envFiles = { "app.env": "A=1\n", "APP.env": "A=2\n" };
@@ -508,7 +508,7 @@ describe("routes", () => {
   test("a stack named in another case than its folder is 404, for reading and writing", async () => {
     // A job holds the stack by name as given, so `ENVF-STACK` must not reach the folder
     // `envf-stack`, as it would on a case-insensitive filesystem.
-    await writeFile(join(dir, DEFAULT_ENV_FILE), "A=1\n");
+    await Bun.write(join(dir, DEFAULT_ENV_FILE), "A=1\n");
     const other = `/api/compose/stacks/${STACK.toUpperCase()}`;
     expect((await call("GET", `${other}/envfile`)).status).toBe(404);
     expect((await call("GET", `${other}/envfiles/.env`)).status).toBe(404);
@@ -520,7 +520,7 @@ describe("routes", () => {
   });
 
   test("a redeploy of a stack named in another case than its folder is 404, before any job", async () => {
-    await writeFile(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
+    await Bun.write(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
     const available = spyOn(commands, "isAvailable").mockResolvedValue(true);
     try {
       const res = await call("PUT", `/api/compose/stacks/${STACK.toUpperCase()}/file`, {
@@ -542,13 +542,13 @@ describe("routes", () => {
     const inner = join(config.composeFolder, "envf-inner-link");
     await rm(away, { recursive: true, force: true });
     await mkdir(away, { recursive: true });
-    await writeFile(join(away, DEFAULT_ENV_FILE), "SECRET=away\n");
-    await writeFile(join(away, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
+    await Bun.write(join(away, DEFAULT_ENV_FILE), "SECRET=away\n");
+    await Bun.write(join(away, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
     await rm(link, { force: true });
     await symlink(resolve(away), link);
     await rm(inner, { force: true });
     await symlink(resolve(dir), inner);
-    await writeFile(join(dir, DEFAULT_ENV_FILE), "A=1\n");
+    await Bun.write(join(dir, DEFAULT_ENV_FILE), "A=1\n");
     const available = spyOn(commands, "isAvailable").mockResolvedValue(true);
     try {
       const out = "/api/compose/stacks/envf-link";

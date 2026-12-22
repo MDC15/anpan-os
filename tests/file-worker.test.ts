@@ -1,5 +1,5 @@
 import { test, expect, describe, beforeEach, afterEach } from "bun:test";
-import { chmodSync, chownSync, existsSync, realpathSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, existsSync, realpathSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_ARCHIVE_LIMITS, listZip } from "../src/lib/archives";
@@ -8,7 +8,7 @@ import { JobError } from "../src/lib/jobs";
 import { currentIdentity, identityProblem, lookupIdentity } from "../src/lib/file-worker/identity";
 import { fileWorkerPolicy, launchCommand, runInWorker, workerCommand, workerTimings } from "../src/lib/file-worker/client";
 import {
-  compressAsOwner, extractAsOwner, holdFolder, removeEnvFileAsOwner, trustedPathTo, writeEnvFileAsOwner, type ArchiveJob,
+  compressAsOwner, extractAsOwner, holdFolder, removeEnvFileAsOwner, saveEnvFileKeepingOld, trustedPathTo, writeEnvFileAsOwner, type ArchiveJob,
 } from "../src/lib/file-worker/as-owner";
 import { MAX_LINE_BYTES, parseHello, parseWorkerMessage, readLines, type Identity, type WorkerRequest } from "../src/lib/file-worker/protocol";
 import { makeZip } from "./archive-fixtures";
@@ -166,8 +166,8 @@ describe("holding a folder", () => {
       expect(held.path).toMatch(/^\/proc\/self\/fd\/\d+$/);
       renameSync(dest, `${dest}-moved`);
       symlinkSync(root, dest);
-      writeFileSync(join(held.path, "a.txt"), "x");
-      expect(readFileSync(join(`${dest}-moved`, "a.txt"), "utf8")).toBe("x");
+      await Bun.write(join(held.path, "a.txt"), "x");
+      expect(await Bun.file(join(`${dest}-moved`, "a.txt")).text()).toBe("x");
       expect(existsSync(join(root, "a.txt"))).toBe(false);
     } finally {
       await held.close();
@@ -221,24 +221,75 @@ describe("holding a folder", () => {
 describe("env files through the worker", () => {
   test("a write and a removal round-trip", async () => {
     await writeEnvFileAsOwner(dest, ".env", "A=1\n");
-    expect(readFileSync(join(dest, ".env"), "utf8")).toBe("A=1\n");
+    expect(await Bun.file(join(dest, ".env")).text()).toBe("A=1\n");
     expect(statSync(join(dest, ".env")).mode & 0o777).toBe(0o600);
     await writeEnvFileAsOwner(dest, ".env", "A=2\n");
-    expect(readFileSync(join(dest, ".env"), "utf8")).toBe("A=2\n");
+    expect(await Bun.file(join(dest, ".env")).text()).toBe("A=2\n");
     await removeEnvFileAsOwner(dest, ".env");
     expect(readdirSync(dest)).toEqual([]);
   });
 
   test("a refusal comes back as the same EnvFileError, with its status", async () => {
     const outside = join(root, "outside.env");
-    writeFileSync(outside, "SECRET=1\n");
+    await Bun.write(outside, "SECRET=1\n");
     symlinkSync(outside, join(dest, "linked.env"));
     const err = await writeEnvFileAsOwner(dest, "linked.env", "PWNED=1\n").catch((e: unknown) => e);
     expect(err).toBeInstanceOf(EnvFileError);
     expect((err as EnvFileError).status).toBe(422);
-    expect(readFileSync(outside, "utf8")).toBe("SECRET=1\n");
+    expect(await Bun.file(outside).text()).toBe("SECRET=1\n");
     // A bad name is refused before any worker starts.
     await expect(writeEnvFileAsOwner(dest, "../x.env", "X=1\n")).rejects.toMatchObject({ status: 422 });
+  });
+
+  describe("a save that fails part way", () => {
+    /** A write that overwrites the start of the file with half the new content, then fails as a killed worker does. */
+    const dying = (path: string) => async () => {
+      await Bun.write(path, "NEW=1\nHALF");
+      throw new Error("The file worker took too long and was killed");
+    };
+
+    test("puts the old content back, as a deploy's rollback does", async () => {
+      const path = join(dest, ".env");
+      await Bun.write(path, "OLD=1\nKEEP=2\n");
+      const err = await saveEnvFileKeepingOld(dest, ".env", "NEW=1\n", { write: dying(path) }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toContain("took too long");
+      expect(await Bun.file(path).text()).toBe("OLD=1\nKEEP=2\n");
+    });
+
+    test("removes a file the save was creating", async () => {
+      const path = join(dest, ".env");
+      await saveEnvFileKeepingOld(dest, ".env", "NEW=1\n", { write: dying(path) }).catch(() => {});
+      expect(existsSync(path)).toBe(false);
+    });
+
+    test("says so when the old content could not be put back either", async () => {
+      const path = join(dest, ".env");
+      await Bun.write(path, "OLD=1\n");
+      const err = await saveEnvFileKeepingOld(dest, ".env", "NEW=1\n", {
+        write: dying(path),
+        restore: async () => { throw new Error("stalled again"); },
+      }).catch((e: unknown) => e);
+      expect((err as Error).message).toContain("took too long");
+      expect((err as Error).message).toMatch(/partly written/i);
+    });
+
+    test("a refusal is passed on as it is, and nothing is put back over a file it never changed", async () => {
+      const path = join(dest, ".env");
+      await Bun.write(path, "OLD=1\n");
+      let restored = 0;
+      const err = await saveEnvFileKeepingOld(dest, ".env", "NEW=1\n", {
+        write: async () => { throw new EnvFileError("not saved", 422); },
+        restore: async () => { restored++; },
+      }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(EnvFileError);
+      expect(restored).toBe(0);
+    });
+
+    test("with nothing wrong it is an ordinary save", async () => {
+      await saveEnvFileKeepingOld(dest, ".env", "A=1\n");
+      expect(await Bun.file(join(dest, ".env")).text()).toBe("A=1\n");
+    });
   });
 
   test("a worker cancelled before the change starts leaves the file alone", async () => {
@@ -279,7 +330,7 @@ describe("archives through the worker", () => {
   test("compress: the zip is written and named as in-process", async () => {
     const src = join(root, "music");
     mkdirSync(src);
-    writeFileSync(join(src, "song.flac"), "flac");
+    await Bun.write(join(src, "song.flac"), "flac");
     const out = await compressAsOwner(fakeJob(), [src], dest, DEFAULT_ARCHIVE_LIMITS, "/");
     expect(out).toBe(join(dest, "music.zip"));
     const names = (await listZip(Bun.file(out), "music.zip", DEFAULT_ARCHIVE_LIMITS)).map(e => e.name).sort();
@@ -328,7 +379,7 @@ describe("archives through the worker", () => {
     if (process.geteuid?.() === 0) return;   // root reads it regardless
     const src = join(root, "private");
     mkdirSync(src);
-    writeFileSync(join(src, "secret.txt"), "x");
+    await Bun.write(join(src, "secret.txt"), "x");
     chmodSync(join(src, "secret.txt"), 0o000);
     await expect(compressAsOwner(fakeJob(), [src], dest, DEFAULT_ARCHIVE_LIMITS, "/"))
       .rejects.toThrow(/permission denied.*anpan-os works in this folder as/i);

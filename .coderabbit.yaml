@@ -62,6 +62,13 @@ reviews:
         - Files: a "last folder" or bookmark saved by a newer client for a folder whose name ends
           in a space is opened by an older client (which trims it) as the unspaced sibling, if
           one exists. It takes a client downgrade, such a folder name and that sibling.
+        - File worker: an owner with no account (a container's uid) runs with its folder's group.
+          The group is the folder's, which only root or a member can set; group 0 on such a
+          folder is the usual arrangement for containers run as an arbitrary uid. Refusing it
+          would stop those folders working, and it grants no group the system's owner did not.
+        - File worker: archive helpers work in the held folder as /proc/self/fd/N in this process
+          (no external tool is started with the path). The files root is only checked against
+          the archive and the sources, never the destination, which the route has guarded.
         - A download already streaming while its tags are saved: the same file is rewritten
           under the reader, which may get a short file and fetch it again. Documented in the
           helper; a snapshot per download is not worth a rare overlap.

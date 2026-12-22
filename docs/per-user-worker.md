@@ -143,7 +143,10 @@ Removed, because it existed only since root did the writing everywhere:
   cannot interleave. A deploy records each env file in its rollback set *before* writing it,
   so a write that fails midway (a worker killed for overrunning its time cannot undo itself)
   is put back from the deploy's snapshot; only a refusal (`EnvFileError`, decided before a
-  byte is written) is taken out again. The cost: an outside reader could see a half-written
+  byte is written) is taken out again. A plain save (the env file routes, outside a deploy)
+  does the same on its own: it reads the file first and, if the write fails for any reason but
+  a refusal, writes the old content back (or removes a file it was creating), and says so in
+  its error if it could not. The cost: an outside reader could see a half-written
   file for a moment (the job system keeps anpan-os's own Compose runs off a stack while its
   files are written). The "owner cannot be kept, refuse" path is gone with the rename.
 
