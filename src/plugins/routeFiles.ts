@@ -13,6 +13,7 @@ import { DEFAULT_ARCHIVE_LIMITS, archiveKind, compressToZip, extractArchive } fr
 import { parseFile } from "music-metadata";
 import NodeID3 from "node-id3";
 import { ART_MAX_BYTES, ART_TYPES, invalidChange, readEditableTags, removeArt, sniffArtType, writeArt, writeTagChanges } from "../lib/id3-tags";
+import { isPrivacyDenial, privacyDenialMessage } from "../lib/macos-privacy";
 import { StreamAggregator, drainStream } from "../lib/sse";
 import { abandonUpload, checkChunkQuery, receiveChunk, sweepStaleUploads } from "../lib/chunked-upload";
 import type { SSEMsg } from "../lib/sse";
@@ -250,6 +251,17 @@ function notFound()    { return Response.json({ error: "Not found" },          {
 function tooLarge()    { return Response.json({ error: "File too large" },     { status: 413 }); }
 function serverError() { return Response.json({ error: "Internal server error" }, { status: 500 }); }
 
+/**
+ * The 403 for a path macOS's privacy protection refused, or null when `err` is anything
+ * else. Without it the user saw "Not found" or "Internal server error" for a folder that
+ * is right there and listable over SSH; the message names the cause and the fix.
+ */
+function privacyBlocked(err: unknown, path: string): Response | null {
+  return isPrivacyDenial(err)
+    ? Response.json({ error: privacyDenialMessage(path) }, { status: 403 })
+    : null;
+}
+
 /** Longest single-line tag value accepted; far past any real title or name. */
 const TAG_TEXT_MAX = 1024;
 /** Longest comment or lyrics accepted. */
@@ -375,8 +387,8 @@ export function filesPlugin(jwtSecret: string) {
       try { resolved = guardPath(query.path); } catch { return forbidden(); }
       try {
         return await listDir(resolved);
-      } catch {
-        return notFound();
+      } catch (err) {
+        return privacyBlocked(err, resolved) ?? notFound();
       }
     }, { query: t.Object({ path: t.String() }) })
 
@@ -398,8 +410,8 @@ export function filesPlugin(jwtSecret: string) {
         // Text file — enforce a 2 MB read limit
         if (file.size > 2_097_152) return tooLarge();
         return { content: await file.text(), binary: false };
-      } catch {
-        return serverError();
+      } catch (err) {
+        return privacyBlocked(err, resolved) ?? serverError();
       }
     }, { query: t.Object({ path: t.String() }) })
 
@@ -410,8 +422,8 @@ export function filesPlugin(jwtSecret: string) {
       try {
         await Bun.write(resolved, body.content);
         return { ok: true };
-      } catch {
-        return serverError();
+      } catch (err) {
+        return privacyBlocked(err, resolved) ?? serverError();
       }
     }, { body: t.Object({ path: t.String(), content: t.String() }) })
 
@@ -422,8 +434,8 @@ export function filesPlugin(jwtSecret: string) {
       try {
         await mkdir(resolved, { recursive: true });
         return { ok: true };
-      } catch {
-        return serverError();
+      } catch (err) {
+        return privacyBlocked(err, resolved) ?? serverError();
       }
     }, { body: t.Object({ path: t.String() }) })
 

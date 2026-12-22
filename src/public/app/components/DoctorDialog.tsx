@@ -25,6 +25,8 @@ interface EnvInfo {
   user:   string;
   uid:    number;
   isRoot: boolean;
+  /** macOS privacy protection for the server process; the Doctor shows it only on a Mac. */
+  fullDiskAccess?: "granted" | "denied" | "unknown" | "not-applicable";
   /**
    * `installed` means a server anpan-os can actually configure, not merely a binary named
    * smbd — see detectSamba() on the server. `flavor` says which one was found.
@@ -125,6 +127,12 @@ async function runMissingStacksCheck(set: (i: number, patch: Partial<Check>) => 
     set(7, { status: "warn", detail: "Could not compare with Docker" });
   }
 }
+
+/** What to do about a missing Full Disk Access grant; mirrors fullDiskAccessHint() on the server. */
+const FDA_FIX =
+  "macOS blocks anpan-os from Desktop, Documents, Downloads, iCloud Drive and external or " +
+  "network volumes. Open System Settings → Privacy & Security → Full Disk Access, add the " +
+  "anpan-os program, turn it on, then restart the service. A new binary after an update may need it again.";
 
 function applySambaChecks(env: EnvInfo, set: (i: number, patch: Partial<Check>) => void) {
   // macOS has an smbd — Apple's — that ignores smb.conf entirely. Saying "not found on
@@ -239,6 +247,8 @@ export function DoctorDialog({ open, onClose }: {
   const [checks,    setChecks]    = useState<Check[]>(INITIAL_CHECKS);
   const [running,   setRunning]   = useState(false);
   const [configDir, setConfigDir] = useState<string | null>(null);
+  /** Null off macOS, and on a Mac where the probe could not tell: no row, no guess. */
+  const [fda, setFda] = useState<"granted" | "denied" | null>(null);
   const [sourcesOpen, setSourcesOpen] = useState(false);
   const [missingOpen, setMissingOpen] = useState(false);
 
@@ -249,6 +259,7 @@ export function DoctorDialog({ open, onClose }: {
     setRunning(true);
     setChecks(INITIAL_CHECKS);
     setConfigDir(null);
+    setFda(null);
 
     await Promise.all([
       runComposeSourceCheck(setCheck),
@@ -264,8 +275,11 @@ export function DoctorDialog({ open, onClose }: {
       // reload() fetches env + tools in one shot and updates the store
       systemStore.reload().then(() => {
         api.api.system.environment.get().then(({ data }) => {
-          if (data && typeof data === "object" && "samba" in data)
-            applySambaChecks(data as EnvInfo, setCheck);
+          if (data && typeof data === "object" && "samba" in data) {
+            const env = data as EnvInfo;
+            applySambaChecks(env, setCheck);
+            setFda(env.fullDiskAccess === "granted" || env.fullDiskAccess === "denied" ? env.fullDiskAccess : null);
+          }
         }).catch(() => {
           setCheck(4, { status: "error", detail: "Could not check" });
           setCheck(5, { status: "error", detail: "Could not check" });
@@ -288,7 +302,7 @@ export function DoctorDialog({ open, onClose }: {
   const tools         = systemStore.tools;
   const toolsLoaded   = systemStore.loaded;
 
-  const allOk  = checks.every(c => c.status === "ok");
+  const allOk  = checks.every(c => c.status === "ok") && fda !== "denied";
   const hasErr = checks.some(c => c.status === "error");
 
   const summary = running
@@ -377,6 +391,20 @@ export function DoctorDialog({ open, onClose }: {
               />
             )}
           </Section>
+
+          {/* macOS privacy: a warning, not an error, since only protected folders are affected */}
+          {fda && (
+            <Section label="macOS privacy">
+              <CheckRow check={{
+                label:  "Full Disk Access",
+                status: fda === "granted" ? "ok" : "warn",
+                detail: fda === "granted" ? "Granted to anpan-os" : "Not granted",
+              }} />
+              {fda === "denied" && (
+                <p className="pb-3 text-xs text-yellow-200/80 leading-snug">{FDA_FIX}</p>
+              )}
+            </Section>
+          )}
 
           {/* Summary */}
           {summary && (

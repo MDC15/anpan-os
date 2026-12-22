@@ -117,6 +117,16 @@ its socket in a user's home directory. anpan-os finds it — root can connect to
 does not own — and points the `docker` CLI at the same one via `DOCKER_HOST`, so no Docker
 Desktop setting needs changing.
 
+**Full Disk Access.** macOS protects Desktop, Documents, Downloads, iCloud Drive and
+external or network volumes, and root is not exempt: a program must be granted Full Disk
+Access first. Until then the Files page refuses those folders, with an error that says so,
+and the System Doctor shows a "Full Disk Access" warning. To grant it, open System Settings →
+Privacy & Security → Full Disk Access, add `/usr/local/bin/anpan-os` (the + button, or drag
+it in), turn it on, then restart the service with
+`sudo launchctl kickstart -k system/io.anpan.anpan-os`. macOS ties the grant to the binary,
+so after an update replaces it you may need to switch it off and on again, or remove and
+re-add it, and restart.
+
 ---
 
 ## Install

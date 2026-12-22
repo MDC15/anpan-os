@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { commands } from "../lib/commands";
 import { envConfig } from "../env-config";
 import { service } from "../lib/providers";
+import { fullDiskAccessHint, fullDiskAccessStatus } from "../lib/macos-privacy";
 import { IS_LINUX, IS_MACOS, PLATFORM_LABEL, detectSamba } from "../lib/platform";
 
 /** Purely decorative — the platform is already named beside it. */
@@ -177,6 +178,17 @@ export async function runDoctor(): Promise<never> {
   const smb = await detectSamba();
   if (smb.flavor === "apple") {
     console.log(`\n  ${YELLOW}!${RESET}  ${BOLD}SMB${RESET}  ${DIM}${smb.reason}${RESET}`);
+  }
+
+  // macOS only. "unknown" and "not-applicable" print nothing: a warning on a guess is noise.
+  // This is the answer for the program that is running now, which from a terminal is that
+  // terminal's grant; the service has its own, shown by the System Doctor in the web UI.
+  const fda = await fullDiskAccessStatus();
+  if (fda === "denied") {
+    console.log(`\n  ${YELLOW}!${RESET}  ${BOLD}Full Disk Access${RESET}  ${DIM}not granted: macOS blocks Desktop, Documents and Downloads${RESET}`);
+    for (const line of fullDiskAccessHint().split("\n")) console.log(`     ${DIM}${line}${RESET}`);
+  } else if (fda === "granted") {
+    console.log(`\n  ${GREEN}✔${RESET}  ${BOLD}Full Disk Access${RESET}  ${DIM}granted to this process${RESET}`);
   }
 
   const relevant = results.length - notApplicable;
