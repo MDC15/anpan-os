@@ -107,31 +107,40 @@ describe("classifyDenial", () => {
   const docs = "/Users/me/Documents/x";
   test("immutable flags mean locked, whatever the place or the grant", () => {
     for (const flag of ["uchg", "schg", "uimmutable", "simmutable"]) {
-      expect(classifyDenial(docs, [flag], "denied")).toBe("locked");
-      expect(classifyDenial(docs, [flag], "granted")).toBe("locked");
+      expect(classifyDenial(docs, [flag], "denied", "write")).toBe("locked");
+      expect(classifyDenial(docs, [flag], "granted", "write")).toBe("locked");
     }
   });
   test("restricted, or a system folder, means system-protected", () => {
-    expect(classifyDenial("/usr/bin/x", ["restricted"], "unknown")).toBe("system");
-    for (const p of ["/System/Library/x", "/bin/ls", "/sbin/x", "/usr/lib/x"]) expect(classifyDenial(p, [], "unknown")).toBe("system");
+    expect(classifyDenial("/usr/bin/x", ["restricted"], "unknown", "write")).toBe("system");
+    for (const p of ["/System/Library/x", "/bin/ls", "/sbin/x", "/usr/lib/x"]) expect(classifyDenial(p, [], "unknown", "write")).toBe("system");
     // /usr/local is the user's, and not protected.
-    expect(classifyDenial("/usr/local/x", [], "unknown")).not.toBe("system");
+    expect(classifyDenial("/usr/local/x", [], "unknown", "write")).not.toBe("system");
   });
   test("a protected place with no lock and no grant is a likely privacy denial", () => {
     for (const p of [
       "/Users/me/Desktop/a", "/Users/me/Documents/a", "/Users/me/Downloads", "/Users/me/Library/Mobile Documents/x",
       "/Users/me/Library/Mail/x", "/Volumes/Backup/x",
     ]) {
-      expect(classifyDenial(p, [], "denied")).toBe("privacy");
-      expect(classifyDenial(p, [], "unknown")).toBe("privacy");
+      expect(classifyDenial(p, [], "denied", "read")).toBe("privacy");
+      expect(classifyDenial(p, [], "unknown", "read")).toBe("privacy");
     }
   });
+  test("a lock or SIP stops changes, not reading: a refused read or listing is never put down to them", () => {
+    for (const flags of [["uchg"], ["schg"], ["restricted"]]) {
+      expect(classifyDenial("/Users/me/Documents/x", flags, "denied", "read")).toBe("privacy");
+      expect(classifyDenial("/Users/me/Documents/x", flags, "granted", "read")).toBe("granted-but-refused");
+    }
+    expect(classifyDenial("/System/Library/x", [], "unknown", "read")).toBe("unknown");
+    expect(classifyDenial("/usr/lib/x", ["restricted"], "denied", "read")).toBe("unknown");
+  });
+
   test("the same place with the grant already there is refused for another reason", () => {
-    expect(classifyDenial(docs, [], "granted")).toBe("granted-but-refused");
+    expect(classifyDenial(docs, [], "granted", "read")).toBe("granted-but-refused");
   });
   test("elsewhere, with nothing to go on, is unclear", () => {
-    expect(classifyDenial("/Users/me/Projects/x", [], "denied")).toBe("unknown");
-    expect(classifyDenial("/opt/x", [], "unknown")).toBe("unknown");
+    expect(classifyDenial("/Users/me/Projects/x", [], "denied", "read")).toBe("unknown");
+    expect(classifyDenial("/opt/x", [], "unknown", "write")).toBe("unknown");
   });
 });
 
@@ -236,15 +245,16 @@ describe("GET /api/files/list", () => {
     expect(msg).toMatch(/Messages|Mail/);
   });
 
-  test("a folder that carries the locked flag is said to be locked, even where the grant is missing", async () => {
+  test("a locked folder that cannot be listed is still a privacy matter: a lock does not stop reading", async () => {
     const docs = join(root, "Documents");
     simulate("darwin", docs);
+    treatAsProtected(docs);
     stubProbes(async () => { throw errno("EPERM"); }, "drwxr-xr-x  2 me  staff  uchg  64 Sep  9 13:52 " + docs);
     const { error, status } = await files().list.get({ query: { path: docs }, headers: { cookie } });
     expect(status).toBe(403);
     const msg = errMsg(error?.value);
-    expect(msg).toMatch(/locked/i);
-    expect(msg).not.toContain("To fix it");
+    expect(msg).toContain("To fix it");
+    expect(msg).not.toMatch(/the item is locked/);
   });
 
   test("a folder macOS refuses answers 403 with the Full Disk Access fix, not 'Not found'", async () => {
@@ -286,6 +296,17 @@ describe("GET /api/files/list", () => {
 });
 
 describe("POST /api/files/mkdir", () => {
+  test("a folder that carries the locked flag is said to be locked: that does stop making things in it", async () => {
+    const target = join(root, "Documents", "new2");
+    simulate("darwin", target, ["mkdir"]);
+    stubProbes(async () => { throw errno("EPERM"); }, "drwxr-xr-x  2 me  staff  uchg  64 Sep  9 13:52 " + target);
+    const { error, status } = await files().mkdir.post({ path: target }, { headers: { cookie } });
+    expect(status).toBe(403);
+    const msg = errMsg(error?.value);
+    expect(msg).toMatch(/the item is locked/);
+    expect(msg).not.toContain("To fix it");
+  });
+
   test("a refusal from macOS is 403 with the fix, not a bare 500", async () => {
     const target = join(root, "Documents", "new");
     simulate("darwin", target, ["mkdir"]);

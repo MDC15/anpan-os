@@ -109,17 +109,26 @@ const SYSTEM_PLACES: RegExp[] = [/^\/(System|bin|sbin)(\/|$)/, /^\/usr(?!\/local
 /** The two lists, open so a test can name a folder of its own as one of the protected places. */
 export const places = { privacy: PRIVACY_PLACES, system: SYSTEM_PLACES };
 
+/** What was being attempted: reading or listing, or changing something. */
+export type Operation = "read" | "write";
+
 /**
  * Why macOS most likely refused `path`, from what can be known: the item's flags (a locked or
  * restricted item is certain), where it is, and whether anpan-os already has the grant.
+ *
+ * A lock (the immutable flag) and System Integrity Protection stop *changes*, not reading, so a
+ * refused read or listing is never put down to either: only the privacy protection (or
+ * something exotic, such as a management profile) refuses a read.
  *
  * Nothing here proves it: macOS never says which of its protections said no. So the answer is
  * a likelihood the message words as one, and "privacy" only when the place is one the privacy
  * protection guards, nothing locks the item, and the grant is not there.
  */
-export function classifyDenial(path: string, flags: readonly string[], grant: FullDiskAccess): DenialCause {
-  if (flags.some(f => /^(uchg|schg|uimmutable|simmutable)$/.test(f))) return "locked";
-  if (flags.includes("restricted") || places.system.some(re => re.test(path))) return "system";
+export function classifyDenial(path: string, flags: readonly string[], grant: FullDiskAccess, op: Operation): DenialCause {
+  if (op === "write") {
+    if (flags.some(f => /^(uchg|schg|uimmutable|simmutable)$/.test(f))) return "locked";
+    if (flags.includes("restricted") || places.system.some(re => re.test(path))) return "system";
+  }
   if (places.privacy.some(re => re.test(path))) return grant === "granted" ? "granted-but-refused" : "privacy";
   return "unknown";
 }
