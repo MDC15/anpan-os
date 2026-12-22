@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createTestClient, errMsg, loginAs } from "./helpers";
 import { config } from "../src/config";
 import {
-  fullDiskAccessHint, fullDiskAccessStatus, host, isPrivacyDenial, privacyDenialMessage,
+  fullDiskAccessHint, fullDiskAccessStatus, host, isPrivacyDenial, privacyDenialMessage, probes, terminalFullDiskAccessHint,
 } from "../src/lib/macos-privacy";
 
 /** What a failed fs call looks like: an Error carrying the errno code. */
@@ -49,6 +49,23 @@ describe("hint text", () => {
     const msg = privacyDenialMessage("/Users/me/Documents", "/opt/anpan");
     expect(msg).toContain("macOS is blocking anpan-os from opening /Users/me/Documents");
     expect(msg).toContain(fullDiskAccessHint("/opt/anpan"));
+    // The same error also comes from a locked item, so the fix is not offered as certain.
+    expect(msg).toMatch(/already has Full Disk Access/);
+  });
+
+  test("with Full Disk Access already granted, the message does not send anyone to grant it again", () => {
+    const msg = privacyDenialMessage("/Users/me/Documents/x", "/opt/anpan", "granted");
+    expect(msg).toContain("/Users/me/Documents/x");
+    expect(msg).toMatch(/locked|protected by the system/);
+    expect(msg).not.toContain("To fix it");
+    expect(msg).not.toContain("/opt/anpan");
+  });
+
+  test("the terminal's own advice names the terminal app, not the service", () => {
+    const text = terminalFullDiskAccessHint();
+    expect(text).toMatch(/terminal/i);
+    expect(text).toContain("Full Disk Access");
+    expect(text).not.toContain("launchctl");
   });
 });
 
@@ -64,14 +81,14 @@ describe("fullDiskAccessStatus", () => {
     expect(await fullDiskAccessStatus("darwin", async () => {})).toBe("granted");
   });
 
-  test("denied on EPERM or EACCES", async () => {
-    for (const code of ["EPERM", "EACCES"]) {
-      expect(await fullDiskAccessStatus("darwin", async () => { throw errno(code); })).toBe("denied");
-    }
+  test("denied on EPERM, which is what macOS's privacy protection answers", async () => {
+    expect(await fullDiskAccessStatus("darwin", async () => { throw errno("EPERM"); })).toBe("denied");
   });
 
-  test("unknown when the probe says nothing about the grant", async () => {
-    for (const code of ["ENOENT", "EIO"]) {
+  test("unknown when the probe says nothing about the grant, ordinary 'access denied' included", async () => {
+    // EACCES is the file's own mode bits (an unprivileged process at a root-only folder), which
+    // is the same whether or not the grant exists.
+    for (const code of ["EACCES", "ENOENT", "EIO"]) {
       expect(await fullDiskAccessStatus("darwin", async () => { throw errno(code); })).toBe("unknown");
     }
     expect(await fullDiskAccessStatus("darwin", async () => { throw new Error("odd"); })).toBe("unknown");
@@ -113,6 +130,20 @@ type FilesClient = {
 const files = () => createTestClient().api.files as unknown as FilesClient;
 
 describe("GET /api/files/list", () => {
+  test("with Full Disk Access granted, the 403 says the item is locked or system-protected", async () => {
+    const docs = join(root, "Documents");
+    simulate("darwin", docs);
+    const real = probes.tcc;
+    probes.tcc = async () => {};
+    restores.push(() => { probes.tcc = real; });
+    const { error, status } = await files().list.get({ query: { path: docs }, headers: { cookie } });
+    expect(status).toBe(403);
+    const msg = errMsg(error?.value);
+    expect(msg).toContain(docs);
+    expect(msg).toMatch(/locked|protected by the system/);
+    expect(msg).not.toContain("To fix it");
+  });
+
   test("a folder macOS refuses answers 403 with the Full Disk Access fix, not 'Not found'", async () => {
     const docs = join(root, "Documents");
     simulate("darwin", docs);

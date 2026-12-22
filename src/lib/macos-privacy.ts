@@ -59,11 +59,44 @@ export function fullDiskAccessHint(execPath: string = process.execPath): string 
   ].join("\n");
 }
 
-/** The 403 message for a path macOS refused, with the fix underneath. */
-export function privacyDenialMessage(path: string, execPath: string = process.execPath): string {
+/**
+ * The 403 message for a path macOS refused.
+ *
+ * "Operation not permitted" is mostly the privacy protection, but a locked item (Finder's
+ * "Locked", the immutable flag) or one the system protects (SIP) gives the same error for a
+ * write, and Full Disk Access opens neither. So when the grant is already known to be there,
+ * the message says that instead of sending anyone to grant it again; otherwise it gives the
+ * fix, with the caveat.
+ */
+export function privacyDenialMessage(
+  path: string,
+  execPath: string = process.execPath,
+  grant: FullDiskAccess = "unknown",
+): string {
+  if (grant === "granted") {
+    return `macOS refused anpan-os access to ${path} ("Operation not permitted"), although anpan-os has Full Disk Access. `
+      + "The item is probably locked (Finder's Locked option, or the immutable flag) or protected by the system, "
+      + "which Full Disk Access does not open.";
+  }
   return `macOS is blocking anpan-os from opening ${path}. `
     + "Desktop, Documents, Downloads, iCloud Drive and external or network volumes are "
-    + `protected until a program is given Full Disk Access.\n\n${fullDiskAccessHint(execPath)}`;
+    + `protected until a program is given Full Disk Access.\n\n${fullDiskAccessHint(execPath)}\n\n`
+    + "If anpan-os already has Full Disk Access, the item is probably locked or protected by the system instead.";
+}
+
+/**
+ * The same advice for `anpan-os --doctor` run from a terminal. macOS attributes that process
+ * to the terminal application, so it is the terminal that needs the grant (and a restart),
+ * not the anpan-os program; the service has its own entry, which the web System Doctor shows.
+ */
+export function terminalFullDiskAccessHint(): string {
+  return [
+    "To fix it for this terminal:",
+    "1. Open System Settings → Privacy & Security → Full Disk Access.",
+    "2. Add your terminal application (the + button, or drag it in) and turn it on.",
+    "3. Quit the terminal and open it again.",
+    "The service has its own entry: the System Doctor in the web UI shows whether it has access.",
+  ].join("\n");
 }
 
 /** Opens the privacy database for reading and lets go again; throws the errno on refusal. */
@@ -72,16 +105,20 @@ async function openTccDb(): Promise<void> {
   await handle.close();
 }
 
+/** What the grant probe does; replaceable so a test can say what it finds. */
+export const probes = { tcc: openTccDb };
+
 /**
  * Whether this process has Full Disk Access.
  *
- * EPERM/EACCES from the probe means the grant is missing. A missing file or any other error
- * proves nothing either way, so those are "unknown" and callers should say nothing rather
- * than warn on a guess.
+ * EPERM from the probe means the grant is missing: that is macOS's privacy protection. EACCES
+ * is the file's ordinary permission bits, which an unprivileged process meets with or without
+ * the grant, and a missing file or any other error proves nothing either, so those are
+ * "unknown" and callers say nothing rather than warn on a guess.
  */
 export async function fullDiskAccessStatus(
   platform: NodeJS.Platform = host.platform,
-  probe: () => Promise<void> = openTccDb,
+  probe: () => Promise<void> = () => probes.tcc(),
 ): Promise<FullDiskAccess> {
   if (platform !== "darwin") return "not-applicable";
   try {
@@ -89,6 +126,6 @@ export async function fullDiskAccessStatus(
     return "granted";
   } catch (err) {
     const code = errnoOf(err);
-    return code === "EPERM" || code === "EACCES" ? "denied" : "unknown";
+    return code === "EPERM" ? "denied" : "unknown";
   }
 }

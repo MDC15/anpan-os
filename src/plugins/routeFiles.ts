@@ -13,7 +13,7 @@ import { DEFAULT_ARCHIVE_LIMITS, archiveKind, compressToZip, extractArchive } fr
 import { parseFile } from "music-metadata";
 import NodeID3 from "node-id3";
 import { ART_MAX_BYTES, ART_TYPES, invalidChange, readEditableTags, removeArt, sniffArtType, writeArt, writeTagChanges } from "../lib/id3-tags";
-import { isPrivacyDenial, privacyDenialMessage } from "../lib/macos-privacy";
+import { isPrivacyDenial, privacyDenialMessage, fullDiskAccessStatus } from "../lib/macos-privacy";
 import { StreamAggregator, drainStream } from "../lib/sse";
 import { abandonUpload, checkChunkQuery, receiveChunk, sweepStaleUploads } from "../lib/chunked-upload";
 import type { SSEMsg } from "../lib/sse";
@@ -256,10 +256,12 @@ function serverError() { return Response.json({ error: "Internal server error" }
  * else. Without it the user saw "Not found" or "Internal server error" for a folder that
  * is right there and listable over SSH; the message names the cause and the fix.
  */
-function privacyBlocked(err: unknown, path: string): Response | null {
-  return isPrivacyDenial(err)
-    ? Response.json({ error: privacyDenialMessage(path) }, { status: 403 })
-    : null;
+async function privacyBlocked(err: unknown, path: string): Promise<Response | null> {
+  if (!isPrivacyDenial(err)) return null;
+  // Asked at the time: the same error comes from a locked or system-protected item even when
+  // the grant is there, and the message must not tell anyone to grant it again.
+  const grant = await fullDiskAccessStatus();
+  return Response.json({ error: privacyDenialMessage(path, process.execPath, grant) }, { status: 403 });
 }
 
 /** Longest single-line tag value accepted; far past any real title or name. */
@@ -388,7 +390,7 @@ export function filesPlugin(jwtSecret: string) {
       try {
         return await listDir(resolved);
       } catch (err) {
-        return privacyBlocked(err, resolved) ?? notFound();
+        return (await privacyBlocked(err, resolved)) ?? notFound();
       }
     }, { query: t.Object({ path: t.String() }) })
 
@@ -411,7 +413,7 @@ export function filesPlugin(jwtSecret: string) {
         if (file.size > 2_097_152) return tooLarge();
         return { content: await file.text(), binary: false };
       } catch (err) {
-        return privacyBlocked(err, resolved) ?? serverError();
+        return (await privacyBlocked(err, resolved)) ?? serverError();
       }
     }, { query: t.Object({ path: t.String() }) })
 
@@ -423,7 +425,7 @@ export function filesPlugin(jwtSecret: string) {
         await Bun.write(resolved, body.content);
         return { ok: true };
       } catch (err) {
-        return privacyBlocked(err, resolved) ?? serverError();
+        return (await privacyBlocked(err, resolved)) ?? serverError();
       }
     }, { body: t.Object({ path: t.String(), content: t.String() }) })
 
@@ -435,7 +437,7 @@ export function filesPlugin(jwtSecret: string) {
         await mkdir(resolved, { recursive: true });
         return { ok: true };
       } catch (err) {
-        return privacyBlocked(err, resolved) ?? serverError();
+        return (await privacyBlocked(err, resolved)) ?? serverError();
       }
     }, { body: t.Object({ path: t.String() }) })
 
