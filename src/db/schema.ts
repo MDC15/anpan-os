@@ -316,3 +316,31 @@ export const imageUpdateState = sqliteTable("image_update_state", {
 
 export type ImageUpdateStateRow    = typeof imageUpdateState.$inferSelect;
 export type NewImageUpdateStateRow = typeof imageUpdateState.$inferInsert;
+
+/**
+ * A user's saved music playlists (the Music Player's "Save as playlist…"). Each belongs to
+ * one user and is seen only by them; names are unique per user, case aside (checked in
+ * MusicPlaylistStore, the index below is exact-case only).
+ */
+export const musicPlaylists = sqliteTable("music_playlists", {
+  id:        integer("id").primaryKey({ autoIncrement: true }),
+  userId:    integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  name:      text("name").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+  updatedAt: integer("updated_at", { mode: "timestamp" }).notNull().default(sql`(unixepoch())`),
+}, (t) => [uniqueIndex("music_playlists_user_name").on(t.userId, t.name)]);
+
+/**
+ * The tracks of a playlist, in order. A track is an absolute file path, kept as written: it
+ * goes through the files root's path guard each time it is read, so a file that is gone or
+ * now outside the root shows as unavailable instead of failing the playlist.
+ */
+export const musicPlaylistItems = sqliteTable("music_playlist_items", {
+  playlistId: integer("playlist_id").notNull().references(() => musicPlaylists.id, { onDelete: "cascade" }),
+  /** 0-based place in the playlist. */
+  position:   integer("position").notNull(),
+  path:       text("path").notNull(),
+}, (t) => [primaryKey({ columns: [t.playlistId, t.position] })]);
+
+export type MusicPlaylistRow     = typeof musicPlaylists.$inferSelect;
+export type MusicPlaylistItemRow = typeof musicPlaylistItems.$inferSelect;

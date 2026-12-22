@@ -38,6 +38,14 @@ const TABBABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([ty
 /** Open dialogs, oldest first: the last is the one Escape closes. */
 const openDialogs: symbol[] = [];
 
+/**
+ * Whether any dialog is open. A surface with its own Escape (the expanded Music Player) leaves
+ * the key to the dialog then, as a dialog opened from inside it sits on top of it.
+ */
+export function anyDialogOpen(): boolean {
+  return openDialogs.length > 0;
+}
+
 const SIZE_CLASS: Record<NonNullable<DialogProps["size"]>, string> = {
   md:  "max-w-lg",
   lg:  "max-w-3xl",

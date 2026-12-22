@@ -30,6 +30,10 @@ const MATRIX: Row[] = [
   ["PUT",    "/api/files/write",                         false, false, true ],
   ["POST",   "/api/files/compress",                      false, false, true ],
   ["POST",   "/api/files/extract",                       false, false, true ],
+  // Playlists are lists of paths under files.root: full-only, like the files themselves.
+  ["GET",    "/api/music/playlists",                     false, false, true ],
+  ["GET",    "/api/music/m3u",                           false, false, true ],
+  ["POST",   "/api/music/playlists",                     false, false, true ],
 
   // Operate: running the apps.
   ["POST",   "/api/docker/containers/abc/restart",       false, true,  true ],

@@ -28,6 +28,7 @@ import m0018JazzyDarwin from "../../drizzle/0018_jazzy_darwin.sql" with { type: 
 import m0019GiantHarpoon from "../../drizzle/0019_giant_harpoon.sql" with { type: "text" };
 import m0020OppositeFabianCortez from "../../drizzle/0020_opposite_fabian_cortez.sql" with { type: "text" };
 import m0021CommonDaredevil from "../../drizzle/0021_common_daredevil.sql" with { type: "text" };
+import m0022MusicPlaylists from "../../drizzle/0022_music_playlists.sql" with { type: "text" };
 
 export interface EmbeddedMigrations {
   journal: string;
@@ -57,6 +58,7 @@ const files: Record<string, string> = {
   "0019_giant_harpoon.sql": m0019GiantHarpoon,
   "0020_opposite_fabian_cortez.sql": m0020OppositeFabianCortez,
   "0021_common_daredevil.sql": m0021CommonDaredevil,
+  "0022_music_playlists.sql": m0022MusicPlaylists,
 };
 
 export const embeddedMigrations: EmbeddedMigrations = {

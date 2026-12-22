@@ -142,7 +142,7 @@ export function TerminalPage({ onNavigate }: { onNavigate: (path: string) => voi
 
   const text = statusText(status);
   return (
-    <div className="h-dvh flex flex-col bg-gray-950">
+    <div className="h-app flex flex-col bg-gray-950">
       <TopBar version={version} onNavigate={onNavigate} currentPath="/terminal" showUpdates={false} />
       <main className="flex-1 min-h-0 flex flex-col">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-5 py-2 border-b border-gray-800">

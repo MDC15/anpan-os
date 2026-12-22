@@ -2,6 +2,7 @@ import { count, eq } from "drizzle-orm";
 import { db } from "../db/index";
 import { apiKeys, recoveryCodes, sessions, users } from "../db/schema";
 import type { User } from "../db/schema";
+import { MusicPlaylistStore } from "./music-playlist-store";
 
 export class UserStore {
   /** Returns the number of users in the database. */
@@ -85,6 +86,7 @@ export class UserStore {
   static async deleteAll(): Promise<void> {
     // SQLite here does not enforce foreign keys, so what hangs off a user goes by hand.
     await db.delete(recoveryCodes);
+    MusicPlaylistStore.deleteAll();
     await db.delete(users);
   }
 }

@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from "react";
-import { Menu, X, LayoutGrid, FolderOpen, Activity, Network, RotateCcw, PowerOff, ShoppingBag, HardDrive, Archive, UserRound, LogOut, ChevronDown, SquareTerminal, Settings2 } from "lucide-react";
+import { Menu, X, LayoutGrid, FolderOpen, Activity, Network, RotateCcw, PowerOff, ShoppingBag, HardDrive, Archive, UserRound, LogOut, ChevronDown, SquareTerminal, Settings2, Music } from "lucide-react";
 import { DoctorDialog }   from "../../components/DoctorDialog";
 import { DiskCleanupDialog } from "../../components/DiskCleanupDialog";
 import { VersionDialog }  from "../../components/VersionDialog";
@@ -17,6 +17,7 @@ import { UpdatesMenu } from "./UpdatesMenu";
 import { JobsMenu } from "./JobsMenu";
 import { AnpanLogo } from "../../components/AnpanLogo";
 import { ThemeMenu } from "../../components/ThemeMenu";
+import { useMusicStore } from "../../stores/musicStore";
 
 interface NavItem {
   icon: React.ReactNode;
@@ -31,9 +32,10 @@ interface NavItem {
 
 const MENU_ITEMS: NavItem[] = [
   { icon: <LayoutGrid   size={14} />, label: "Home",       path: "/",       section: "Navigation" },
-  { icon: <FolderOpen   size={14} />, label: "Files",      path: "/files",  section: "Navigation", newTab: true },
+  { icon: <FolderOpen   size={14} />, label: "Files",      path: "/files",  section: "Navigation" },
   { icon: <ShoppingBag  size={14} />, label: "App Store",  path: "/store",  section: "Navigation" },
   { icon: <Archive      size={14} />, label: "Backups",    path: "/backups", section: "Navigation" },
+  { icon: <Music        size={14} />, label: "Music Player", path: "/music", section: "Navigation" },
   { icon: <SquareTerminal size={14} />, label: "Terminal", path: "/terminal", section: "Tools", newTab: true, feature: "terminal" },
   { icon: <Activity     size={14} />, label: "Doctor",     path: "/doctor", section: "Tools"      },
   { icon: <Network      size={14} />, label: "Port Scan",  path: "/ports",  section: "Tools"      },
@@ -130,6 +132,12 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
       setCleanupOpen(true);
     } else if (path === "/ports") {
       setPortsOpen(true);
+    } else if (path === "/music") {
+      // Not a page: the player opens over this one, which stays where it is. The menu item
+      // is removed with the menu, so the Menu button, which stays, takes focus first and is
+      // where it returns when the player is put away (as askPower does).
+      btnRef.current?.focus();
+      useMusicStore.getState().openPanel();
     } else {
       onNavigate(path);
     }

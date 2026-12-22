@@ -40,7 +40,7 @@ Every key carries one scope:
 - **operate** — everything \`read\` allows, plus writes to stacks, containers, compose,
   update checks, the app store, bookmarks and ports. Prune and stack deletion
   (\`DELETE /api/docker/stacks/{name}\`) still need \`full\`.
-- **full** — everything (files, shares, self-update, restart, …) except the account routes and
+- **full** — everything (files, music playlists, shares, self-update, restart, …) except the account routes and
   key management, which take the browser session only and are therefore absent from this
   document.
 

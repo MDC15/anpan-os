@@ -12,6 +12,7 @@ import { sambaPlugin } from "./plugins/routeSamba";
 import { casaosPlugin } from "./plugins/routeCasaos";
 import { portsPlugin }      from "./plugins/routePorts";
 import { bookmarksPlugin }  from "./plugins/routeBookmarks";
+import { musicPlugin }      from "./plugins/routeMusic";
 import { appStorePlugin }   from "./plugins/routeAppStore";
 import { updateCheckPlugin } from "./plugins/routeUpdateCheck";
 import { jobsPlugin } from "./plugins/routeJobs";
@@ -113,6 +114,7 @@ export function createApp(jwtSecret: string) {
     .use(casaosPlugin(jwtSecret))
     .use(portsPlugin(jwtSecret))
     .use(bookmarksPlugin(jwtSecret))
+    .use(musicPlugin(jwtSecret))
     .use(appStorePlugin(jwtSecret))
     .use(updateCheckPlugin(jwtSecret))
     .use(jobsPlugin(jwtSecret))
