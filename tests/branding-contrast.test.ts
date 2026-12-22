@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { color, contrast, linearRgb, type Theme } from "./theme-colors";
+import { CARD_OPACITY_READABLE } from "../src/constants/branding";
 
 /**
  * On the sign-in screens over a background picture, the theme switcher sits on a translucent
@@ -41,4 +42,27 @@ describe.each(["dark", "light"] as Theme[])("%s theme", theme => {
       }
     });
   }
+});
+
+/** The veil over the picture as AuthCard writes it: `bg-black/45`. */
+const veil = Number(/bg-black\/(\d+)/.exec(source)?.[1]) / 100;
+
+/** `top` painted at `a` over `back`, in sRGB as browsers do, as a hex colour. */
+function mix(top: string, back: string, a: number): string {
+  const t = srgb(top);
+  const b = srgb(back);
+  return "#" + t.map((c, i) => Math.round(a * c + (1 - a) * b[i]!).toString(16).padStart(2, "0")).join("");
+}
+
+describe.each(["dark", "light"] as Theme[])("the see-through card, %s theme", theme => {
+  test("at the opacity the settings page calls readable, small text meets WCAG AA over any picture", () => {
+    expect(veil).toBeGreaterThan(0);
+    const a = CARD_OPACITY_READABLE[theme] / 100;
+    for (const picture of ["#000000", "#ffffff"]) {
+      const card = mix(color(theme, "--color-gray-900"), mix("#000000", picture, veil), a);
+      for (const ink of ["--ink-white", "--ink-gray-400"]) {
+        expect(contrast(color(theme, ink), card)).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
 });

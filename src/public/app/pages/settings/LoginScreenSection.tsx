@@ -5,6 +5,7 @@ import { Section } from "../account/Section";
 import { INPUT, LABEL, PRIMARY_BUTTON, QUIET_BUTTON } from "../account/styles";
 import { api } from "../../lib/api";
 import { parseBranding } from "../../lib/branding";
+import { CARD_OPACITY_MAX, CARD_OPACITY_MIN, CARD_OPACITY_READABLE } from "../../../../constants/branding";
 import { useBrandingStore } from "../../stores/brandingStore";
 import { BrandingImageSlot } from "./BrandingImageSlot";
 
@@ -162,7 +163,90 @@ export function LoginScreenSection({ hidden }: { hidden: boolean }) {
         <Section title="Background image">
           <BrandingImageSlot kind="background" current={view.branding.backgroundUrl} onChanged={() => void refresh()} />
         </Section>
+
+        <Section
+          title="Sign-in card"
+          description="How see-through the sign-in card is over the background image. The picture behind it is blurred so the text stays calm. Without a background image the card is always solid."
+        >
+          <CardOpacity saved={view.branding.cardOpacity} hasBackground={view.branding.backgroundUrl !== null} onSaved={adopt} />
+        </Section>
       </div>
     </Pane>
+  );
+}
+
+/**
+ * The sign-in card's opacity over the background picture: a slider and its own Save, apart
+ * from the title's, so one can be changed without the other.
+ */
+function CardOpacity({ saved, hasBackground, onSaved }: {
+  saved: number;
+  hasBackground: boolean;
+  onSaved: (next: View) => void;
+}) {
+  const [value, setValue] = useState(saved);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [done, setDone] = useState("");
+  const sliderId = useId();
+  const noteId = useId();
+  // Each visitor has their own theme, so the warning names both floors.
+  const hardToRead = value < CARD_OPACITY_READABLE.dark || value < CARD_OPACITY_READABLE.light;
+
+  const save = async () => {
+    setSaving(true);
+    setError("");
+    setDone("");
+    try {
+      const { data, error: failed } = await api.api.settings.branding.card.put({ opacity: value });
+      if (failed || !data) {
+        setError((failed?.value as { error?: string } | null)?.error ?? "Could not save the card's opacity");
+        return;
+      }
+      onSaved(data);
+      setDone(`Saved: ${data.branding.cardOpacity}%.`);
+    } catch {
+      setError("The request failed part-way, so the change may or may not have been saved. Reload to see it as it is now.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <form onSubmit={e => { e.preventDefault(); void save(); }} className="space-y-3">
+      <div>
+        <label htmlFor={sliderId} className={LABEL}>Opacity</label>
+        <div className="flex items-center gap-3">
+          <input
+            id={sliderId}
+            type="range"
+            min={CARD_OPACITY_MIN}
+            max={CARD_OPACITY_MAX}
+            step={5}
+            value={value}
+            onChange={e => { setValue(Number(e.target.value)); setError(""); setDone(""); }}
+            aria-describedby={noteId}
+            aria-valuetext={`${value}%`}
+            className="flex-1 min-w-0 accent-amber-500 h-1 cursor-pointer pointer-coarse:h-2"
+          />
+          <span className="w-12 text-right text-xs text-gray-300 tabular-nums" aria-hidden="true">{value}%</span>
+        </div>
+        <p id={noteId} className={`mt-1.5 text-[11px] leading-relaxed ${hardToRead ? "text-amber-400" : "text-gray-500"}`}>
+          {!hasBackground && "Only takes effect once a background image is set. "}
+          {hardToRead
+            ? `Below ${CARD_OPACITY_READABLE.dark}% (dark theme) or ${CARD_OPACITY_READABLE.light}% (light theme), small text on the card can be hard to read over very bright or very dark parts of the picture.`
+            : "100% is a solid card."}
+        </p>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="submit" disabled={saving || value === saved} className={PRIMARY_BUTTON}>
+          {saving ? <Loader2 size={12} aria-hidden="true" className="animate-spin" /> : <Save size={12} aria-hidden="true" />}
+          {saving ? "Saving…" : "Save opacity"}
+        </button>
+        {value !== saved && !saving && <span className="text-[11px] text-gray-500">Unsaved changes.</span>}
+      </div>
+      {error && <p role="alert" className="text-xs text-red-400">{error}</p>}
+      <p role="status" className="text-xs text-green-400 empty:hidden">{done}</p>
+    </form>
   );
 }

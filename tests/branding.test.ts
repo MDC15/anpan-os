@@ -58,6 +58,7 @@ async function reset() {
   await Branding.removeImage("logo");
   await Branding.removeImage("background");
   await Branding.setTitle("");
+  await Branding.setCardOpacity(100);
 }
 
 beforeAll(async () => {
@@ -75,16 +76,16 @@ describe("the public read", () => {
   test("answers without a session with the default title and no images", async () => {
     const res = await request("/api/branding");
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ title: "anpan-os", logoUrl: null, backgroundUrl: null });
+    expect(await res.json()).toEqual({ title: "anpan-os", logoUrl: null, backgroundUrl: null, cardOpacity: 100 });
     expect(res.headers.get("cache-control")).toBe("no-store");
   });
 
-  test("returns only title, logoUrl and backgroundUrl, whatever is stored", async () => {
+  test("returns only the title, the two image addresses and the card's opacity, whatever is stored", async () => {
     await setTitle("ser8");
     expect((await upload("logo", PNG)).status).toBe(200);
     expect((await upload("background", JPEG, "b.jpg", "image/jpeg")).status).toBe(200);
     const body = await publicRead();
-    expect(Object.keys(body).sort()).toEqual(["backgroundUrl", "logoUrl", "title"]);
+    expect(Object.keys(body).sort()).toEqual(["backgroundUrl", "cardOpacity", "logoUrl", "title"]);
     expect(body.title).toBe("ser8");
     expect(body.logoUrl).toMatch(/^\/api\/branding\/logo\?v=\d+$/);
     expect(body.backgroundUrl).toMatch(/^\/api\/branding\/background\?v=\d+$/);
@@ -340,17 +341,37 @@ describe("removing", () => {
   });
 });
 
+describe("the card's opacity", () => {
+  const setOpacity = (opacity: unknown) =>
+    admin("/card", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ opacity }) });
+
+  test("is set by an admin and read by everyone, solid by default", async () => {
+    expect((await publicRead() as { cardOpacity?: number }).cardOpacity).toBe(100);
+    const res = await setOpacity(45);
+    expect(res.status).toBe(200);
+    expect((await publicRead() as { cardOpacity?: number }).cardOpacity).toBe(45);
+  });
+
+  test("only a whole percentage from 20 to 100 is taken", async () => {
+    for (const bad of [19, 101, 55.5, -5]) {
+      const res = await setOpacity(bad);
+      expect(res.status).toBe(422);
+    }
+    expect(Branding.get().cardOpacity).toBe(100);
+  });
+});
+
 describe("the stored record", () => {
   test("a damaged value is the defaults, field by field", () => {
     const quiet = console.warn;
     console.warn = () => {};
     try {
-      expect(parseBranding("not json")).toEqual({ title: "", logo: false, background: false, version: 0 });
+      expect(parseBranding("not json")).toEqual({ title: "", logo: false, background: false, version: 0, cardOpacity: 100 });
     } finally { console.warn = quiet; }
     expect(parseBranding(null).title).toBe("");
     expect(parseBranding("[1]").title).toBe("");
-    expect(parseBranding(JSON.stringify({ title: 5, logo: "yes", background: true, version: -3 })))
-      .toEqual({ title: "", logo: false, background: true, version: 0 });
+    expect(parseBranding(JSON.stringify({ title: 5, logo: "yes", background: true, version: -3, cardOpacity: 7 })))
+      .toEqual({ title: "", logo: false, background: true, version: 0, cardOpacity: 100 });
     // A title that breaks the rules is not served even if someone wrote it into the database.
     expect(parseBranding(JSON.stringify({ title: "a\nb" })).title).toBe("");
     expect(parseBranding(JSON.stringify({ title: "x".repeat(61) })).title).toBe("");
@@ -359,7 +380,7 @@ describe("the stored record", () => {
 
 describe("who may change it", () => {
   const adminRequests: Array<[string, string]> = [
-    ["GET", ""], ["PUT", ""],
+    ["GET", ""], ["PUT", ""], ["PUT", "/card"],
     ["PUT", "/logo"], ["DELETE", "/logo"],
     ["PUT", "/background"], ["DELETE", "/background"],
   ];
@@ -369,6 +390,9 @@ describe("who may change it", () => {
     const path = `/api/settings/branding${suffix}`;
     if (method === "PUT" && suffix === "") {
       return request(path, { method, headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify({ title: "hacked" }) });
+    }
+    if (method === "PUT" && suffix === "/card") {
+      return request(path, { method, headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify({ opacity: 30 }) });
     }
     if (method === "PUT") {
       const form = new FormData();
@@ -448,7 +472,7 @@ describe("who may change it", () => {
     test("the public read still works with a key, and gives it nothing more", async () => {
       const res = await request("/api/branding", { headers: { authorization: `Bearer ${keys.read}` } });
       expect(res.status).toBe(200);
-      expect(Object.keys(await res.json() as object).sort()).toEqual(["backgroundUrl", "logoUrl", "title"]);
+      expect(Object.keys(await res.json() as object).sort()).toEqual(["backgroundUrl", "cardOpacity", "logoUrl", "title"]);
     });
   });
 });

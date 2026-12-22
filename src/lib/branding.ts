@@ -6,8 +6,7 @@ import { db } from "../db/index";
 import { appSettings } from "../db/schema";
 import { envConfig } from "../env-config";
 import {
-  BRANDING_IMAGE_MAX_BYTES, BRANDING_TITLE_MAX, DEFAULT_BRANDING_TITLE,
-  type BrandingImageKind,
+  BRANDING_IMAGE_MAX_BYTES, BRANDING_TITLE_MAX, DEFAULT_BRANDING_TITLE, type BrandingImageKind, CARD_OPACITY_DEFAULT, isCardOpacity,
 } from "../constants/branding";
 import { sniffAvatarType, writePrivateFile } from "./avatar";
 import type { AvatarType } from "./avatar";
@@ -39,20 +38,23 @@ export interface StoredBranding {
   background: boolean;
   /** Changes on every change, so an image URL carrying it can be cached for good. */
   version: number;
+  /** The sign-in card's opacity over a background picture, in percent (see CARD_OPACITY_*). */
+  cardOpacity: number;
 }
 
-/** What the sign-in page may learn: nothing but these three fields. */
+/** What the sign-in page may learn: nothing but these fields. */
 export interface PublicBranding {
   title: string;
   logoUrl: string | null;
   backgroundUrl: string | null;
+  cardOpacity: number;
 }
 
 const KEY = "branding";
 
 /** A fresh copy of the defaults: no title, no images. */
 export function defaultBranding(): StoredBranding {
-  return { title: "", logo: false, background: false, version: 0 };
+  return { title: "", logo: false, background: false, version: 0, cardOpacity: CARD_OPACITY_DEFAULT };
 }
 
 /**
@@ -76,6 +78,7 @@ export function parseBranding(raw: string | null): StoredBranding {
   branding.background = record.background === true;
   branding.version = typeof record.version === "number" && Number.isSafeInteger(record.version) && record.version > 0
     ? record.version : 0;
+  branding.cardOpacity = isCardOpacity(record.cardOpacity) ? record.cardOpacity : CARD_OPACITY_DEFAULT;
   return branding;
 }
 
@@ -183,6 +186,15 @@ export class Branding {
     });
   }
 
+  /** Set the sign-in card's opacity. `percent` must already pass isCardOpacity. */
+  static setCardOpacity(percent: number): Promise<StoredBranding> {
+    return lock.run(KEY, async () => {
+      const current = this.get();
+      this.save({ ...current, cardOpacity: percent, version: this.nextVersion(current) });
+      return this.get();
+    });
+  }
+
   /**
    * Store an image already accepted by {@link checkImage}. The file is written, atomically,
    * before the record points at it: until then the old one is served whole.
@@ -220,6 +232,7 @@ export class Branding {
       title: b.title || DEFAULT_BRANDING_TITLE,
       logoUrl: hasLogo ? brandingImageUrl("logo", b.version) : null,
       backgroundUrl: hasBackground ? brandingImageUrl("background", b.version) : null,
+      cardOpacity: b.cardOpacity,
     };
   }
 

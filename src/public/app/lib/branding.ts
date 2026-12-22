@@ -1,4 +1,4 @@
-import { BRANDING_TITLE_MAX, BRANDING_URL_RE, DEFAULT_BRANDING_TITLE } from "../../../constants/branding";
+import { BRANDING_TITLE_MAX, BRANDING_URL_RE, CARD_OPACITY_DEFAULT, DEFAULT_BRANDING_TITLE, isCardOpacity } from "../../../constants/branding";
 
 /**
  * The login screen's branding as the browser holds it: pure logic, no DOM, so tests can run it.
@@ -15,12 +15,14 @@ export interface Branding {
   /** Versioned same-origin URLs, or null for the anpan icon and the plain background. */
   logoUrl: string | null;
   backgroundUrl: string | null;
+  /** The sign-in card's opacity over a background picture, in percent. */
+  cardOpacity: number;
 }
 
 /** localStorage key. The inline script in index.html reads it too and must agree. */
 export const BRANDING_CACHE_KEY = "anpan-branding";
 
-export const DEFAULT_BRANDING: Branding = { title: DEFAULT_BRANDING_TITLE, logoUrl: null, backgroundUrl: null };
+export const DEFAULT_BRANDING: Branding = { title: DEFAULT_BRANDING_TITLE, logoUrl: null, backgroundUrl: null, cardOpacity: CARD_OPACITY_DEFAULT };
 
 /** The title to show: trimmed and cut to the limit, and the default when blank or not text. */
 export function titleOf(title: unknown): string {
@@ -66,6 +68,7 @@ export function parseBranding(value: unknown): Branding | null {
     title: titleOf(record.title),
     logoUrl: imageUrl(record.logoUrl, "logo"),
     backgroundUrl: imageUrl(record.backgroundUrl, "background"),
+    cardOpacity: isCardOpacity(record.cardOpacity) ? record.cardOpacity : CARD_OPACITY_DEFAULT,
   };
 }
 
@@ -93,7 +96,7 @@ export function writeCachedBranding(storage: BrandingStorage, branding: Branding
 
 /** Two brandings that show the same thing. */
 export const sameBranding = (a: Branding, b: Branding): boolean =>
-  a.title === b.title && a.logoUrl === b.logoUrl && a.backgroundUrl === b.backgroundUrl;
+  a.title === b.title && a.logoUrl === b.logoUrl && a.backgroundUrl === b.backgroundUrl && a.cardOpacity === b.cardOpacity;
 
 /**
  * The size an image of `width`×`height` is drawn at so its longer side is at most `maxEdge`,

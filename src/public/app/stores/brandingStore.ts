@@ -26,9 +26,9 @@ export const useBrandingStore = create<BrandingState>((set, get) => ({
   ...readCachedBranding(browserStorage()),
 
   apply(next) {
-    const { title, logoUrl, backgroundUrl } = get();
-    if (sameBranding(next, { title, logoUrl, backgroundUrl })) return;
-    set({ title: next.title, logoUrl: next.logoUrl, backgroundUrl: next.backgroundUrl });
+    const { title, logoUrl, backgroundUrl, cardOpacity } = get();
+    if (sameBranding(next, { title, logoUrl, backgroundUrl, cardOpacity })) return;
+    set({ title: next.title, logoUrl: next.logoUrl, backgroundUrl: next.backgroundUrl, cardOpacity: next.cardOpacity });
     writeCachedBranding(browserStorage(), next);
   },
 

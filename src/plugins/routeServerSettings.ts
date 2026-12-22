@@ -14,8 +14,7 @@ import { verifySession } from "../lib/session-auth";
 import { guardContextFor } from "../lib/sign-in-reach";
 import { SessionStore } from "../stores/session-store";
 import {
-  BRANDING_IMAGE_MAX_BYTES, BRANDING_TITLE_MAX, DEFAULT_BRANDING_TITLE,
-  type BrandingImageKind,
+  BRANDING_IMAGE_MAX_BYTES, BRANDING_TITLE_MAX, DEFAULT_BRANDING_TITLE, type BrandingImageKind, CARD_OPACITY_MAX, CARD_OPACITY_MIN, isCardOpacity,
 } from "../constants/branding";
 import { Branding, checkImage, checkTitle } from "../lib/branding";
 
@@ -85,6 +84,7 @@ const KIND_NAME: Record<BrandingImageKind, string> = { logo: "logo", background:
  *                or when it would leave no way to sign in from where the request comes from.
  *   GET /branding             → the login screen's branding, and this machine's name to offer
  *   PUT /branding             → set the title; blank returns to the default
+ *   PUT /branding/card        → the sign-in card's opacity over a background picture, in percent
  *   PUT /branding/logo        → upload the logo (multipart `file`; PNG, JPEG or WebP, ≤ 1 MB)
  *   DELETE /branding/logo     → remove it
  *   PUT /branding/background  → upload the background (same types, ≤ 5 MB)
@@ -194,6 +194,17 @@ export function serverSettingsPlugin(jwtSecret: string) {
       // Far above the real limit: the message for a title that is too long comes from
       // checkTitle, which counts characters and says so.
       body: t.Object({ title: t.String({ maxLength: 1000 }) }),
+    })
+
+    .put("/branding/card", async ({ session, body }) => {
+      if (!isCardOpacity(body.opacity)) {
+        return status(422, { error: `The card's opacity is a whole percentage from ${CARD_OPACITY_MIN} to ${CARD_OPACITY_MAX}` });
+      }
+      await Branding.setCardOpacity(body.opacity);
+      console.log(`[branding] ${session.user.username} set the login screen's card opacity to ${body.opacity}%`);
+      return await brandingView();
+    }, {
+      body: t.Object({ opacity: t.Number() }),
     })
 
     .put("/branding/logo", uploadImage("logo"), imageBody)

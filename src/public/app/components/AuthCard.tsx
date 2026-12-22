@@ -69,9 +69,15 @@ export function AuthCard({ title, subtitle, children }: {
   subtitle?: string;
   children: React.ReactNode;
 }) {
-  const { title: brandTitle, logoUrl, backgroundUrl } = useBrandingStore(
-    useShallow(s => ({ title: s.title, logoUrl: s.logoUrl, backgroundUrl: s.backgroundUrl })),
+  const { title: brandTitle, logoUrl, backgroundUrl, cardOpacity } = useBrandingStore(
+    useShallow(s => ({ title: s.title, logoUrl: s.logoUrl, backgroundUrl: s.backgroundUrl, cardOpacity: s.cardOpacity })),
   );
+  // See-through only over a picture, as the admin chose; the picture is blurred behind it so
+  // the text keeps a calm surface. Without one the card is the solid surface it always was.
+  const seeThrough = backgroundUrl !== null && cardOpacity < 100;
+  const cardStyle = seeThrough
+    ? { backgroundColor: `color-mix(in srgb, var(--color-gray-900) ${cardOpacity}%, transparent)` }
+    : undefined;
   const panel = backgroundUrl ? "bg-gray-950/90 backdrop-blur-sm" : "";
   const heading = (
     <>
@@ -95,9 +101,9 @@ export function AuthCard({ title, subtitle, children }: {
         <div className="w-full max-w-sm">
           {!backgroundUrl && <div className="text-center mb-8">{heading}</div>}
 
-          <div className="bg-gray-900 border border-gray-800 rounded-xl p-6 shadow-xl">
+          <div style={cardStyle} className={`bg-gray-900 border border-gray-800 rounded-xl p-6 shadow-xl ${seeThrough ? "backdrop-blur-md" : ""}`}>
             {backgroundUrl && <div className="text-center pb-5 mb-5 border-b border-gray-800">{heading}</div>}
-            <h2 className="text-lg font-semibold text-white mb-5">{title}</h2>
+            <h2 className="text-lg font-semibold text-white mb-5 text-center">{title}</h2>
             {children}
           </div>
         </div>

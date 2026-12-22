@@ -27,3 +27,24 @@ export const BRANDING_IMAGE_MAX_BYTES: Readonly<Record<BrandingImageKind, number
 
 /** Where the public pieces live. The browser validates cached URLs against this shape. */
 export const BRANDING_URL_RE = /^\/api\/branding\/(logo|background)\?v=\d+$/;
+
+/**
+ * How opaque the sign-in card is over a background picture, in percent: solid by default, and
+ * as see-through as the admin likes within this range. With no picture it is always solid.
+ */
+export const CARD_OPACITY_DEFAULT = 100;
+export const CARD_OPACITY_MIN = 20;
+export const CARD_OPACITY_MAX = 100;
+
+/**
+ * Below these, small text on the card can fall under WCAG AA over the brightest or darkest part
+ * of a picture: the light theme's card is pale with dark text, so it needs to stay more solid.
+ * tests/branding-contrast.test.ts holds these numbers to that worst case. A blur behind the card
+ * helps a great deal in practice, so lower values are allowed; the settings page warns.
+ */
+export const CARD_OPACITY_READABLE: Readonly<Record<"dark" | "light", number>> = { dark: 60, light: 75 };
+
+/** Whether `value` is an opacity an admin may choose: a whole percentage within the range. */
+export function isCardOpacity(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= CARD_OPACITY_MIN && value <= CARD_OPACITY_MAX;
+}

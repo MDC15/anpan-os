@@ -14,7 +14,7 @@ import { sniffAvatarType } from "../lib/avatar";
  * never the machine's name, never anything about the server.
  *
  * Routes — under /api/branding, GET only:
- *   GET /            → { title, logoUrl, backgroundUrl }, the URLs versioned (?v=)
+ *   GET /            → { title, logoUrl, backgroundUrl, cardOpacity }, the URLs versioned (?v=)
  *   GET /logo        → the logo image
  *   GET /background  → the background image
  */

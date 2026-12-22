@@ -41,23 +41,23 @@ describe("tab titles", () => {
 
 describe("parseBranding", () => {
   test("keeps what the server's own shapes allow", () => {
-    expect(parseBranding({ title: "ser8", logoUrl: "/api/branding/logo?v=12", backgroundUrl: "/api/branding/background?v=12" }))
-      .toEqual({ title: "ser8", logoUrl: "/api/branding/logo?v=12", backgroundUrl: "/api/branding/background?v=12" });
+    expect(parseBranding({ title: "ser8", logoUrl: "/api/branding/logo?v=12", backgroundUrl: "/api/branding/background?v=12", cardOpacity: 100 }))
+      .toEqual({ title: "ser8", logoUrl: "/api/branding/logo?v=12", backgroundUrl: "/api/branding/background?v=12", cardOpacity: 100 });
   });
   test("an address that is not the server's own image URL becomes null", () => {
     for (const bad of [
       "https://evil.example/x.png", "//evil.example/x", "/api/branding/logo", "/api/branding/logo?v=1&x=2",
       "/api/branding/background?v=1", "javascript:alert(1)", "/api/branding/logo?v=abc", 5, null,
     ]) {
-      expect(parseBranding({ title: "t", logoUrl: bad, backgroundUrl: null })?.logoUrl).toBeNull();
+      expect(parseBranding({ title: "t", logoUrl: bad, backgroundUrl: null, cardOpacity: 100 })?.logoUrl).toBeNull();
     }
     // A background URL is not accepted as a logo and the other way round.
-    expect(parseBranding({ logoUrl: "/api/branding/background?v=1", backgroundUrl: "/api/branding/logo?v=1" }))
-      .toEqual({ title: "anpan-os", logoUrl: null, backgroundUrl: null });
+    expect(parseBranding({ logoUrl: "/api/branding/background?v=1", backgroundUrl: "/api/branding/logo?v=1", cardOpacity: 100 }))
+      .toEqual({ title: "anpan-os", logoUrl: null, backgroundUrl: null, cardOpacity: 100 });
   });
   test("a damaged field falls back alone, and a non-object is null", () => {
     expect(parseBranding({ title: 3, logoUrl: "/api/branding/logo?v=2" }))
-      .toEqual({ title: "anpan-os", logoUrl: "/api/branding/logo?v=2", backgroundUrl: null });
+      .toEqual({ title: "anpan-os", logoUrl: "/api/branding/logo?v=2", backgroundUrl: null, cardOpacity: 100 });
     for (const v of [null, undefined, "x", 5, [], true]) expect(parseBranding(v)).toBeNull();
   });
 });
@@ -65,7 +65,7 @@ describe("parseBranding", () => {
 describe("the cache", () => {
   test("round trips", () => {
     const s = storage();
-    const branding = { title: "m4mini", logoUrl: "/api/branding/logo?v=9", backgroundUrl: null };
+    const branding = { title: "m4mini", logoUrl: "/api/branding/logo?v=9", backgroundUrl: null, cardOpacity: 100 };
     writeCachedBranding(s, branding);
     expect(readCachedBranding(s)).toEqual(branding);
   });
@@ -78,18 +78,18 @@ describe("the cache", () => {
   });
   test("a half-valid copy keeps its good fields", () => {
     expect(readCachedBranding(storage('{"title":"ser8","logoUrl":"http://evil.example/a.png"}')))
-      .toEqual({ title: "ser8", logoUrl: null, backgroundUrl: null });
+      .toEqual({ title: "ser8", logoUrl: null, backgroundUrl: null, cardOpacity: 100 });
   });
   test("writing to blocked or missing storage does not throw", () => {
     expect(() => writeCachedBranding(storage(undefined, true), DEFAULT_BRANDING)).not.toThrow();
     expect(() => writeCachedBranding(null, DEFAULT_BRANDING)).not.toThrow();
   });
-  test("sameBranding compares all three", () => {
-    const a = { title: "a", logoUrl: null, backgroundUrl: null };
+  test("sameBranding compares every field", () => {
+    const a = { title: "a", logoUrl: null, backgroundUrl: null, cardOpacity: 100 };
     expect(sameBranding(a, { ...a })).toBe(true);
     expect(sameBranding(a, { ...a, title: "b" })).toBe(false);
     expect(sameBranding(a, { ...a, logoUrl: "/api/branding/logo?v=1" })).toBe(false);
-    expect(sameBranding(a, { ...a, backgroundUrl: "/api/branding/background?v=1" })).toBe(false);
+    expect(sameBranding(a, { ...a, backgroundUrl: "/api/branding/background?v=1", cardOpacity: 100 })).toBe(false);
   });
 });
 
@@ -148,7 +148,7 @@ describe("index.html's inline script and titleOf agree", () => {
   });
 
   test.each([
-    JSON.stringify({ title: "ser8", logoUrl: null, backgroundUrl: null }),
+    JSON.stringify({ title: "ser8", logoUrl: null, backgroundUrl: null, cardOpacity: 100 }),
     JSON.stringify({ title: "  m4mini  " }),
     JSON.stringify({ title: "x".repeat(90) }),
     JSON.stringify({ title: "🥐".repeat(70) }),
