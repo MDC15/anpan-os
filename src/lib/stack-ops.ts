@@ -35,6 +35,7 @@ import { updateChecker } from "./update-checker";
 import { EnvFileError, envBackupName, readEnvFile } from "./env-files";
 import { discardEnvBackupAsOwner, recoverEnvFileAsOwner, writeEnvFileAsOwner } from "./file-worker/as-owner";
 import { DEFAULT_ENV_FILE, isEnvFileName } from "../constants/env-file";
+import { WorkerUnavailableError } from "./file-worker/client";
 
 /** Stack metadata a deploy may set: what the home tile and its links show. */
 export interface StackMeta {
@@ -140,7 +141,8 @@ async function writeForDeploy(dir: string, name: string, content: string, wrote:
   try {
     await writeEnvFileAsOwner(dir, name, content, { keepBackup });
   } catch (err) {
-    if (err instanceof EnvFileError) wrote.splice(wrote.lastIndexOf(name), 1);
+    // A refusal, or a worker that could not start, never touched the file: a rollback must not.
+    if (err instanceof EnvFileError || err instanceof WorkerUnavailableError) wrote.splice(wrote.lastIndexOf(name), 1);
     asJobError(err);
   }
 }

@@ -73,18 +73,26 @@ export function workerCommand(): { argv: string[]; cwd: string } {
  * macOS has no setpriv; the worker starts as root and drops to `who` before it reads
  * anything but its first line (see dropTo). Not root (tests): no change at all.
  */
+/**
+ * A worker that could not be started at all (no setpriv, an unsupported platform, not root):
+ * nothing was asked of the file, so nothing was written. Kept apart from other failures so a
+ * caller does not take it for a write that may have stopped part way and try to put back
+ * what was never changed.
+ */
+export class WorkerUnavailableError extends JobError {}
+
 export function launchCommand(who: Identity): { argv: string[]; cwd: string; drop: boolean } {
   const { argv: worker, cwd } = workerCommand();
   const me = process.geteuid?.();
   if (me !== 0) {
-    if (who.uid !== me) throw new JobError(`anpan-os is not running as root, so it cannot work as uid ${who.uid}`);
+    if (who.uid !== me) throw new WorkerUnavailableError(`anpan-os is not running as root, so it cannot work as uid ${who.uid}`);
     return { argv: worker, cwd, drop: false };
   }
   if (process.platform === "darwin") return { argv: worker, cwd, drop: true };
-  if (process.platform !== "linux") throw new JobError(`Working as another user is not supported on ${process.platform}`);
+  if (process.platform !== "linux") throw new WorkerUnavailableError(`Working as another user is not supported on ${process.platform}`);
   const setpriv = Bun.which("setpriv", { PATH: SYSTEM_PATH });
   if (!setpriv) {
-    throw new JobError(
+    throw new WorkerUnavailableError(
       "This folder belongs to another user, and anpan-os works in it as that user, which needs setpriv "
       + "(util-linux; on Alpine: apk add setpriv). Install it and try again.",
     );

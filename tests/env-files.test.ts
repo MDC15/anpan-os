@@ -7,12 +7,13 @@
  */
 import { test, expect, describe, beforeAll, beforeEach, afterAll, spyOn } from "bun:test";
 import { join, resolve } from "node:path";
-import type { Stats } from "node:fs";
+import { mkdtempSync, type Stats } from "node:fs";
+import { tmpdir } from "node:os";
 import { chown, link, lstat, mkdir, open, readdir, rm, stat, symlink, chmod, type FileHandle } from "node:fs/promises";
 import { createApp } from "../src/app";
 import { TEST_JWT, loginAs } from "./helpers";
 import { DEFAULT_ENV_FILE, envFileRefs, isEnvFileName, sortEnvFiles } from "../src/constants/env-file";
-import { EnvFileError, envBackupName, listEnvFiles, readEnvFile, recoverEnvFile, writeEnvFile } from "../src/lib/env-files";
+import { EnvFileError, envBackupName, listEnvFiles, readEnvFile, readEnvFileBytes, recoverEnvFile, writeEnvFile } from "../src/lib/env-files";
 import { writeEnvFileAsOwner } from "../src/lib/file-worker/as-owner";
 import { stackDir } from "../src/lib/stack-ops";
 import { config } from "../src/config";
@@ -712,4 +713,13 @@ describe("routes", () => {
       await rm(away, { recursive: true, force: true });
     }
   });
+});
+
+test("a read-back never loads more than it is to compare: a larger file is refused before it is read", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "anpan-env-readback-"));
+  await Bun.write(join(dir, ".env"), "A=1234567890\n");
+  await expect(readEnvFileBytes(dir, ".env", 5)).rejects.toThrow(/larger than/);
+  expect((await readEnvFileBytes(dir, ".env", 13))?.toString()).toBe("A=1234567890\n");
+  expect((await readEnvFileBytes(dir, ".env"))?.toString()).toBe("A=1234567890\n");
+  await rm(dir, { recursive: true, force: true });
 });

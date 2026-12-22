@@ -69,7 +69,7 @@ export async function readEnvFile(dir: string, name: string): Promise<string | n
 }
 
 /** {@link readEnvFile}, as the bytes on disk: for comparing with what was written. */
-export async function readEnvFileBytes(dir: string, name: string): Promise<Buffer | null> {
+export async function readEnvFileBytes(dir: string, name: string, maxBytes?: number): Promise<Buffer | null> {
   assertEnvFileName(name);
   let handle;
   try {
@@ -81,7 +81,11 @@ export async function readEnvFileBytes(dir: string, name: string): Promise<Buffe
     throw err;
   }
   try {
-    if (!(await handle.stat()).isFile()) throw notRegular(name);
+    const info = await handle.stat();
+    if (!info.isFile()) throw notRegular(name);
+    // A read-back only needs what was written: a file grown beyond it (by its owner, who
+    // controls the worker) is refused by its size, before anything is loaded.
+    if (maxBytes !== undefined && info.size > maxBytes) throw new Error(`${name} is larger than what was written to it`);
     return await handle.readFile();
   } finally {
     await handle.close();

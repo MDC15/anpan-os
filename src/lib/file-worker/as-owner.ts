@@ -24,7 +24,7 @@ import {
 import { JobError } from "../jobs";
 import { KeyedLock } from "../keyed-lock";
 import { SYSTEM_PATH } from "../platform";
-import { runInWorker, workerIdentityFor, type WorkerHost } from "./client";
+import { WorkerUnavailableError, runInWorker, workerIdentityFor, type WorkerHost } from "./client";
 import type { WorkerRequest } from "./protocol";
 
 /** The longest an env file write may take in a worker before it is killed. */
@@ -262,7 +262,7 @@ async function writeChecked(file: LockedEnvFile, content: string, keepBackup: bo
   let failure: unknown;
   try {
     await file.run({ op: "write-env", dir: file.dir, name, content, keepBackup });
-    const now = await readEnvFileBytes(file.heldPath, name).catch((err: unknown) => {
+    const now = await readEnvFileBytes(file.heldPath, name, Buffer.byteLength(content, "utf8")).catch((err: unknown) => {
       throw new Error(`${name} could not be read back after it was written: ${err instanceof Error ? err.message : String(err)}`);
     });
     if (now === null || !now.equals(Buffer.from(content, "utf8"))) {
@@ -270,7 +270,8 @@ async function writeChecked(file: LockedEnvFile, content: string, keepBackup: bo
     }
     return;
   } catch (err) {
-    if (err instanceof EnvFileError) throw err;
+    // A refusal, or a worker that never started, changed nothing: there is nothing to put back.
+    if (err instanceof EnvFileError || err instanceof WorkerUnavailableError) throw err;
     failure = err;
   }
   try {

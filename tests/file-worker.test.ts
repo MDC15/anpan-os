@@ -6,7 +6,7 @@ import { DEFAULT_ARCHIVE_LIMITS, listZip } from "../src/lib/archives";
 import { EnvFileError, envBackupName } from "../src/lib/env-files";
 import { JobError } from "../src/lib/jobs";
 import { currentIdentity, identityProblem, lookupIdentity } from "../src/lib/file-worker/identity";
-import { fileWorkerPolicy, launchCommand, runInWorker, workerCommand, workerTimings } from "../src/lib/file-worker/client";
+import { WorkerUnavailableError, fileWorkerPolicy, launchCommand, runInWorker, workerCommand, workerTimings } from "../src/lib/file-worker/client";
 import {
   compressAsOwner, discardEnvBackupAsOwner, envWorker, extractAsOwner, holdFolder, recoverEnvFileAsOwner, trustedPathTo, writeEnvFileAsOwner,
   type ArchiveJob,
@@ -281,6 +281,20 @@ describe("env files through the worker", () => {
       expect(await Bun.file(path).text()).toBe("OLD=1\nKEEP=2\nAND=a longer tail\n");
       expect(readdirSync(dest)).toEqual([".env"]);
       expect(sent.map(r => r.op)).toEqual(["write-env", "recover-env"]);
+    });
+
+    test("a worker that cannot be started wrote nothing: no recovery is tried, and the error says so", async () => {
+      const path = join(dest, ".env");
+      await Bun.write(path, "OLD=1\n");
+      envWorker.run = async (_who, request) => {
+        sent.push(request);
+        throw new WorkerUnavailableError("This folder belongs to another user, and anpan-os works in it as that user, which needs setpriv");
+      };
+      const err = await writeEnvFileAsOwner(dest, ".env", "NEW=1\n").catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(WorkerUnavailableError);
+      expect((err as Error).message).not.toMatch(/partly written/);
+      expect(sent.map(r => r.op)).toEqual(["write-env"]);
+      expect(await Bun.file(path).text()).toBe("OLD=1\n");
     });
 
     test("removes a file it was creating", async () => {
