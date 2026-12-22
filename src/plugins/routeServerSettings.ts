@@ -61,15 +61,18 @@ function view(settings: StoredAuthSettings, ctx: GuardContext) {
  * typed (blank while the default applies), and this machine's name as a suggestion only.
  */
 async function brandingView() {
+  // One record for every field: reading it again after the awaits could pair an older public
+  // view with a newer version, and a page that keeps the higher version would keep the older view.
+  const record = Branding.get();
   return {
-    branding: await Branding.publicView(),
-    customTitle: Branding.get().title,
+    branding: await Branding.publicView(record),
+    customTitle: record.title,
     defaultTitle: DEFAULT_BRANDING_TITLE,
     machineName: Branding.machineName(),
     titleMax: BRANDING_TITLE_MAX,
     // Rises with every change (see Branding.nextVersion): a page that gets two answers out of
     // order keeps the one with the higher number. Only the admin sees it.
-    version: Branding.get().version,
+    version: record.version,
   };
 }
 

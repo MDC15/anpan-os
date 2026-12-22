@@ -226,8 +226,7 @@ export class Branding {
    * What the public may see. An image is advertised only while its file exists: a restored
    * backup carries the record but not the files, and must not point the page at a 404.
    */
-  static async publicView(): Promise<PublicBranding> {
-    const b = this.get();
+  static async publicView(b: StoredBranding = this.get()): Promise<PublicBranding> {
     const [hasLogo, hasBackground] = await Promise.all([
       b.logo && Bun.file(brandingImagePath("logo")).exists(),
       b.background && Bun.file(brandingImagePath("background")).exists(),

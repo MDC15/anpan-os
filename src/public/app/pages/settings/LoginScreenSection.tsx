@@ -45,12 +45,18 @@ export function LoginScreenSection({ hidden }: { hidden: boolean }) {
 
   /** The version of the newest answer taken. */
   const shownVersion = useRef(0);
+  /** Whether this section is on screen: an answer that arrives after it left is not its to take. */
+  const alive = useRef(false);
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
 
   /** Take a server answer: this page's copy, and the branding the tab and screens use. */
   const adopt = useCallback((next: View) => {
     // Answers to requests made close together (an upload, then a title) can arrive in either
     // order: one older than what is shown is dropped, not allowed to put the old values back.
-    if (!isNotOlder(next.version, shownVersion.current)) return;
+    if (!alive.current || !isNotOlder(next.version, shownVersion.current)) return;
     shownVersion.current = next.version;
     setView(next);
     const branding = parseBranding(next.branding);

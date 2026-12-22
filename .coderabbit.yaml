@@ -70,6 +70,9 @@ reviews:
         - Login branding: a restored backup whose record says an image exists, on a machine that
           already has an image there, publishes that machine's own image, which was public on it
           already; backups leave the image files out on purpose, as for avatars.
+        - Login branding: removing an image in one tab while another tab has just replaced it
+          deletes the replacement (the removal names the slot, not the picture seen). Guarding it
+          takes a version per image in the record, for the same admin in two tabs within seconds.
         - A download already streaming while its tags are saved: the same file is rewritten
           under the reader, which may get a short file and fetch it again. Documented in the
           helper; a snapshot per download is not worth a rare overlap.

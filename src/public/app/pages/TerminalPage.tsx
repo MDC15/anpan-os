@@ -61,10 +61,11 @@ export function TerminalPage({ onNavigate }: { onNavigate: (path: string) => voi
     const pageTitle = document.title;
     const brandAtStart = useBrandingStore.getState().title;
     document.title = tabTitle(brandAtStart, "Terminal");
+    // What the terminal program has set as its title ("vim"), or "Terminal"; the brand after it
+    // is added fresh each time, so a brand that changes does not leave the old one in the tab.
+    let programTitle = "Terminal";
     const unfollowBrand = useBrandingStore.subscribe((state, previous) => {
-      if (state.title !== previous.title) {
-        document.title = nextTabTitle(document.title, tabTitle(previous.title, "Terminal"), tabTitle(state.title, "Terminal"));
-      }
+      if (state.title !== previous.title) document.title = tabTitle(state.title, programTitle);
     });
 
     const term = new Terminal({
@@ -104,7 +105,10 @@ export function TerminalPage({ onNavigate }: { onNavigate: (path: string) => voi
     term.onData(text => { if (!replaying) link.input(text); });
     term.onBinary(binary => { if (!replaying) link.inputBinary(binary); });
     term.onResize(size => link.resize(size));
-    term.onTitleChange(title => { document.title = tabTitle(useBrandingStore.getState().title, title || "Terminal"); });
+    term.onTitleChange(title => {
+      programTitle = title || "Terminal";
+      document.title = tabTitle(useBrandingStore.getState().title, programTitle);
+    });
     term.attachCustomKeyEventHandler(e => {
       if (e.type !== "keydown" || !e.ctrlKey || !e.shiftKey) return true;
       // Ctrl+C belongs to the shell. The browser's own paste works with Ctrl+Shift+V; its

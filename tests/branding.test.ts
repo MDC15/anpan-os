@@ -341,6 +341,17 @@ describe("removing", () => {
   });
 });
 
+describe("the settings view is one snapshot", () => {
+  test("publicView of a record describes that record, even if the saved one has moved on", async () => {
+    await setTitle("before");
+    const snapshot = Branding.get();
+    await setTitle("after");
+    const view = await Branding.publicView(snapshot);
+    expect(view.title).toBe("before");
+    expect(Branding.get().title).toBe("after");
+  });
+});
+
 describe("the settings view's version", () => {
   const read = async () => (await (await admin("")).json()) as { version?: number };
 
