@@ -40,6 +40,8 @@ export interface StoredBranding {
   version: number;
   /** The sign-in card's opacity over a background picture, in percent (see CARD_OPACITY_*). */
   cardOpacity: number;
+  /** Whether the picture behind a see-through card is blurred. Off: the picture shows as it is. */
+  cardBlur: boolean;
 }
 
 /** What the sign-in page may learn: nothing but these fields. */
@@ -48,13 +50,14 @@ export interface PublicBranding {
   logoUrl: string | null;
   backgroundUrl: string | null;
   cardOpacity: number;
+  cardBlur: boolean;
 }
 
 const KEY = "branding";
 
 /** A fresh copy of the defaults: no title, no images. */
 export function defaultBranding(): StoredBranding {
-  return { title: "", logo: false, background: false, version: 0, cardOpacity: CARD_OPACITY_DEFAULT };
+  return { title: "", logo: false, background: false, version: 0, cardOpacity: CARD_OPACITY_DEFAULT, cardBlur: false };
 }
 
 /**
@@ -79,6 +82,7 @@ export function parseBranding(raw: string | null): StoredBranding {
   branding.version = typeof record.version === "number" && Number.isSafeInteger(record.version) && record.version > 0
     ? record.version : 0;
   branding.cardOpacity = isCardOpacity(record.cardOpacity) ? record.cardOpacity : CARD_OPACITY_DEFAULT;
+  branding.cardBlur = record.cardBlur === true;
   return branding;
 }
 
@@ -186,11 +190,11 @@ export class Branding {
     });
   }
 
-  /** Set the sign-in card's opacity. `percent` must already pass isCardOpacity. */
-  static setCardOpacity(percent: number): Promise<StoredBranding> {
+  /** Set the sign-in card's look: its opacity (which must already pass isCardOpacity) and blur. */
+  static setCard(percent: number, blur: boolean): Promise<StoredBranding> {
     return lock.run(KEY, async () => {
       const current = this.get();
-      this.save({ ...current, cardOpacity: percent, version: this.nextVersion(current) });
+      this.save({ ...current, cardOpacity: percent, cardBlur: blur, version: this.nextVersion(current) });
       return this.get();
     });
   }
@@ -233,6 +237,7 @@ export class Branding {
       logoUrl: hasLogo ? brandingImageUrl("logo", b.version) : null,
       backgroundUrl: hasBackground ? brandingImageUrl("background", b.version) : null,
       cardOpacity: b.cardOpacity,
+      cardBlur: b.cardBlur,
     };
   }
 

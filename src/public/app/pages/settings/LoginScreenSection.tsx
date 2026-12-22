@@ -166,9 +166,9 @@ export function LoginScreenSection({ hidden }: { hidden: boolean }) {
 
         <Section
           title="Sign-in card"
-          description="How see-through the sign-in card is over the background image. The picture behind it is blurred so the text stays calm. Without a background image the card is always solid."
+          description="How see-through the sign-in card is over the background image, and whether the picture behind it is blurred. Without a background image the card is always solid."
         >
-          <CardOpacity saved={view.branding.cardOpacity} hasBackground={view.branding.backgroundUrl !== null} onSaved={adopt} />
+          <CardOpacity saved={view.branding.cardOpacity} savedBlur={view.branding.cardBlur} hasBackground={view.branding.backgroundUrl !== null} onSaved={adopt} />
         </Section>
       </div>
     </Pane>
@@ -179,12 +179,15 @@ export function LoginScreenSection({ hidden }: { hidden: boolean }) {
  * The sign-in card's opacity over the background picture: a slider and its own Save, apart
  * from the title's, so one can be changed without the other.
  */
-function CardOpacity({ saved, hasBackground, onSaved }: {
+function CardOpacity({ saved, savedBlur, hasBackground, onSaved }: {
   saved: number;
+  savedBlur: boolean;
   hasBackground: boolean;
   onSaved: (next: View) => void;
 }) {
   const [value, setValue] = useState(saved);
+  const [blur, setBlur] = useState(savedBlur);
+  const blurId = useId();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [done, setDone] = useState("");
@@ -198,13 +201,13 @@ function CardOpacity({ saved, hasBackground, onSaved }: {
     setError("");
     setDone("");
     try {
-      const { data, error: failed } = await api.api.settings.branding.card.put({ opacity: value });
+      const { data, error: failed } = await api.api.settings.branding.card.put({ opacity: value, blur });
       if (failed || !data) {
         setError((failed?.value as { error?: string } | null)?.error ?? "Could not save the card's opacity");
         return;
       }
       onSaved(data);
-      setDone(`Saved: ${data.branding.cardOpacity}%.`);
+      setDone(`Saved: ${data.branding.cardOpacity}%${data.branding.cardBlur ? ", blurred" : ""}.`);
     } catch {
       setError("The request failed part-way, so the change may or may not have been saved. Reload to see it as it is now.");
     } finally {
@@ -238,12 +241,22 @@ function CardOpacity({ saved, hasBackground, onSaved }: {
             : "100% is a solid card."}
         </p>
       </div>
+      <label htmlFor={blurId} className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer w-fit pointer-coarse:min-h-11">
+        <input
+          id={blurId}
+          type="checkbox"
+          checked={blur}
+          onChange={e => { setBlur(e.target.checked); setError(""); setDone(""); }}
+          className="size-4 accent-amber-500 cursor-pointer"
+        />
+        Blur the picture behind the card
+      </label>
       <div className="flex flex-wrap items-center gap-2">
-        <button type="submit" disabled={saving || value === saved} className={PRIMARY_BUTTON}>
+        <button type="submit" disabled={saving || (value === saved && blur === savedBlur)} className={PRIMARY_BUTTON}>
           {saving ? <Loader2 size={12} aria-hidden="true" className="animate-spin" /> : <Save size={12} aria-hidden="true" />}
-          {saving ? "Saving…" : "Save opacity"}
+          {saving ? "Saving…" : "Save card"}
         </button>
-        {value !== saved && !saving && <span className="text-[11px] text-gray-500">Unsaved changes.</span>}
+        {(value !== saved || blur !== savedBlur) && !saving && <span className="text-[11px] text-gray-500">Unsaved changes.</span>}
       </div>
       {error && <p role="alert" className="text-xs text-red-400">{error}</p>}
       <p role="status" className="text-xs text-green-400 empty:hidden">{done}</p>

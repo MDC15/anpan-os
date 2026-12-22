@@ -84,7 +84,7 @@ const KIND_NAME: Record<BrandingImageKind, string> = { logo: "logo", background:
  *                or when it would leave no way to sign in from where the request comes from.
  *   GET /branding             → the login screen's branding, and this machine's name to offer
  *   PUT /branding             → set the title; blank returns to the default
- *   PUT /branding/card        → the sign-in card's opacity over a background picture, in percent
+ *   PUT /branding/card        → the sign-in card over a background picture: opacity (percent), blur
  *   PUT /branding/logo        → upload the logo (multipart `file`; PNG, JPEG or WebP, ≤ 1 MB)
  *   DELETE /branding/logo     → remove it
  *   PUT /branding/background  → upload the background (same types, ≤ 5 MB)
@@ -200,11 +200,11 @@ export function serverSettingsPlugin(jwtSecret: string) {
       if (!isCardOpacity(body.opacity)) {
         return status(422, { error: `The card's opacity is a whole percentage from ${CARD_OPACITY_MIN} to ${CARD_OPACITY_MAX}` });
       }
-      await Branding.setCardOpacity(body.opacity);
-      console.log(`[branding] ${session.user.username} set the login screen's card opacity to ${body.opacity}%`);
+      await Branding.setCard(body.opacity, body.blur ?? false);
+      console.log(`[branding] ${session.user.username} set the login screen's card to ${body.opacity}%${body.blur ? ", blurred" : ""}`);
       return await brandingView();
     }, {
-      body: t.Object({ opacity: t.Number() }),
+      body: t.Object({ opacity: t.Number(), blur: t.Optional(t.Boolean()) }),
     })
 
     .put("/branding/logo", uploadImage("logo"), imageBody)

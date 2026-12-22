@@ -17,12 +17,14 @@ export interface Branding {
   backgroundUrl: string | null;
   /** The sign-in card's opacity over a background picture, in percent. */
   cardOpacity: number;
+  /** Whether the picture behind a see-through card is blurred. */
+  cardBlur: boolean;
 }
 
 /** localStorage key. The inline script in index.html reads it too and must agree. */
 export const BRANDING_CACHE_KEY = "anpan-branding";
 
-export const DEFAULT_BRANDING: Branding = { title: DEFAULT_BRANDING_TITLE, logoUrl: null, backgroundUrl: null, cardOpacity: CARD_OPACITY_DEFAULT };
+export const DEFAULT_BRANDING: Branding = { title: DEFAULT_BRANDING_TITLE, logoUrl: null, backgroundUrl: null, cardOpacity: CARD_OPACITY_DEFAULT, cardBlur: false };
 
 /** The title to show: trimmed and cut to the limit, and the default when blank or not text. */
 export function titleOf(title: unknown): string {
@@ -69,6 +71,7 @@ export function parseBranding(value: unknown): Branding | null {
     logoUrl: imageUrl(record.logoUrl, "logo"),
     backgroundUrl: imageUrl(record.backgroundUrl, "background"),
     cardOpacity: isCardOpacity(record.cardOpacity) ? record.cardOpacity : CARD_OPACITY_DEFAULT,
+    cardBlur: record.cardBlur === true,
   };
 }
 
@@ -96,7 +99,7 @@ export function writeCachedBranding(storage: BrandingStorage, branding: Branding
 
 /** Two brandings that show the same thing. */
 export const sameBranding = (a: Branding, b: Branding): boolean =>
-  a.title === b.title && a.logoUrl === b.logoUrl && a.backgroundUrl === b.backgroundUrl && a.cardOpacity === b.cardOpacity;
+  a.title === b.title && a.logoUrl === b.logoUrl && a.backgroundUrl === b.backgroundUrl && a.cardOpacity === b.cardOpacity && a.cardBlur === b.cardBlur;
 
 /**
  * The size an image of `width`×`height` is drawn at so its longer side is at most `maxEdge`,

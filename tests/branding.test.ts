@@ -58,7 +58,7 @@ async function reset() {
   await Branding.removeImage("logo");
   await Branding.removeImage("background");
   await Branding.setTitle("");
-  await Branding.setCardOpacity(100);
+  await Branding.setCard(100, false);
 }
 
 beforeAll(async () => {
@@ -76,16 +76,16 @@ describe("the public read", () => {
   test("answers without a session with the default title and no images", async () => {
     const res = await request("/api/branding");
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ title: "anpan-os", logoUrl: null, backgroundUrl: null, cardOpacity: 100 });
+    expect(await res.json()).toEqual({ title: "anpan-os", logoUrl: null, backgroundUrl: null, cardOpacity: 100, cardBlur: false });
     expect(res.headers.get("cache-control")).toBe("no-store");
   });
 
-  test("returns only the title, the two image addresses and the card's opacity, whatever is stored", async () => {
+  test("returns only the title, the two image addresses and the card's look, whatever is stored", async () => {
     await setTitle("ser8");
     expect((await upload("logo", PNG)).status).toBe(200);
     expect((await upload("background", JPEG, "b.jpg", "image/jpeg")).status).toBe(200);
     const body = await publicRead();
-    expect(Object.keys(body).sort()).toEqual(["backgroundUrl", "cardOpacity", "logoUrl", "title"]);
+    expect(Object.keys(body).sort()).toEqual(["backgroundUrl", "cardBlur", "cardOpacity", "logoUrl", "title"]);
     expect(body.title).toBe("ser8");
     expect(body.logoUrl).toMatch(/^\/api\/branding\/logo\?v=\d+$/);
     expect(body.backgroundUrl).toMatch(/^\/api\/branding\/background\?v=\d+$/);
@@ -342,18 +342,22 @@ describe("removing", () => {
 });
 
 describe("the card's opacity", () => {
-  const setOpacity = (opacity: unknown) =>
-    admin("/card", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ opacity }) });
+  const setOpacity = (opacity: unknown, blur?: boolean) =>
+    admin("/card", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ opacity, blur }) });
+  type Card = { cardOpacity?: number; cardBlur?: boolean };
 
-  test("is set by an admin and read by everyone, solid by default", async () => {
-    expect((await publicRead() as { cardOpacity?: number }).cardOpacity).toBe(100);
-    const res = await setOpacity(45);
+  test("is set by an admin and read by everyone: solid and unblurred by default", async () => {
+    expect(await publicRead() as Card).toMatchObject({ cardOpacity: 100, cardBlur: false });
+    const res = await setOpacity(45, true);
     expect(res.status).toBe(200);
-    expect((await publicRead() as { cardOpacity?: number }).cardOpacity).toBe(45);
+    expect(await publicRead() as Card).toMatchObject({ cardOpacity: 45, cardBlur: true });
+    // Fully see-through is allowed, and the blur is off unless asked for.
+    expect((await setOpacity(0)).status).toBe(200);
+    expect(await publicRead() as Card).toMatchObject({ cardOpacity: 0, cardBlur: false });
   });
 
-  test("only a whole percentage from 20 to 100 is taken", async () => {
-    for (const bad of [19, 101, 55.5, -5]) {
+  test("only a whole percentage from 0 to 100 is taken", async () => {
+    for (const bad of [101, 55.5, -5]) {
       const res = await setOpacity(bad);
       expect(res.status).toBe(422);
     }
@@ -366,12 +370,12 @@ describe("the stored record", () => {
     const quiet = console.warn;
     console.warn = () => {};
     try {
-      expect(parseBranding("not json")).toEqual({ title: "", logo: false, background: false, version: 0, cardOpacity: 100 });
+      expect(parseBranding("not json")).toEqual({ title: "", logo: false, background: false, version: 0, cardOpacity: 100, cardBlur: false });
     } finally { console.warn = quiet; }
     expect(parseBranding(null).title).toBe("");
     expect(parseBranding("[1]").title).toBe("");
-    expect(parseBranding(JSON.stringify({ title: 5, logo: "yes", background: true, version: -3, cardOpacity: 7 })))
-      .toEqual({ title: "", logo: false, background: true, version: 0, cardOpacity: 100 });
+    expect(parseBranding(JSON.stringify({ title: 5, logo: "yes", background: true, version: -3, cardOpacity: 107, cardBlur: "yes" })))
+      .toEqual({ title: "", logo: false, background: true, version: 0, cardOpacity: 100, cardBlur: false });
     // A title that breaks the rules is not served even if someone wrote it into the database.
     expect(parseBranding(JSON.stringify({ title: "a\nb" })).title).toBe("");
     expect(parseBranding(JSON.stringify({ title: "x".repeat(61) })).title).toBe("");
@@ -472,7 +476,7 @@ describe("who may change it", () => {
     test("the public read still works with a key, and gives it nothing more", async () => {
       const res = await request("/api/branding", { headers: { authorization: `Bearer ${keys.read}` } });
       expect(res.status).toBe(200);
-      expect(Object.keys(await res.json() as object).sort()).toEqual(["backgroundUrl", "cardOpacity", "logoUrl", "title"]);
+      expect(Object.keys(await res.json() as object).sort()).toEqual(["backgroundUrl", "cardBlur", "cardOpacity", "logoUrl", "title"]);
     });
   });
 });

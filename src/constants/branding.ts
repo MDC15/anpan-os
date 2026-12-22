@@ -30,17 +30,18 @@ export const BRANDING_URL_RE = /^\/api\/branding\/(logo|background)\?v=\d+$/;
 
 /**
  * How opaque the sign-in card is over a background picture, in percent: solid by default, and
- * as see-through as the admin likes within this range. With no picture it is always solid.
+ * as see-through as the admin likes, down to none at all. With no picture it is always solid.
  */
 export const CARD_OPACITY_DEFAULT = 100;
-export const CARD_OPACITY_MIN = 20;
+export const CARD_OPACITY_MIN = 0;
 export const CARD_OPACITY_MAX = 100;
 
 /**
  * Below these, small text on the card can fall under WCAG AA over the brightest or darkest part
  * of a picture: the light theme's card is pale with dark text, so it needs to stay more solid.
- * tests/branding-contrast.test.ts holds these numbers to that worst case. A blur behind the card
- * helps a great deal in practice, so lower values are allowed; the settings page warns.
+ * tests/branding-contrast.test.ts holds these numbers to that worst case. Real pictures are
+ * rarely that extreme (and the optional blur helps), so lower values are allowed; the settings
+ * page warns.
  */
 export const CARD_OPACITY_READABLE: Readonly<Record<"dark" | "light", number>> = { dark: 60, light: 75 };
 
