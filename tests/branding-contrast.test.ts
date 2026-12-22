@@ -3,10 +3,10 @@ import { join } from "node:path";
 import { color, contrast, linearRgb, type Theme } from "./theme-colors";
 
 /**
- * On the sign-in screens over a background picture, the heading sits on a translucent panel of
- * the page colour, and the theme switcher on a chip of the same. The picture can be anything, so
- * the worst case is the panel over pure black (light theme: a pale panel over black is at its
- * darkest) and over pure white (dark theme: a dark panel over white is at its palest).
+ * On the sign-in screens over a background picture, the theme switcher sits on a translucent
+ * chip of the page colour (the heading is inside the solid card there). The picture can be
+ * anything, so the worst case is the chip over pure black (light theme: a pale chip over black
+ * is at its darkest) and over pure white (dark theme: a dark chip over white is at its palest).
  */
 
 const source = await Bun.file(join(import.meta.dir, "../src/public/app/components/AuthCard.tsx")).text();
@@ -33,9 +33,9 @@ test("AuthCard's panel has an opacity this test can read", () => {
 
 describe.each(["dark", "light"] as Theme[])("%s theme", theme => {
   for (const [behind, what] of [["#000000", "a black picture"], ["#ffffff", "a white picture"]] as const) {
-    test(`the heading, subtitle and switcher icon meet WCAG AA over ${what}`, () => {
+    test(`the switcher icon (and any text on a chip of this kind) meets WCAG AA over ${what}`, () => {
       const panel = over(color(theme, "--color-gray-950"), behind);
-      // The heading (--ink-white), the subtitle and the switcher's icon (--ink-gray-400).
+      // Strong text (--ink-white) and the switcher's icon (--ink-gray-400).
       for (const ink of ["--ink-white", "--ink-gray-400"]) {
         expect(contrast(color(theme, ink), panel)).toBeGreaterThanOrEqual(4.5);
       }

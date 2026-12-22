@@ -58,10 +58,11 @@ function BrandLogo({ url }: { url: string | null }) {
  * offer. It carries the server's branding (a title, a logo, a background picture; see
  * stores/brandingStore) and a theme switcher in the corner, which needs no session.
  *
- * Over a picture the page's own colours are not safe to read against, so the heading sits on a
- * translucent panel of the page colour (the theme's own ink on its own surface, in both
- * themes) and the switcher on a chip of the same; tests/branding-contrast.test.ts holds them
- * to WCAG AA against the worst picture, pure black or pure white.
+ * Over a picture the page's own colours are not safe to read against, so the heading (logo,
+ * title) moves into the card, a solid surface, at its top: one card, not a second block above
+ * it. The theme switcher sits on a small translucent chip of the page colour, which
+ * tests/branding-contrast.test.ts holds to WCAG AA against the worst picture, pure black or
+ * pure white. With no picture the heading stays above the card on the page, as it always was.
  */
 export function AuthCard({ title, subtitle, children }: {
   title: string;
@@ -72,6 +73,13 @@ export function AuthCard({ title, subtitle, children }: {
     useShallow(s => ({ title: s.title, logoUrl: s.logoUrl, backgroundUrl: s.backgroundUrl })),
   );
   const panel = backgroundUrl ? "bg-gray-950/90 backdrop-blur-sm" : "";
+  const heading = (
+    <>
+      <BrandLogo url={logoUrl} />
+      <h1 className="text-2xl font-bold text-white mt-3 break-words">{brandTitle}</h1>
+      {subtitle && <p className="text-gray-400 text-sm mt-1">{subtitle}</p>}
+    </>
+  );
 
   return (
     <div className="relative flex flex-col min-h-screen bg-gray-950">
@@ -85,13 +93,10 @@ export function AuthCard({ title, subtitle, children }: {
 
       <div className="relative z-10 flex-1 flex items-center justify-center px-4 pb-16">
         <div className="w-full max-w-sm">
-          <div className={`text-center mb-8 ${backgroundUrl ? `rounded-2xl px-5 py-4 ${panel}` : ""}`}>
-            <BrandLogo url={logoUrl} />
-            <h1 className="text-2xl font-bold text-white mt-3 break-words">{brandTitle}</h1>
-            {subtitle && <p className="text-gray-400 text-sm mt-1">{subtitle}</p>}
-          </div>
+          {!backgroundUrl && <div className="text-center mb-8">{heading}</div>}
 
           <div className="bg-gray-900 border border-gray-800 rounded-xl p-6 shadow-xl">
+            {backgroundUrl && <div className="text-center pb-5 mb-5 border-b border-gray-800">{heading}</div>}
             <h2 className="text-lg font-semibold text-white mb-5">{title}</h2>
             {children}
           </div>
