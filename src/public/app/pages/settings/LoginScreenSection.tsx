@@ -4,7 +4,7 @@ import { Pane } from "../account/Pane";
 import { Section } from "../account/Section";
 import { INPUT, LABEL, PRIMARY_BUTTON, QUIET_BUTTON } from "../account/styles";
 import { api } from "../../lib/api";
-import { DEFAULT_BRANDING, parseBranding, previewBranding } from "../../lib/branding";
+import { DEFAULT_BRANDING, isNotOlder, parseBranding, previewBranding } from "../../lib/branding";
 import { savedSignInChoices, type SignInChoices, type SignInPlace } from "../../lib/sign-in-options";
 import { CARD_OPACITY_MAX, CARD_OPACITY_MIN, CARD_OPACITY_READABLE } from "../../../../constants/branding";
 import { useBrandingStore } from "../../stores/brandingStore";
@@ -43,8 +43,15 @@ export function LoginScreenSection({ hidden }: { hidden: boolean }) {
   const [card, setCard] = useState<{ cardOpacity: number; cardBlur: boolean } | null>(null);
   const signIn = useSavedSignIn(hidden);
 
+  /** The version of the newest answer taken. */
+  const shownVersion = useRef(0);
+
   /** Take a server answer: this page's copy, and the branding the tab and screens use. */
   const adopt = useCallback((next: View) => {
+    // Answers to requests made close together (an upload, then a title) can arrive in either
+    // order: one older than what is shown is dropped, not allowed to put the old values back.
+    if (!isNotOlder(next.version, shownVersion.current)) return;
+    shownVersion.current = next.version;
     setView(next);
     const branding = parseBranding(next.branding);
     if (branding) useBrandingStore.getState().apply(branding);

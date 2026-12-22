@@ -67,6 +67,9 @@ async function brandingView() {
     defaultTitle: DEFAULT_BRANDING_TITLE,
     machineName: Branding.machineName(),
     titleMax: BRANDING_TITLE_MAX,
+    // Rises with every change (see Branding.nextVersion): a page that gets two answers out of
+    // order keeps the one with the higher number. Only the admin sees it.
+    version: Branding.get().version,
   };
 }
 

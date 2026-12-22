@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import {
   BRANDING_CACHE_KEY, DEFAULT_BRANDING, fitWithin, needsRedraw, nextTabTitle, parseBranding,
-  readCachedBranding, sameBranding, tabTitle, titleOf, writeCachedBranding,
+  isNotOlder, readCachedBranding, sameBranding, tabTitle, titleOf, writeCachedBranding,
   type BrandingStorage,
 } from "../src/public/app/lib/branding";
 
@@ -74,6 +74,16 @@ describe("the tab title follows the brand even when the browser reports it norma
   test("the Terminal page's title follows a brand change that arrives while it is open", () => {
     const previous = tabTitle("anpan-os", "Terminal");
     expect(nextTabTitle("Terminal | anpan-os", previous, tabTitle("ser8", "Terminal"))).toBe("Terminal | ser8");
+  });
+});
+
+describe("answers that arrive out of order", () => {
+  test("an answer is taken unless an newer one has already been", () => {
+    expect(isNotOlder(5, 5)).toBe(true);
+    expect(isNotOlder(6, 5)).toBe(true);
+    expect(isNotOlder(4, 5)).toBe(false);
+    // Nothing taken yet.
+    expect(isNotOlder(1, 0)).toBe(true);
   });
 });
 

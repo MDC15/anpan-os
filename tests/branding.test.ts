@@ -341,6 +341,22 @@ describe("removing", () => {
   });
 });
 
+describe("the settings view's version", () => {
+  const read = async () => (await (await admin("")).json()) as { version?: number };
+
+  test("rises with every change, so a page can tell an older answer from a newer one", async () => {
+    const first = (await read()).version;
+    expect(typeof first).toBe("number");
+    await setTitle("one");
+    const second = (await read()).version!;
+    expect(second).toBeGreaterThan(first!);
+    const upload1 = await (await upload("logo", PNG)).json() as { version?: number };
+    expect(upload1.version).toBeGreaterThan(second);
+    await setTitle("two");
+    expect((await read()).version).toBeGreaterThan(upload1.version!);
+  });
+});
+
 describe("the card's opacity", () => {
   const setOpacity = (opacity: unknown, blur?: boolean) =>
     admin("/card", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ opacity, blur }) });

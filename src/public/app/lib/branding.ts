@@ -59,6 +59,15 @@ function asTabText(title: string): string {
   return title.replace(/[\t\n\f\r ]+/g, " ").trim();
 }
 
+/**
+ * Whether an answer of version `answer` may replace what a page shows at version `shown`:
+ * not if a newer one was taken already (answers to requests made close together can arrive in
+ * either order). The same version is taken: it is a re-read, or the same change again.
+ */
+export function isNotOlder(answer: number, shown: number): boolean {
+  return answer >= shown;
+}
+
 /** One image URL as the server forms it for `kind`; anything else, such as a tampered cache's, is null. */
 function imageUrl(value: unknown, kind: "logo" | "background"): string | null {
   if (typeof value !== "string") return null;
