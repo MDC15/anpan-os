@@ -17,6 +17,7 @@ import { TerminalPage }     from "./pages/TerminalPage";
 import { ServerSettingsPage } from "./pages/ServerSettingsPage";
 import { MusicShell }       from "./pages/music/MusicShell";
 import { useMusicStore }    from "./stores/musicStore";
+import { useBrandingStore } from "./stores/brandingStore";
 
 /**
  * The app: the current page, and over any of them a restart or shutdown in progress. The
@@ -38,6 +39,8 @@ function CurrentPage() {
   useState(() => {
     void checkAuth();
     void useSystemStore.getState().load();
+    // Public, so it runs before anyone has signed in: the tab title and the sign-in screens.
+    void useBrandingStore.getState().load();
   });
 
   // Reload system info whenever the user transitions into the app (after login

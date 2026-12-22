@@ -7,6 +7,8 @@ import { CommandsDialog } from "./terminal/CommandsDialog";
 import { PRIMARY_BUTTON, QUIET_BUTTON } from "./account/styles";
 import { TerminalLink, browserTerminalDeps, type TerminalStatus } from "../lib/terminal-link";
 import { useStacksStore } from "../stores/stacksStore";
+import { useBrandingStore } from "../stores/brandingStore";
+import { tabTitle } from "../lib/branding";
 
 /** Bundled, see global.css: shell prompts draw with its icons. */
 const FONT = '"FiraCode Nerd Font Mono"';
@@ -54,7 +56,7 @@ export function TerminalPage({ onNavigate }: { onNavigate: (path: string) => voi
     const host = hostRef.current;
     if (!host) return;
     const pageTitle = document.title;
-    document.title = "Terminal | anpan-os";
+    document.title = tabTitle(useBrandingStore.getState().title, "Terminal");
 
     const term = new Terminal({
       fontFamily: `${FONT}, ui-monospace, monospace`,
@@ -93,7 +95,7 @@ export function TerminalPage({ onNavigate }: { onNavigate: (path: string) => voi
     term.onData(text => { if (!replaying) link.input(text); });
     term.onBinary(binary => { if (!replaying) link.inputBinary(binary); });
     term.onResize(size => link.resize(size));
-    term.onTitleChange(title => { document.title = `${title || "Terminal"} | anpan-os`; });
+    term.onTitleChange(title => { document.title = tabTitle(useBrandingStore.getState().title, title || "Terminal"); });
     term.attachCustomKeyEventHandler(e => {
       if (e.type !== "keydown" || !e.ctrlKey || !e.shiftKey) return true;
       // Ctrl+C belongs to the shell. The browser's own paste works with Ctrl+Shift+V; its

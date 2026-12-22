@@ -65,6 +65,9 @@ describe("GET /api/openapi.json", () => {
     expect(paths.some((p) => p.startsWith("/api/auth"))).toBe(false);
     expect(paths.some((p) => p.startsWith("/api/api-keys"))).toBe(false);
     expect(paths.some((p) => p.startsWith("/api/terminal"))).toBe(false);
+    // Server settings are refused to every key, and the login screen's branding is for the page.
+    expect(paths.some((p) => p.startsWith("/api/settings"))).toBe(false);
+    expect(paths.some((p) => p.startsWith("/api/branding"))).toBe(false);
     expect(paths).not.toContain("/");
     expect(paths).not.toContain("/*");
     expect(paths).not.toContain("/api/*");

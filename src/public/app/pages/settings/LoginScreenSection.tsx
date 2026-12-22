@@ -1,0 +1,168 @@
+import { useCallback, useEffect, useId, useState } from "react";
+import { Loader2, Monitor, Save } from "lucide-react";
+import { Pane } from "../account/Pane";
+import { Section } from "../account/Section";
+import { INPUT, LABEL, PRIMARY_BUTTON, QUIET_BUTTON } from "../account/styles";
+import { api } from "../../lib/api";
+import { parseBranding } from "../../lib/branding";
+import { useBrandingStore } from "../../stores/brandingStore";
+import { BrandingImageSlot } from "./BrandingImageSlot";
+
+/** GET /api/settings/branding, as the server answers it. */
+type View = NonNullable<Awaited<ReturnType<typeof api.api.settings.branding.get>>["data"]>;
+
+/**
+ * Server settings → Login screen: the title, logo and background of the screens shown before
+ * sign-in (sign-in, first-time setup, the passkey offer), and of every browser tab's title.
+ *
+ * What is set here is public: anyone who can reach this server sees it, with no sign-in, and
+ * that can include the internet through a tunnel. Hence the machine's name is only ever offered
+ * as a button, never filled in by the server.
+ */
+export function LoginScreenSection({ hidden }: { hidden: boolean }) {
+  const [view, setView] = useState<View | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [title, setTitle] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState("");
+  const [filled, setFilled] = useState(false);
+  const titleId = useId();
+  const hintId = useId();
+
+  /** Take a server answer: this page's copy, and the branding the tab and screens use. */
+  const adopt = useCallback((next: View) => {
+    setView(next);
+    const branding = parseBranding(next.branding);
+    if (branding) useBrandingStore.getState().apply(branding);
+  }, []);
+
+  const load = useCallback(async () => {
+    setLoadError("");
+    try {
+      const { data, error: failed } = await api.api.settings.branding.get();
+      if (data) { adopt(data); setTitle(data.customTitle); }
+      else setLoadError((failed?.value as { error?: string } | null)?.error ?? "Could not read the settings");
+    } catch {
+      setLoadError("Could not reach the server");
+    }
+  }, [adopt]);
+  useEffect(() => { void load(); }, [load]);
+
+  /** After an image changed: refresh the view, but leave a title being typed alone. */
+  const refresh = useCallback(async () => {
+    try {
+      const { data } = await api.api.settings.branding.get();
+      if (data) adopt(data);
+    } catch {
+      // The change itself was confirmed by the image's own message; the next load catches up.
+    }
+  }, [adopt]);
+
+  if (!view) {
+    return (
+      <Pane title="Login screen" description="How the screens before sign-in look." hidden={hidden}>
+        {loadError ? (
+          <div role="alert" className="flex flex-wrap items-center gap-3">
+            <p className="flex-1 min-w-40 text-xs text-red-400">{loadError}</p>
+            <button type="button" onClick={() => void load()} className={QUIET_BUTTON}>Try again</button>
+          </div>
+        ) : <Loader2 size={14} aria-label="Loading" className="animate-spin text-gray-500" />}
+      </Pane>
+    );
+  }
+
+  const trimmed = title.trim();
+  const length = [...trimmed].length;
+  const tooLong = length > view.titleMax;
+  const dirty = trimmed !== view.customTitle;
+
+  const save = async () => {
+    const sent = title;
+    setSaving(true);
+    setError("");
+    setSaved("");
+    try {
+      const { data, error: failed } = await api.api.settings.branding.put({ title: sent });
+      if (failed || !data) {
+        setError((failed?.value as { error?: string } | null)?.error ?? "Could not save the title");
+        return;
+      }
+      adopt(data);
+      // What was typed since the save started stays; otherwise show what the server kept.
+      setTitle(now => (now === sent ? data.customTitle : now));
+      setFilled(false);
+      setSaved(data.customTitle ? "Saved. The title is shown on the sign-in screens and in the tab." : `Saved. The default title, “${data.defaultTitle}”, is shown.`);
+    } catch {
+      setError("The request failed part-way, so the title may or may not have been saved. Reload to see it as it is now.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Pane
+      title="Login screen"
+      description="What everyone sees before signing in: the sign-in, first-time setup and passkey screens, and the title of this server's browser tabs. These are public: anyone who can reach this server sees them, with no sign-in."
+      hidden={hidden}
+    >
+      <div className="flex flex-col gap-4 max-w-3xl">
+        <Section title="Title" description={<>Shown instead of “{view.defaultTitle}” as the heading and in the tab, so two servers can be told apart. Leave it blank to use “{view.defaultTitle}”.</>}>
+          <form onSubmit={e => { e.preventDefault(); void save(); }} className="space-y-3">
+            <div>
+              <label htmlFor={titleId} className={LABEL}>Title</label>
+              <input
+                id={titleId}
+                type="text"
+                value={title}
+                onChange={e => { setTitle(e.target.value); setError(""); setSaved(""); setFilled(false); }}
+                placeholder={view.defaultTitle}
+                autoComplete="off"
+                spellCheck={false}
+                aria-describedby={hintId}
+                aria-invalid={tooLong || undefined}
+                className={INPUT}
+              />
+              <p id={hintId} className={`mt-1.5 text-[11px] leading-relaxed ${tooLong ? "text-red-400" : "text-gray-500"}`}>
+                {length}/{view.titleMax} characters.
+                {" "}anpan-os never puts this machine's name on the sign-in page by itself, because the page can be reached from the internet through a tunnel. Use the button to fill it in, then save, if you want it there.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => { setTitle(view.machineName); setError(""); setSaved(""); setFilled(true); }}
+                disabled={saving || !view.machineName}
+                className={QUIET_BUTTON}
+              >
+                <Monitor size={12} aria-hidden="true" /> Use this machine's name
+              </button>
+              <button type="submit" disabled={!dirty || saving || tooLong} className={PRIMARY_BUTTON}>
+                {saving ? <Loader2 size={12} aria-hidden="true" className="animate-spin" /> : <Save size={12} aria-hidden="true" />}
+                {saving ? "Saving…" : "Save title"}
+              </button>
+              {dirty && !saving && <span className="text-[11px] text-gray-500">Unsaved changes.</span>}
+            </div>
+
+            {filled && !saved && (
+              <p role="status" className="text-[11px] text-gray-400">
+                Filled in with this machine's name, “{view.machineName}”. Save to use it.
+              </p>
+            )}
+            {error && <p role="alert" className="text-xs text-red-400">{error}</p>}
+            <p role="status" className="text-xs text-green-400 empty:hidden">{saved}</p>
+          </form>
+        </Section>
+
+        <Section title="Logo">
+          <BrandingImageSlot kind="logo" current={view.branding.logoUrl} onChanged={() => void refresh()} />
+        </Section>
+
+        <Section title="Background image">
+          <BrandingImageSlot kind="background" current={view.branding.backgroundUrl} onChanged={() => void refresh()} />
+        </Section>
+      </div>
+    </Pane>
+  );
+}

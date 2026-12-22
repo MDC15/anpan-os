@@ -13,6 +13,11 @@ import { reauthenticate } from "../lib/reauth";
 import { verifySession } from "../lib/session-auth";
 import { guardContextFor } from "../lib/sign-in-reach";
 import { SessionStore } from "../stores/session-store";
+import {
+  BRANDING_IMAGE_MAX_BYTES, BRANDING_TITLE_MAX, DEFAULT_BRANDING_TITLE,
+  type BrandingImageKind,
+} from "../constants/branding";
+import { Branding, checkImage, checkTitle } from "../lib/branding";
 
 const cookieSchema = t.Cookie({ anpan_session: t.Optional(t.String()) });
 
@@ -53,15 +58,63 @@ function view(settings: StoredAuthSettings, ctx: GuardContext) {
 }
 
 /**
- * Server settings — one section for now, Authentication. Further sections go under the same
- * prefix, which API keys can never reach (lib/api-key-scope): they change who can get in.
+ * The login screen's branding as the settings page sees it: what the public sees, the title as
+ * typed (blank while the default applies), and this machine's name as a suggestion only.
+ */
+async function brandingView() {
+  return {
+    branding: await Branding.publicView(),
+    customTitle: Branding.get().title,
+    defaultTitle: DEFAULT_BRANDING_TITLE,
+    machineName: Branding.machineName(),
+    titleMax: BRANDING_TITLE_MAX,
+  };
+}
+
+/** What each kind is called in the log. */
+const KIND_NAME: Record<BrandingImageKind, string> = { logo: "logo", background: "background image" };
+
+/**
+ * Server settings — Authentication and the Login screen. Further sections go under the same
+ * prefix, which API keys can never reach (lib/api-key-scope): they change who can get in, or
+ * what everyone sees before they do.
  *
  * Routes — under /api/settings, browser session only:
  *   GET /auth  → the authentication settings; see {@link view}
  *   PUT /auth  → save them; the password unless signed in moments ago. Refused when invalid,
  *                or when it would leave no way to sign in from where the request comes from.
+ *   GET /branding             → the login screen's branding, and this machine's name to offer
+ *   PUT /branding             → set the title; blank returns to the default
+ *   PUT /branding/logo        → upload the logo (multipart `file`; PNG, JPEG or WebP, ≤ 1 MB)
+ *   DELETE /branding/logo     → remove it
+ *   PUT /branding/background  → upload the background (same types, ≤ 5 MB)
+ *   DELETE /branding/background
+ * What these set is read, without signing in, at GET /api/branding (plugins/routeBranding).
  */
 export function serverSettingsPlugin(jwtSecret: string) {
+  /** One image's upload handler: refuse by size and by its own bytes, then store it. */
+  const uploadImage = (kind: BrandingImageKind) =>
+    async ({ session, body }: { session: { user: { username: string } }; body: { file: File } }) => {
+      // The size is known before the bytes are read, so an oversized file is not read at all.
+      if (body.file.size > BRANDING_IMAGE_MAX_BYTES[kind]) {
+        return status(413, { error: `The ${KIND_NAME[kind]} is larger than ${BRANDING_IMAGE_MAX_BYTES[kind] / (1024 * 1024)} MB` });
+      }
+      const bytes = new Uint8Array(await body.file.arrayBuffer());
+      // The declared type and file name are the client's say-so; only the bytes decide.
+      const checked = checkImage(kind, bytes);
+      if (!checked.ok) return status(checked.refusal.status, { error: checked.refusal.error });
+      await Branding.setImage(kind, bytes);
+      console.log(`[branding] ${session.user.username} set the login screen's ${KIND_NAME[kind]}`);
+      return await brandingView();
+    };
+  const removeImage = (kind: BrandingImageKind) =>
+    async ({ session }: { session: { user: { username: string } } }) => {
+      await Branding.removeImage(kind);
+      console.log(`[branding] ${session.user.username} removed the login screen's ${KIND_NAME[kind]}`);
+      return await brandingView();
+    };
+  const imageBody = { body: t.Object({ file: t.File() }) };
+
   return new Elysia({ prefix: "/api/settings" })
     .use(originGuard())
     .use(jwt({ name: "jwt", secret: jwtSecret, exp: "7d" }))
@@ -125,5 +178,26 @@ export function serverSettingsPlugin(jwtSecret: string) {
           label: t.String({ maxLength: OIDC_LABEL_MAX }),
         }),
       }),
-    });
+    })
+
+    // ── Login screen ───────────────────────────────────────────────────────────
+    .get("/branding", () => brandingView())
+
+    .put("/branding", async ({ session, body }) => {
+      const title = checkTitle(body.title);
+      if (!title.ok) return status(422, { error: title.error });
+      await Branding.setTitle(title.title);
+      console.log(`[branding] ${session.user.username} set the login screen's title`
+        + (title.title ? "" : " back to the default"));
+      return await brandingView();
+    }, {
+      // Far above the real limit: the message for a title that is too long comes from
+      // checkTitle, which counts characters and says so.
+      body: t.Object({ title: t.String({ maxLength: 1000 }) }),
+    })
+
+    .put("/branding/logo", uploadImage("logo"), imageBody)
+    .delete("/branding/logo", removeImage("logo"))
+    .put("/branding/background", uploadImage("background"), imageBody)
+    .delete("/branding/background", removeImage("background"));
 }

@@ -1,17 +1,19 @@
 import { useEffect, useRef, useState } from "react";
-import { LockKeyhole, Settings2, type LucideIcon } from "lucide-react";
+import { LockKeyhole, Palette, Settings2, type LucideIcon } from "lucide-react";
 import { TopBar } from "./home/TopBar";
 import { AuthenticationSection } from "./settings/AuthenticationSection";
+import { LoginScreenSection } from "./settings/LoginScreenSection";
 import { TARGET } from "./account/styles";
 import { useRouter } from "../router";
 import { useStacksStore } from "../stores/stacksStore";
 
 /**
  * The Server settings screen's sections, in sidebar order. Each lives at `/settings/<id>`.
- * One for now; a new section is a line here and a pane below.
+ * A new section is a line here and a pane below.
  */
 const SECTIONS = [
   { id: "authentication", label: "Authentication", icon: LockKeyhole },
+  { id: "login-screen", label: "Login screen", icon: Palette },
 ] as const satisfies ReadonlyArray<{ id: string; label: string; icon: LucideIcon }>;
 
 type SectionId = (typeof SECTIONS)[number]["id"];
@@ -96,6 +98,7 @@ export function ServerSettingsPage({ onNavigate }: { onNavigate: (path: string) 
 
         <main className="flex-1 min-w-0 overflow-y-auto p-4 sm:p-6">
           {shown("authentication") && <AuthenticationSection hidden={current !== "authentication"} onNavigate={onNavigate} />}
+          {shown("login-screen") && <LoginScreenSection hidden={current !== "login-screen"} />}
         </main>
       </div>
     </div>
