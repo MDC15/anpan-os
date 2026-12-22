@@ -13,7 +13,9 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Dialog }        from "../components/Dialog";
 import { SidePanel, useSidePanel } from "../components/SidePanel";
 import type { FileEntry } from "./files/types";
-import { contextTargets, formatSize, isExtractable, itemCount, selectionWithContextEntry, summarizeNames } from "./files/helpers";
+import { contextTargets, formatSize, isExtractable, itemCount, parentPath, selectionWithContextEntry, summarizeNames } from "./files/helpers";
+import { AddressBar }    from "./files/AddressBar";
+import { isWithinRoot }  from "./files/breadcrumbs";
 import { JobView }       from "../components/JobView";
 import { PathPickerDialog } from "../components/PathPickerDialog";
 import { CtxItem, CtxSep } from "./files/ContextMenu";
@@ -40,8 +42,8 @@ import { Id3EditorDialog } from "./files/Id3EditorDialog";
 export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }) {
   const {
     // Nav
-    currentPath, addressValue, entries, loadingDir, navError, navHistory, homePath,
-    navigateTo, goHome, loadDirContent, goBack, goForward, setAddressValue, setNavError,
+    currentPath, entries, loadingDir, navError, navHistory, homePath, filesRoot,
+    navigateTo, goHome, loadDirContent, goBack, goForward, setNavError,
     // Preview
     drawerEntry, fileContent, fileBinary, saving, saveMsg,
     setDrawerEntry, setFileContent, openFile, saveFile,
@@ -130,6 +132,18 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
 
   const fileInputRef       = useRef<HTMLInputElement>(null);
   const bookmarkPopoverRef = useRef<HTMLDivElement>(null);
+  const listingRef         = useRef<HTMLElement>(null);
+
+  // The listing scrolls on its own now, not with the window: a new folder starts at its top
+  // instead of at the scroll position the previous one was left at.
+  useEffect(() => { listingRef.current?.scrollTo({ top: 0 }); }, [currentPath]);
+
+  /** Open a folder for the address bar; whether it opened, or its error is showing. */
+  const openFromAddressBar = async (path: string): Promise<boolean> => {
+    if (!path.startsWith("/")) { useFileStore.getState().refusePath(path); return false; }
+    await navigateTo(path);
+    return !useFileStore.getState().navError;
+  };
 
   useEffect(() => {
     if (!showBookmarkPopover) return;
@@ -144,6 +158,8 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
 
   const canBack    = navHistory.idx > 0;
   const canForward = navHistory.idx < navHistory.stack.length - 1;
+  // Up stops at the file manager's root: the server would refuse the folder above it.
+  const canGoUp    = currentPath !== "/" && isWithinRoot(parentPath(currentPath), filesRoot);
 
   // ── Row helpers ───────────────────────────────────────────────────────────
 
@@ -228,7 +244,10 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
   // ── Render ────────────────────────────────────────────────────────────────
 
   return (
-    <div className="min-h-app bg-gray-950 text-white flex flex-col">
+    // The page is exactly the window's height (less the Music Player's bar: h-app), so the side panel and the listing each scroll
+    // on their own below the fixed top bar and toolbar (the Home page's layout). The one
+    // place that sets the page's height.
+    <div className="h-app bg-gray-950 text-white flex flex-col overflow-hidden">
 
       <TopBar
         version={version}
@@ -253,7 +272,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
           className="p-1.5 rounded-lg text-gray-400 hover:text-white hover:bg-gray-800 transition-colors disabled:opacity-30 disabled:cursor-not-allowed shrink-0">
           <ChevronRight size={16} />
         </button>
-        <button onClick={() => { const p = currentPath.replace(/\/+$/, ""); navigateTo(p.replace(/\/[^/]+$/, "") || "/"); }} disabled={currentPath === "/" || loadingDir} title="Up" aria-label="Up one folder"
+        <button onClick={() => void navigateTo(parentPath(currentPath))} disabled={!canGoUp || loadingDir} title="Up" aria-label="Up one folder"
           className="p-1.5 rounded-lg text-gray-400 hover:text-white hover:bg-gray-800 transition-colors disabled:opacity-30 disabled:cursor-not-allowed shrink-0">
           <FolderUp size={16} />
         </button>
@@ -266,19 +285,14 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
           <RefreshCw size={16} />
         </button>
 
-        <input
-          value={addressValue}
-          onChange={(e) => setAddressValue(e.target.value)}
-          onKeyDown={(e) => { if (e.key === "Enter") navigateTo(addressValue); }}
-          spellCheck={false}
-          className="flex-1 min-w-0 basis-48 bg-gray-900 border border-gray-700 rounded-lg px-3 py-1.5 text-sm text-gray-200 font-mono outline-none focus:border-blue-500 transition-colors"
-          placeholder="/path/to/directory"
-          aria-label="Path"
+        {/* Breadcrumbs, or the path as text to edit (Enter opens it: no Go button needed). */}
+        <AddressBar
+          currentPath={currentPath}
+          root={filesRoot}
+          onNavigate={openFromAddressBar}
+          navError={navError}
+          shortcutBlocked={!!ctxMenu || showBookmarkPopover}
         />
-        <button onClick={() => navigateTo(addressValue)} disabled={loadingDir}
-          className="px-3 py-1.5 rounded-lg text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white transition-colors disabled:opacity-50 shrink-0">
-          Go
-        </button>
 
         {/* Bookmark toggle + popover: the quick way to bookmark this folder; the list is in the side panel. */}
         <div className="relative shrink-0">
@@ -408,7 +422,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
       </div>
 
       {/* Side panel + file listing */}
-      <div className="flex flex-1 overflow-hidden">
+      <div className="flex-1 flex overflow-hidden">
         <SidePanel id="files-side" label="Side panel" side="left" panel={info} className="w-72 border-r border-gray-800">
           <FileInfoPanel
             currentPath={currentPath}
@@ -418,8 +432,12 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
           />
         </SidePanel>
 
-        <div
-          className="flex-1 min-w-0 px-3 sm:px-5 py-4 overflow-auto"
+        <main
+          ref={listingRef}
+          // No top padding under the list: its sticky header has to meet the top edge, as a
+          // sticky element stops at the inside of its scroller's padding and rows would show
+          // through the gap. The header's own padding keeps the same space before scrolling.
+          className={`flex-1 min-w-0 px-3 sm:px-5 pb-4 overflow-auto ${viewMode === "list" && !loadingDir ? "" : "pt-4"}`}
           onContextMenu={(e) => { e.preventDefault(); setCtxMenu({ x: e.clientX, y: e.clientY, entry: null }); }}
         >
           {loadingDir ? (
@@ -429,7 +447,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
           ) : (
             <GridView {...sharedRowProps} />
           )}
-        </div>
+        </main>
       </div>
 
       {/* ── Dialogs ───────────────────────────────────────────────────────── */}

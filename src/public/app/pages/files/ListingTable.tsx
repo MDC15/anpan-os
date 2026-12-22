@@ -39,19 +39,23 @@ export function ListingTable(props: RowProps) {
 
   return (
     <table className="w-full text-sm">
+      {/* Stays at the top of the listing while it scrolls (the listing scrolls on its own, below
+          the toolbar): each cell is sticky, opaque in the page's color so rows pass under it,
+          with a hairline drawn as a background. Tables collapse their borders here, and a
+          collapsed border or a box-shadow on a cell would not stay with it. */}
       <thead>
-        <tr className="text-left text-gray-600 text-xs uppercase tracking-wide">
-          <th className="pb-2 pr-3 w-8">
+        <tr className="text-left text-gray-600 text-xs uppercase tracking-wide [&>th]:sticky [&>th]:top-0 [&>th]:z-10 [&>th]:bg-gray-950 [&>th]:bg-[linear-gradient(to_top,var(--color-gray-800)_1px,transparent_1px)]">
+          <th className="pt-4 pb-2 pr-3 w-8">
             <input
               ref={(el) => { if (el) el.indeterminate = someSelected && !allSelected; }}
               type="checkbox" checked={allSelected} onChange={onToggleSelectAll}
               className="w-3.5 h-3.5 rounded accent-blue-500 cursor-pointer"
             />
           </th>
-          <th className="pb-2 pr-4 font-medium">Name</th>
-          <th className="pb-2 pr-4 font-medium w-16 hidden sm:table-cell">Type</th>
-          <th className="pb-2 pr-4 font-medium w-20 text-right">Size</th>
-          <th className="pb-2 font-medium w-20 text-right hidden sm:table-cell">Modified</th>
+          <th className="pt-4 pb-2 pr-4 font-medium">Name</th>
+          <th className="pt-4 pb-2 pr-4 font-medium w-16 hidden sm:table-cell">Type</th>
+          <th className="pt-4 pb-2 pr-4 font-medium w-20 text-right">Size</th>
+          <th className="pt-4 pb-2 font-medium w-20 text-right hidden sm:table-cell">Modified</th>
         </tr>
       </thead>
       <tbody>

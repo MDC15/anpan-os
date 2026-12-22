@@ -183,3 +183,44 @@ test("a stored bookmark with an empty path can be renamed and removed, not added
   expect(await stored()).toEqual([]);
 });
 
+
+test("GET /api/files/home names the root, so the address bar can tell which folders open", async () => {
+  const spy = spyOn(config, "filesRoot", "get").mockReturnValue(`${root}/`);
+  restoreRoot = () => spy.mockRestore();
+  const files = createTestClient().api.files as unknown as {
+    home: { get: (o: unknown) => Promise<{ data: { path: string; root: string } | null }> };
+  };
+  const { data } = await files.home.get({ headers: { cookie } });
+  // Resolved, so the trailing slash in the config does not reach the client.
+  expect(data?.root).toBe(root);
+});
+
+test("GET /api/files/home falls back to the root as one absolute path, even when the configured root is relative", async () => {
+  // A relative root, and a home folder that is not under it.
+  const spy = spyOn(config, "filesRoot", "get").mockReturnValue("src");
+  restoreRoot = () => spy.mockRestore();
+  const files = createTestClient().api.files as unknown as {
+    home: { get: (o: unknown) => Promise<{ data: { path: string; root: string } | null }> };
+  };
+  const { data } = await files.home.get({ headers: { cookie } });
+  expect(data?.path).toBe(data?.root);
+  expect(data?.root?.startsWith("/")).toBe(true);
+});
+
+test("GET /api/files/list keeps a trailing space in the folder name, so \"team \" is not \"team\"", async () => {
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const spy = spyOn(config, "filesRoot", "get").mockReturnValue(root);
+  restoreRoot = () => spy.mockRestore();
+  mkdirSync(join(root, "team"), { recursive: true });
+  mkdirSync(join(root, "team "), { recursive: true });
+  writeFileSync(join(root, "team", "plain.txt"), "a");
+  writeFileSync(join(root, "team ", "spaced.txt"), "b");
+  const files = createTestClient().api.files as unknown as {
+    list: { get: (o: unknown) => Promise<{ data: { name: string }[] | null }> };
+  };
+  const spaced = await files.list.get({ query: { path: join(root, "team ") }, headers: { cookie } });
+  expect(spaced.data?.map(e => e.name)).toEqual(["spaced.txt"]);
+  const plain = await files.list.get({ query: { path: join(root, "team") }, headers: { cookie } });
+  expect(plain.data?.map(e => e.name)).toEqual(["plain.txt"]);
+});

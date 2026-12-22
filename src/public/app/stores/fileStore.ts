@@ -183,7 +183,6 @@ export interface NewShare {
 interface FileState {
   // ── Navigation ────────────────────────────────────────────────────────────
   currentPath:  string;
-  addressValue: string;
   entries:      FileEntry[];
   loadingDir:   boolean;
   navError:     string;
@@ -191,6 +190,8 @@ interface FileState {
   homePath:     string;
   /** Whether `homePath` has been read; until then it is only the "/" it starts as. */
   homeLoaded:   boolean;
+  /** The file manager's root (config files.root): folders above it cannot be opened. */
+  filesRoot:    string;
   loadHomePath: () => Promise<void>;
 
   // ── Preview ───────────────────────────────────────────────────────────────
@@ -359,8 +360,15 @@ interface FileState {
   setFilterQuery: (v: string) => void;
 
   // Setters
-  setAddressValue:      (v: string) => void;
   setNavError:          (v: string) => void;
+  /**
+   * Refuse a path typed in the address bar that does not start with "/": the server would list
+   * it from its working directory, and the breadcrumbs, built from "/", would then name other
+   * folders than the one on screen. A folder still being opened is dropped, as it would be by
+   * any newer path, so its answer does not move the page after this error. Only typed text is
+   * held to this: a saved start folder or bookmark that is relative keeps working as before.
+   */
+  refusePath:           (path: string) => void;
   setDrawerEntry:       (e: FileEntry | null) => void;
   setFileContent:       (v: string) => void;
   setSaveMsg:           (v: string) => void;
@@ -479,20 +487,20 @@ function settleArchiveJobs(jobs: ReturnType<typeof useJobsStore.getState>["jobs"
 
 export const useFileStore = create<FileState>((set, get) => ({
   currentPath:  "/",
-  addressValue: "/",
   entries:      [],
   loadingDir:   false,
   navError:     "",
   navHistory:   { stack: [], idx: -1 },
   homePath:     "/",
   homeLoaded:   false,
+  filesRoot:    "/",
 
   loadHomePath: () => {
     homeRequest ??= (async () => {
       try {
         const { data } = await api.api.files.home.get();
-        const path = (data as { path?: string } | null)?.path;
-        if (path) set({ homePath: path, homeLoaded: true });
+        const { path, root } = (data as { path?: string; root?: string } | null) ?? {};
+        if (path) set({ homePath: path, homeLoaded: true, ...(root ? { filesRoot: root } : {}) });
       } finally {
         homeRequest = null;
       }
@@ -627,7 +635,10 @@ export const useFileStore = create<FileState>((set, get) => ({
   // ── Navigation ───────────────────────────────────────────────────────────
 
   loadDirContent: async (path, opts) => {
-    const trimmed = normalizePath(path.trim());
+    // Not trimmed again: what comes here is a folder's name (a listed one, or typed text the
+    // entry point has already trimmed once), and a name may end in a space, which "team /."
+    // resolves to, and which trimming here would turn into another folder.
+    const trimmed = normalizePath(path);
     if (!trimmed) return "failed";
     const navigation = opts?.navigation === true;
     const background = !navigation && opts?.background === true;
@@ -680,7 +691,7 @@ export const useFileStore = create<FileState>((set, get) => ({
         ? new Set([...get().selectedPaths].filter(p => listed.has(p)))
         : new Set<string>();
       set({
-        entries: data2, currentPath: trimmed, addressValue: trimmed,
+        entries: data2, currentPath: trimmed,
         selectedPaths,
         ...(samePath ? {} : { filterQuery: "" }),
       });
@@ -714,8 +725,10 @@ export const useFileStore = create<FileState>((set, get) => ({
     // Before the settings have loaded the start path is not known yet. The first load's own
     // request is waited on if it is still running.
     if (!get().configLoaded) await get().loadFileBrowserConfig();
-    const startPath = get().fileBrowserConfig.startPath.trim();
-    if (startPath) {
+    // Only blank is tested for: a saved path is a folder's exact name (the settings dialog
+    // trims what is typed), and one ending in a space must not open its unspaced sibling.
+    const startPath = get().fileBrowserConfig.startPath;
+    if (startPath.trim()) {
       if (!listings.current(mine)) return;
       // A start path that is gone, or no longer allowed, leaves Home at the home folder.
       if (await openFolder(startPath) !== "failed") return;
@@ -1232,8 +1245,16 @@ export const useFileStore = create<FileState>((set, get) => ({
 
   // ── Setters ───────────────────────────────────────────────────────────────
 
-  setAddressValue:      (addressValue) => set({ addressValue }),
   setNavError:          (navError)     => set({ navError }),
+  refusePath: (path) => {
+    wantedPath = null;
+    listings.navigate();
+    set({ navError: `Cannot open "${path}": a path starts with /` });
+    // The folder that was being opened is no longer wanted: "Loading…" stays only for a
+    // listing of the folder on screen.
+    if (!dirRequestsInFlight.has(get().currentPath)) set({ loadingDir: false });
+    catchUpOnScreen();
+  },
   setDrawerEntry:       (drawerEntry)  => set({ drawerEntry }),
   setFileContent:       (fileContent)  => set({ fileContent }),
   setSaveMsg:           (saveMsg)      => set({ saveMsg }),
@@ -1258,7 +1279,9 @@ export type { FileState };
 
 /** Open `path`, keeping it in the history and as the last path once it is shown. */
 async function openFolder(path: string): Promise<ListingResult> {
-  const trimmed = normalizePath(path.trim());
+  // Not trimmed: a folder's own path (a breadcrumb, the history, a bookmark) is exact, and a
+  // name may end in a space. The address bar trims what was typed, before it gets here.
+  const trimmed = normalizePath(path);
   const { loadDirContent, updateLastPath } = useFileStore.getState();
   const outcome = await loadDirContent(trimmed, { navigation: true });
   // Overtaken, it is not where the user is: kept out of the history and the last path.

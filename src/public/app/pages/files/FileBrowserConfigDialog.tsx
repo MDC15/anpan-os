@@ -19,12 +19,15 @@ export function FileBrowserConfigDialog({ open, onClose }: Props) {
   const persistId   = useId();
 
   const [startPath,       setStartPath]       = useState(fileBrowserConfig.startPath);
+  /** Whether the field holds text typed now, which is trimmed; a loaded value, or one "Use current" filled, is a folder's exact name. */
+  const [typed,           setTyped]           = useState(false);
   const [persistLastPath, setPersistLastPath] = useState(fileBrowserConfig.persistLastPath);
 
   // Sync local state whenever dialog opens or config changes
   useEffect(() => {
     if (open) {
       setStartPath(fileBrowserConfig.startPath);
+      setTyped(false);
       setPersistLastPath(fileBrowserConfig.persistLastPath);
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -32,7 +35,10 @@ export function FileBrowserConfigDialog({ open, onClose }: Props) {
 
   function handleSave() {
     // Bookmarks are left out: they are saved as they change, from the side panel.
-    void saveFileBrowserConfig({ startPath: startPath.trim(), persistLastPath });
+    // Typed text is trimmed; a saved value left as it was, or filled by "Use current", is a
+    // folder's exact name, which may end in a space, and saving only the other setting must
+    // not change it.
+    void saveFileBrowserConfig({ startPath: typed ? startPath.trim() : startPath, persistLastPath });
     onClose();
   }
 
@@ -70,13 +76,13 @@ export function FileBrowserConfigDialog({ open, onClose }: Props) {
               id={startPathId}
               aria-describedby={startHintId}
               value={startPath}
-              onChange={(e) => setStartPath(e.target.value)}
+              onChange={(e) => { setStartPath(e.target.value); setTyped(true); }}
               placeholder={homePath}
               spellCheck={false}
               className="flex-1 bg-gray-800 border border-gray-700 rounded-lg px-3 py-2 text-sm font-mono text-white outline-none focus:border-blue-500 transition-colors placeholder-gray-600"
             />
             <button
-              onClick={() => setStartPath(currentPath)}
+              onClick={() => { setStartPath(currentPath); setTyped(false); }}
               title="Use current path"
               className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-gray-700 hover:bg-gray-600 text-gray-300 hover:text-white transition-colors shrink-0"
             >
