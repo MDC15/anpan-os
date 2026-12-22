@@ -53,11 +53,15 @@ function Scrim() {
  * @param current   - The image's versioned URL, or null when there is none
  * @param onChanged - Called after the server accepted a change, for the page to refresh its copy
  *                    and the branding the screens and the tab use
+ * @param onPending - Told the object URL of the image chosen but not uploaded, or null when
+ *                    there is none, for the page's preview. Valid until the next call: it is
+ *                    released when replaced, and when this slot goes away.
  */
-export function BrandingImageSlot({ kind, current, onChanged }: {
+export function BrandingImageSlot({ kind, current, onChanged, onPending }: {
   kind: BrandingImageKind;
   current: string | null;
   onChanged: () => void;
+  onPending?: (url: string | null) => void;
 }) {
   const spec = KINDS[kind];
   const [preview, setPreview] = useState<{ blob: Blob; url: string } | null>(null);
@@ -73,6 +77,13 @@ export function BrandingImageSlot({ kind, current, onChanged }: {
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   // The preview's object URL is released when it is replaced and when the page is left.
   useEffect(() => () => { if (preview) URL.revokeObjectURL(preview.url); }, [preview]);
+  // Read through a ref, so a new callback each render does not tell the page again.
+  const onPendingRef = useRef(onPending);
+  useEffect(() => { onPendingRef.current = onPending; }, [onPending]);
+  useEffect(() => {
+    onPendingRef.current?.(preview?.url ?? null);
+  }, [preview]);
+  useEffect(() => () => onPendingRef.current?.(null), []);
 
   const endpoint = kind === "logo" ? api.api.settings.branding.logo : api.api.settings.branding.background;
 

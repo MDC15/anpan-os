@@ -8,8 +8,13 @@ import { INPUT, LABEL, PRIMARY_BUTTON, QUIET_BUTTON } from "../account/styles";
 import { Switch } from "../../components/Switch";
 import { api } from "../../lib/api";
 import { keepEdits, keepTestedOnly } from "../../lib/keep-edits";
+import { draftSignInChoices } from "../../lib/sign-in-options";
 import { useAuthStore } from "../../stores/authStore";
+import { useBrandingStore } from "../../stores/brandingStore";
 import { useToastStore } from "../../stores/toastStore";
+import { useShallow } from "zustand/react/shallow";
+import { SettingsWithPreview } from "./SettingsWithPreview";
+import { SignInPreview } from "./SignInPreview";
 
 /** GET /api/settings/auth, as the server answers it. */
 type View = Extract<NonNullable<Awaited<ReturnType<typeof api.api.settings.auth.get>>["data"]>, { settings: object }>;
@@ -102,6 +107,9 @@ function CopyValue({ label, value }: { label: string; value: string }) {
  * Server settings → Authentication: where the password works, passkeys, requiring two-factor
  * sign-in, and sign-in with an OpenID Connect provider (such as Pocket ID). One form, saved at once;
  * the server refuses a combination that would leave no way in from where you are, and says why.
+ *
+ * Beside it (or behind a button) a preview of the sign-in screen shows the choices on the page
+ * as they stand, before they are saved, in the login screen's saved branding.
  */
 export function AuthenticationSection({ hidden, onNavigate }: { hidden: boolean; onNavigate: (path: string) => void }) {
   const [view, setView] = useState<View | null>(null);
@@ -115,6 +123,9 @@ export function AuthenticationSection({ hidden, onNavigate }: { hidden: boolean;
   const [askPassword, setAskPassword] = useState(false);
   const [password, setPassword] = useState("");
   const scopeName = useId();
+  const branding = useBrandingStore(
+    useShallow(s => ({ title: s.title, logoUrl: s.logoUrl, backgroundUrl: s.backgroundUrl, cardOpacity: s.cardOpacity, cardBlur: s.cardBlur })),
+  );
 
   const load = useCallback(async () => {
     setLoadError("");
@@ -244,12 +255,19 @@ export function AuthenticationSection({ hidden, onNavigate }: { hidden: boolean;
   };
 
   const ways = here.waysIn.map(w => WAY_NAMES[w] ?? w);
+  // The provider's button shows only for the tested client: an edited one goes off until tested.
+  const signIn = {
+    choices: draftSignInChoices(form, oidcStatus.verified && !clientEdited && !secretEdited),
+    place: { local: here.local, locks },
+  };
 
   return (
-    <Pane
+    <SettingsWithPreview
       title="Authentication"
       description="How people sign in to this server. These apply to everyone, and take effect as soon as they are saved."
       hidden={hidden}
+      previewTitle="Preview"
+      preview={<SignInPreview branding={branding} signIn={signIn} note="Shows the choices on this page before they are saved." />}
     >
       <form className="flex flex-col gap-4 max-w-3xl" onSubmit={e => { e.preventDefault(); void save(); }}>
         <p className="text-xs text-gray-400 bg-gray-900 border border-gray-800 rounded-lg px-3 py-2 leading-relaxed">
@@ -390,6 +408,6 @@ export function AuthenticationSection({ hidden, onNavigate }: { hidden: boolean;
           </div>
         </div>
       </form>
-    </Pane>
+    </SettingsWithPreview>
   );
 }

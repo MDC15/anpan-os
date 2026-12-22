@@ -102,6 +102,36 @@ export const sameBranding = (a: Branding, b: Branding): boolean =>
   a.title === b.title && a.logoUrl === b.logoUrl && a.backgroundUrl === b.backgroundUrl && a.cardOpacity === b.cardOpacity && a.cardBlur === b.cardBlur;
 
 /**
+ * What a settings page holds but has not saved yet, for a preview. Each field left undefined
+ * shows the saved value.
+ */
+export interface BrandingDraft {
+  /** The title as typed. Blank is the default, as the real screen would show it. */
+  title?: string;
+  /** An image chosen but not uploaded (an object URL), shown in place of the saved one. */
+  logoUrl?: string | null;
+  backgroundUrl?: string | null;
+  cardOpacity?: number;
+  cardBlur?: boolean;
+}
+
+/**
+ * The branding a preview shows: `saved`, with what `draft` changes on top. A pending image
+ * replaces the saved one, and none pending (null or undefined) leaves the saved one, or none
+ * when it was removed. A title is shown as the server would store it; an opacity out of range
+ * is ignored, as the server would refuse it.
+ */
+export function previewBranding(saved: Branding, draft: BrandingDraft): Branding {
+  return {
+    title: draft.title === undefined ? saved.title : titleOf(draft.title),
+    logoUrl: draft.logoUrl ?? saved.logoUrl,
+    backgroundUrl: draft.backgroundUrl ?? saved.backgroundUrl,
+    cardOpacity: isCardOpacity(draft.cardOpacity) ? draft.cardOpacity : saved.cardOpacity,
+    cardBlur: draft.cardBlur ?? saved.cardBlur,
+  };
+}
+
+/**
  * The size an image of `width`×`height` is drawn at so its longer side is at most `maxEdge`,
  * keeping its shape and never enlarging it. Null for a size that is not a real image's.
  */

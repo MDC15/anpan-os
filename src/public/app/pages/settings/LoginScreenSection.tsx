@@ -1,13 +1,16 @@
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Loader2, Monitor, Save } from "lucide-react";
 import { Pane } from "../account/Pane";
 import { Section } from "../account/Section";
 import { INPUT, LABEL, PRIMARY_BUTTON, QUIET_BUTTON } from "../account/styles";
 import { api } from "../../lib/api";
-import { parseBranding } from "../../lib/branding";
+import { DEFAULT_BRANDING, parseBranding, previewBranding } from "../../lib/branding";
+import { savedSignInChoices, type SignInChoices, type SignInPlace } from "../../lib/sign-in-options";
 import { CARD_OPACITY_MAX, CARD_OPACITY_MIN, CARD_OPACITY_READABLE } from "../../../../constants/branding";
 import { useBrandingStore } from "../../stores/brandingStore";
 import { BrandingImageSlot } from "./BrandingImageSlot";
+import { SettingsWithPreview } from "./SettingsWithPreview";
+import { SignInPreview } from "./SignInPreview";
 
 /** GET /api/settings/branding, as the server answers it. */
 type View = NonNullable<Awaited<ReturnType<typeof api.api.settings.branding.get>>["data"]>;
@@ -19,6 +22,10 @@ type View = NonNullable<Awaited<ReturnType<typeof api.api.settings.branding.get>
  * What is set here is public: anyone who can reach this server sees it, with no sign-in, and
  * that can include the internet through a tunnel. Hence the machine's name is only ever offered
  * as a button, never filled in by the server.
+ *
+ * Beside it (or behind a button) a preview of the sign-in screen shows what is set here before
+ * it is saved: the title being typed, a picture chosen but not uploaded, the card as the
+ * slider and switch stand. Its sign-in options are the saved ones from Authentication.
  */
 export function LoginScreenSection({ hidden }: { hidden: boolean }) {
   const [view, setView] = useState<View | null>(null);
@@ -30,6 +37,11 @@ export function LoginScreenSection({ hidden }: { hidden: boolean }) {
   const [filled, setFilled] = useState(false);
   const titleId = useId();
   const hintId = useId();
+  // What is chosen here but not saved, for the preview.
+  const [pendingLogo, setPendingLogo] = useState<string | null>(null);
+  const [pendingBackground, setPendingBackground] = useState<string | null>(null);
+  const [card, setCard] = useState<{ cardOpacity: number; cardBlur: boolean } | null>(null);
+  const signIn = useSavedSignIn(hidden);
 
   /** Take a server answer: this page's copy, and the branding the tab and screens use. */
   const adopt = useCallback((next: View) => {
@@ -73,6 +85,14 @@ export function LoginScreenSection({ hidden }: { hidden: boolean }) {
     );
   }
 
+  const savedBranding = parseBranding(view.branding) ?? DEFAULT_BRANDING;
+  const shown = previewBranding(savedBranding, {
+    title,
+    logoUrl: pendingLogo,
+    backgroundUrl: pendingBackground,
+    ...card,
+  });
+
   const trimmed = title.trim();
   const length = [...trimmed].length;
   const tooLong = length > view.titleMax;
@@ -102,10 +122,12 @@ export function LoginScreenSection({ hidden }: { hidden: boolean }) {
   };
 
   return (
-    <Pane
+    <SettingsWithPreview
       title="Login screen"
       description="What everyone sees before signing in: the sign-in, first-time setup and passkey screens, and the title of this server's browser tabs. These are public: anyone who can reach this server sees them, with no sign-in."
       hidden={hidden}
+      previewTitle="Preview"
+      preview={<SignInPreview branding={shown} signIn={signIn} note="Shows the changes on this page before they are saved. The sign-in options are those saved in Authentication." />}
     >
       <div className="flex flex-col gap-4 max-w-3xl">
         <Section title="Title" description={<>Shown instead of “{view.defaultTitle}” as the heading and in the tab, so two servers can be told apart. Leave it blank to use “{view.defaultTitle}”.</>}>
@@ -157,36 +179,66 @@ export function LoginScreenSection({ hidden }: { hidden: boolean }) {
         </Section>
 
         <Section title="Logo">
-          <BrandingImageSlot kind="logo" current={view.branding.logoUrl} onChanged={() => void refresh()} />
+          <BrandingImageSlot kind="logo" current={view.branding.logoUrl} onChanged={() => void refresh()} onPending={setPendingLogo} />
         </Section>
 
         <Section title="Background image">
-          <BrandingImageSlot kind="background" current={view.branding.backgroundUrl} onChanged={() => void refresh()} />
+          <BrandingImageSlot kind="background" current={view.branding.backgroundUrl} onChanged={() => void refresh()} onPending={setPendingBackground} />
         </Section>
 
         <Section
           title="Sign-in card"
           description="How see-through the sign-in card is over the background image, and whether the picture behind it is blurred. Without a background image the card is always solid."
         >
-          <CardOpacity saved={view.branding.cardOpacity} savedBlur={view.branding.cardBlur} hasBackground={view.branding.backgroundUrl !== null} onSaved={adopt} />
+          <CardOpacity saved={view.branding.cardOpacity} savedBlur={view.branding.cardBlur} hasBackground={view.branding.backgroundUrl !== null} onSaved={adopt} onDraft={setCard} />
         </Section>
       </div>
-    </Pane>
+    </SettingsWithPreview>
   );
+}
+
+/**
+ * The saved authentication settings, read only, for the preview's sign-in options: fetched each
+ * time the page is shown, as they may have been saved in Authentication meanwhile. Null until
+ * known, or when they cannot be read (the preview then shows this browser's own options).
+ */
+function useSavedSignIn(hidden: boolean): { choices: SignInChoices; place: SignInPlace } | null {
+  const [signIn, setSignIn] = useState<{ choices: SignInChoices; place: SignInPlace } | null>(null);
+  useEffect(() => {
+    if (hidden) return;
+    let current = true;
+    void (async () => {
+      try {
+        const { data } = await api.api.settings.auth.get();
+        if (current && data && "settings" in data) {
+          setSignIn({ choices: savedSignInChoices(data), place: { local: data.here.local, locks: data.locks } });
+        }
+      } catch {
+        // Kept as it was; the page's own settings do not depend on it.
+      }
+    })();
+    return () => { current = false; };
+  }, [hidden]);
+  return signIn;
 }
 
 /**
  * The sign-in card's opacity over the background picture: a slider and its own Save, apart
  * from the title's, so one can be changed without the other.
  */
-function CardOpacity({ saved, savedBlur, hasBackground, onSaved }: {
+function CardOpacity({ saved, savedBlur, hasBackground, onSaved, onDraft }: {
   saved: number;
   savedBlur: boolean;
   hasBackground: boolean;
   onSaved: (next: View) => void;
+  /** Told the slider and switch as they stand, saved or not, for the page's preview. */
+  onDraft: (draft: { cardOpacity: number; cardBlur: boolean }) => void;
 }) {
   const [value, setValue] = useState(saved);
   const [blur, setBlur] = useState(savedBlur);
+  const onDraftRef = useRef(onDraft);
+  useEffect(() => { onDraftRef.current = onDraft; }, [onDraft]);
+  useEffect(() => { onDraftRef.current({ cardOpacity: value, cardBlur: blur }); }, [value, blur]);
   const blurId = useId();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");

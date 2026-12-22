@@ -3,6 +3,7 @@ import { useShallow } from "zustand/react/shallow";
 import { AnpanLogo } from "./AnpanLogo";
 import { ThemeMenu } from "./ThemeMenu";
 import { useBrandingStore } from "../stores/brandingStore";
+import type { Branding } from "../lib/branding";
 
 /**
  * The picture behind the screen, and a layer that darkens it.
@@ -11,8 +12,11 @@ import { useBrandingStore } from "../stores/brandingStore";
  * ordinary page colour rather than a bare dark veil (which in the light theme would flash).
  * The veil is black in both themes: the card is a solid surface and the heading sits on a panel
  * (see AuthCard), so neither depends on what the picture looks like.
+ *
+ * It covers the window (`fixed`), or in a preview only the preview's frame (`absolute`): fixed
+ * there would cover the whole settings page, or the full-screen dialog the preview opens in.
  */
-function BackgroundLayer({ url }: { url: string }) {
+function BackgroundLayer({ url, contained }: { url: string; contained: boolean }) {
   const [loaded, setLoaded] = useState(false);
   const imgRef = useRef<HTMLImageElement>(null);
   // A picture already in the browser's cache may have loaded before React attached onLoad.
@@ -20,7 +24,7 @@ function BackgroundLayer({ url }: { url: string }) {
     setLoaded(Boolean(imgRef.current?.complete && imgRef.current.naturalWidth > 0));
   }, [url]);
   return (
-    <div aria-hidden="true" className={`pointer-events-none fixed inset-0 transition-opacity duration-300 ${loaded ? "opacity-100" : "opacity-0"}`}>
+    <div aria-hidden="true" className={`pointer-events-none ${contained ? "absolute" : "fixed"} inset-0 transition-opacity duration-300 ${loaded ? "opacity-100" : "opacity-0"}`}>
       <img
         ref={imgRef}
         src={url}
@@ -63,15 +67,24 @@ function BrandLogo({ url }: { url: string | null }) {
  * it. The theme switcher sits on a small translucent chip of the page colour, which
  * tests/branding-contrast.test.ts holds to WCAG AA against the worst picture, pure black or
  * pure white. With no picture the heading stays above the card on the page, as it always was.
+ *
+ * The settings pages preview it (pages/settings/SignInPreview): there `branding` gives the
+ * values to draw, saved or not, in place of the store's, and `preview` makes it fill its frame
+ * rather than the window.
  */
-export function AuthCard({ title, subtitle, children }: {
+export function AuthCard({ title, subtitle, children, branding, preview = false }: {
   title: string;
   subtitle?: string;
   children: React.ReactNode;
+  /** Draw these instead of the server's branding (the store's). */
+  branding?: Branding;
+  /** Fill the containing frame, picture included, instead of the screen. */
+  preview?: boolean;
 }) {
-  const { title: brandTitle, logoUrl, backgroundUrl, cardOpacity, cardBlur } = useBrandingStore(
+  const stored = useBrandingStore(
     useShallow(s => ({ title: s.title, logoUrl: s.logoUrl, backgroundUrl: s.backgroundUrl, cardOpacity: s.cardOpacity, cardBlur: s.cardBlur })),
   );
+  const { title: brandTitle, logoUrl, backgroundUrl, cardOpacity, cardBlur } = branding ?? stored;
   // See-through only over a picture, as the admin chose, and the picture behind it blurred only
   // if asked (a blur makes every opacity look alike). Without one the card is solid as always.
   const seeThrough = backgroundUrl !== null && cardOpacity < 100;
@@ -88,8 +101,8 @@ export function AuthCard({ title, subtitle, children }: {
   );
 
   return (
-    <div className="relative flex flex-col min-h-screen bg-gray-950">
-      {backgroundUrl && <BackgroundLayer url={backgroundUrl} />}
+    <div className={`relative flex flex-col bg-gray-950 ${preview ? "h-full overflow-hidden" : "min-h-screen"}`}>
+      {backgroundUrl && <BackgroundLayer url={backgroundUrl} contained={preview} />}
 
       <div className="relative z-20 flex justify-end p-3">
         <div className={`rounded-lg ${panel}`}>
