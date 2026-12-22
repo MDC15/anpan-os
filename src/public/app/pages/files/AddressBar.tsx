@@ -51,7 +51,10 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
   const measureRef  = useRef<HTMLOListElement>(null);
   const overflowRef = useRef<HTMLButtonElement>(null);
   // A submit is waiting on the server: the blur the error dialog causes must not end editing.
-  const submittingRef = useRef(false);
+  /** Paths being opened right now: a second Enter can start another before the first answers. */
+  const pendingRef = useRef(0);
+  /** The newest submission; only it may close the field, as an older answer is about a path no longer asked for. */
+  const submission = useRef(0);
   const navErrorRef = useRef(navError);
   navErrorRef.current = navError;
 
@@ -89,16 +92,21 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
 
   const submit = async () => {
     const mine = session.current;
-    submittingRef.current = true;
+    const ticket = ++submission.current;
+    pendingRef.current++;
     let opened: boolean;
     try {
       opened = await onNavigate(draft);
     } finally {
-      submittingRef.current = false;
+      pendingRef.current--;
     }
     // Escape, then the field opened again and another path typed, while this was still
-    // opening: that field is a new one, and this answer is not about it.
-    if (opened && mine === session.current) stopEditing(document.activeElement === inputRef.current);
+    // opening: that field is a new one, and this answer is not about it. Nor is it the answer
+    // of an earlier Enter, once a later one is out: the store reports the earlier path as
+    // overtaken, which is no error, and would close the field before the later one fails.
+    if (opened && mine === session.current && ticket === submission.current) {
+      stopEditing(document.activeElement === inputRef.current);
+    }
   };
 
   // Ctrl+L, the address-bar shortcut of browsers, Explorer and Nautilus. Not taken from a
@@ -146,18 +154,22 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
       <form
         className={`${barClass} focus-within:border-blue-500`}
         onSubmit={(e) => { e.preventDefault(); void submit(); }}
+        // Focus leaving the form (the field, or the X after it) ends the editing; moving
+        // between the two (Tab from the field to the X) does not. Kept while a path is being
+        // opened, while its error is up (the dialog took focus, and gives it back), and while
+        // the whole window is in the background.
+        onBlur={(e) => {
+          const next = e.relatedTarget;
+          if (next instanceof Node && e.currentTarget.contains(next)) return;
+          if (pendingRef.current > 0 || navErrorRef.current || !document.hasFocus()) return;
+          stopEditing(false);
+        }}
       >
         <input
           ref={inputRef}
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); stopEditing(true); } }}
-          onBlur={() => {
-            // Kept while the path is being opened, while its error is up (the dialog took
-            // focus, and gives it back), and while the whole window is in the background.
-            if (submittingRef.current || navErrorRef.current || !document.hasFocus()) return;
-            stopEditing(false);
-          }}
           enterKeyHint="go"
           spellCheck={false}
           autoCapitalize="off"

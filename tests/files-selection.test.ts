@@ -62,4 +62,14 @@ describe("folder keys", () => {
     expect(normalizePath("//data//sub/")).toBe("/data/sub");
     expect(normalizePath("/")).toBe("/");
   });
+
+  test("dot segments are resolved as the server does (Node's resolve), so a folder has one spelling", () => {
+    expect(normalizePath("/DATA/media/..")).toBe("/DATA");
+    expect(normalizePath("/a/./b")).toBe("/a/b");
+    expect(normalizePath("/a/b/../c/")).toBe("/a/c");
+    expect(normalizePath("/a/b/../../..")).toBe("/");
+    expect(normalizePath("/../x")).toBe("/x");
+    // A name that only looks like one is a name.
+    expect(normalizePath("/a/..b/.c/...")).toBe("/a/..b/.c/...");
+  });
 });

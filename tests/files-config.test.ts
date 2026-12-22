@@ -194,3 +194,15 @@ test("GET /api/files/home names the root, so the address bar can tell which fold
   // Resolved, so the trailing slash in the config does not reach the client.
   expect(data?.root).toBe(root);
 });
+
+test("GET /api/files/home falls back to the root as one absolute path, even when the configured root is relative", async () => {
+  // A relative root, and a home folder that is not under it.
+  const spy = spyOn(config, "filesRoot", "get").mockReturnValue("src");
+  restoreRoot = () => spy.mockRestore();
+  const files = createTestClient().api.files as unknown as {
+    home: { get: (o: unknown) => Promise<{ data: { path: string; root: string } | null }> };
+  };
+  const { data } = await files.home.get({ headers: { cookie } });
+  expect(data?.path).toBe(data?.root);
+  expect(data?.root?.startsWith("/")).toBe(true);
+});

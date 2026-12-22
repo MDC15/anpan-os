@@ -1,10 +1,20 @@
 import { describe, expect, test } from "bun:test";
 import { firstVisibleCrumb, isWithinRoot, pathCrumbs } from "../src/public/app/pages/files/breadcrumbs";
+import { parentPath } from "../src/public/app/pages/files/helpers";
 
 /** The crumbs' paths, in order. */
 const paths = (path: string, root?: string) => pathCrumbs(path, root).map(c => c.path);
 /** The crumbs' names, in order. */
 const names = (path: string, root?: string) => pathCrumbs(path, root).map(c => c.name);
+
+describe("dot segments", () => {
+  test("a path typed with .. has the crumbs of the folder it opens, and Up goes to its parent", () => {
+    const crumbs = pathCrumbs("/DATA/media/..", "/DATA");
+    expect(crumbs.map(c => c.name)).toEqual(["/", "DATA"]);
+    expect(crumbs.at(-1)?.current).toBe(true);
+    expect(parentPath("/DATA/media/..")).toBe("/");
+  });
+});
 
 describe("a path becomes the folders it passes through", () => {
   test("the root, then each folder down to the current one", () => {

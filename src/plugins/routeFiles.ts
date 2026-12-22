@@ -734,7 +734,8 @@ export function filesPlugin(jwtSecret: string) {
         const guarded = guardPath(homedir());
         return { path: guarded, root };
       } catch {
-        return { path: config.filesRoot, root };
+        // The resolved root, as `root` says it, not the configured spelling (it may be relative).
+        return { path: root, root };
       }
     })
 
