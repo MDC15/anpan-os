@@ -4,6 +4,7 @@ import { InlineConfirm } from "./InlineConfirm";
 import { PRIMARY_BUTTON, QUIET_BUTTON } from "./styles";
 import { Avatar } from "../../components/Avatar";
 import { api } from "../../lib/api";
+import { canvasToBlob, loadImage } from "../../lib/image-resize";
 import { useAuthStore } from "../../stores/authStore";
 import { useToastStore } from "../../stores/toastStore";
 
@@ -11,21 +12,6 @@ import { useToastStore } from "../../stores/toastStore";
 const ACCEPTED_TYPES = ["image/png", "image/jpeg", "image/webp"];
 /** Edge of the square that is uploaded. */
 const AVATAR_SIZE = 256;
-
-/** Decode an image file into an element that can be drawn on a canvas. */
-function loadImage(file: File): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(file);
-    const img = new Image();
-    img.onload  = () => { URL.revokeObjectURL(url); resolve(img); };
-    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("That file could not be read as an image")); };
-    img.src = url;
-  });
-}
-
-function canvasToBlob(canvas: HTMLCanvasElement, type: string, quality?: number): Promise<Blob | null> {
-  return new Promise(resolve => canvas.toBlob(resolve, type, quality));
-}
 
 /**
  * Crop a picture to its centred square and scale it to 256×256.

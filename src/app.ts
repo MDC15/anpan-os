@@ -23,6 +23,7 @@ import { terminalPlugin }   from "./plugins/routeTerminal";
 import { twoFactorPlugin }  from "./plugins/routeTwoFactor";
 import { oidcPlugin }       from "./plugins/routeOidc";
 import { serverSettingsPlugin } from "./plugins/routeServerSettings";
+import { brandingPlugin }   from "./plugins/routeBranding";
 import { INSTANCE_ID }      from "./lib/instance";
 import { openapiPlugin }    from "./plugins/openapi";
 
@@ -105,6 +106,9 @@ export function createApp(jwtSecret: string) {
     .use(oidcPlugin(jwtSecret))
     // Cookie-only too: who can sign in is not a key's to change.
     .use(serverSettingsPlugin(jwtSecret))
+    // The login screen's title, logo and background, readable before anyone signs in: the one
+    // public plugin that is not under /api/auth. See plugins/routeBranding.ts.
+    .use(brandingPlugin)
     .use(apiPlugin(jwtSecret))
     .use(dockerPlugin(jwtSecret))
     .use(composePlugin(jwtSecret))

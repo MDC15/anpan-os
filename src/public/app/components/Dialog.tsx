@@ -30,10 +30,18 @@ interface DialogProps {
    * where two of these would fight over the focus.
    */
   trapFocus?: boolean;
+  /**
+   * On a phone (below `sm`), cover the whole screen, edge to edge, rather than float with a
+   * margin: for content that needs every pixel, such as a preview of a whole screen.
+   */
+  fullScreenOnPhone?: boolean;
 }
 
 /** What Tab can reach inside an element. */
 const TABBABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/** The panel edge to edge on a phone; the variants win over the sizes above. */
+const PHONE_FULL_SCREEN = "max-sm:max-w-none max-sm:h-dvh max-sm:max-h-dvh max-sm:rounded-none max-sm:border-0";
 
 /** Open dialogs, oldest first: the last is the one Escape closes. */
 const openDialogs: symbol[] = [];
@@ -53,7 +61,7 @@ const SIZE_CLASS: Record<NonNullable<DialogProps["size"]>, string> = {
   "2xl": "max-w-7xl",
 };
 
-export function Dialog({ open, title, children, footer, notification, onClose, size = "md", minHeight, height = "auto", disableBackdropClose = false, trapFocus = false }: DialogProps) {
+export function Dialog({ open, title, children, footer, notification, onClose, size = "md", minHeight, height = "auto", disableBackdropClose = false, trapFocus = false, fullScreenOnPhone = false }: DialogProps) {
   const titleId = useId();
   // Whether the current press started on the backdrop itself. A click is dispatched to the
   // nearest common ancestor of press and release, so selecting text in a field and letting
@@ -137,7 +145,7 @@ export function Dialog({ open, title, children, footer, notification, onClose, s
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+      className={`fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 ${fullScreenOnPhone ? "max-sm:p-0" : ""}`}
       onPointerDown={(e) => { pressedOnBackdrop.current = e.target === e.currentTarget; }}
       onClick={(e) => {
         // Both the press and the release must land on the backdrop.
@@ -156,7 +164,7 @@ export function Dialog({ open, title, children, footer, notification, onClose, s
         aria-modal={trapFocus || undefined}
         onKeyDown={wrapTab}
         tabIndex={-1}
-        className={`w-full min-w-0 ${SIZE_CLASS[size]} bg-gray-900 border border-gray-700 rounded-xl shadow-2xl flex flex-col ${height === "fill" ? "h-[90dvh] max-h-[90dvh]" : "max-h-[90vh]"} outline-none`}
+        className={`w-full min-w-0 ${SIZE_CLASS[size]} bg-gray-900 border border-gray-700 rounded-xl shadow-2xl flex flex-col ${height === "fill" ? "h-[90dvh] max-h-[90dvh]" : "max-h-[90vh]"} ${fullScreenOnPhone ? PHONE_FULL_SCREEN : ""} outline-none`}
         style={minHeight ? { minHeight } : undefined}
       >
         <div className="flex items-center justify-between px-5 py-4 border-b border-gray-800">

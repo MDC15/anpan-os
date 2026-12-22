@@ -1,13 +1,13 @@
 import React, { useId, useState } from "react";
 import { AuthCard }    from "../components/AuthCard";
-import { Field }       from "../components/Field";
 import { SubmitButton } from "../components/SubmitButton";
 import { ErrorMsg }    from "../components/ErrorMsg";
 import { api }         from "../lib/api";
 import { useAuthStore } from "../stores/authStore";
 import { useShallow } from "zustand/react/shallow";
 import { browserSupportsWebAuthn } from "@simplewebauthn/browser";
-import { LogIn } from "lucide-react";
+import { SignInMethods } from "../components/SignInMethods";
+import { offersSignIn } from "../lib/sign-in-options";
 import { useOnPageRestore } from "../lib/restored-page";
 
 const webAuthnSupported = browserSupportsWebAuthn();
@@ -105,30 +105,11 @@ export function LoginPage({ onSuccess }: { onSuccess: (username: string) => Prom
     }
   }
 
-  const showForm    = loginMethods.form;
-  const showPasskey = loginMethods.passkey && webAuthnSupported;
-  const oidc        = loginMethods.oidc;
+  // What this browser can use: a passkey needs WebAuthn.
+  const options = { ...loginMethods, passkey: loginMethods.passkey && webAuthnSupported };
 
-  // Said wherever the form is missing for that reason, so no one hunts for it.
-  const localOnlyNote = loginMethods.formLocalOnly && (
-    <p className="text-xs text-gray-500 text-center mt-4">
-      Password sign-in works only on the local network.
-    </p>
-  );
-
-  if (!showForm && !showPasskey && !oidc) {
-    return (
-      <AuthCard title="Sign in">
-        <p className="text-sm text-gray-400 text-center py-4">
-          {loginMethods.formLocalOnly
-            ? "Sign-in here is by password only on the local network. Open anpan-os from the local network, by its IP address."
-            : "Login is currently disabled by the administrator."}
-        </p>
-      </AuthCard>
-    );
-  }
-
-  if (ticket) {
+  // A ticket comes from the password form, so only while there is a way in at all.
+  if (ticket && offersSignIn(options)) {
     return (
       <AuthCard title="Two-factor sign-in" subtitle={username}>
         <form onSubmit={handleCode}>
@@ -174,69 +155,14 @@ export function LoginPage({ onSuccess }: { onSuccess: (username: string) => Prom
 
   return (
     <AuthCard title="Sign in">
-      {showForm && (
-        <form onSubmit={handleSubmit}>
-          <Field label="Username" value={username} onChange={setUsername} />
-          <Field label="Password" type="password" value={password} onChange={setPassword} />
-          <SubmitButton label="Sign in" loading={loading} disabled={busy} />
-          {error && <ErrorMsg message={error} />}
-        </form>
-      )}
-
-      {oidc && (
-        <>
-          {showForm && (
-            <div className="flex items-center gap-3 my-5">
-              <div className="flex-1 h-px bg-gray-800" />
-              <span className="text-xs text-gray-500">or</span>
-              <div className="flex-1 h-px bg-gray-800" />
-            </div>
-          )}
-          <button
-            type="button"
-            onClick={() => void handleOidc()}
-            disabled={busy}
-            className="w-full flex items-center justify-center gap-2 px-4 py-2.5 min-h-11 rounded-lg border border-gray-700 bg-gray-800 hover:bg-gray-700 text-sm text-gray-200 font-medium transition-colors disabled:opacity-50"
-          >
-            {oidcLoading
-              ? <span className="w-4 h-4 border-2 border-gray-400 border-t-transparent rounded-full animate-spin" />
-              : <LogIn size={16} aria-hidden="true" className="text-gray-400" />}
-            {oidc.label}
-          </button>
-          {!showForm && !showPasskey && error && <ErrorMsg message={error} />}
-        </>
-      )}
-
-      {showPasskey && (
-        <>
-          {/* One "or" between the form and the other ways; those stack under it. */}
-          {oidc ? <div className="h-2" /> : showForm && (
-            <div className="flex items-center gap-3 my-5">
-              <div className="flex-1 h-px bg-gray-800" />
-              <span className="text-xs text-gray-500">or</span>
-              <div className="flex-1 h-px bg-gray-800" />
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={handlePasskey}
-            disabled={busy}
-            className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg border border-gray-700 bg-gray-800 hover:bg-gray-700 text-sm text-gray-200 font-medium transition-colors disabled:opacity-50"
-          >
-            {pkLoading ? (
-              <span className="w-4 h-4 border-2 border-gray-400 border-t-transparent rounded-full animate-spin" />
-            ) : (
-              <span className="text-base">🔑</span>
-            )}
-            {pkLoading ? "Waiting for authenticator…" : "Sign in with passkey"}
-          </button>
-
-          {!showForm && error && <ErrorMsg message={error} />}
-        </>
-      )}
-
-      {localOnlyNote}
+      <SignInMethods
+        options={options}
+        actions={{
+          username, password, onUsername: setUsername, onPassword: setPassword, onSubmit: e => void handleSubmit(e),
+          onOidc: () => void handleOidc(), onPasskey: () => void handlePasskey(),
+          loading, pkLoading, oidcLoading, busy, error,
+        }}
+      />
     </AuthCard>
   );
 }

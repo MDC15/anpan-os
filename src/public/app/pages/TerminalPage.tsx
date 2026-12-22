@@ -7,6 +7,8 @@ import { CommandsDialog } from "./terminal/CommandsDialog";
 import { PRIMARY_BUTTON, QUIET_BUTTON } from "./account/styles";
 import { TerminalLink, browserTerminalDeps, type TerminalStatus } from "../lib/terminal-link";
 import { useStacksStore } from "../stores/stacksStore";
+import { useBrandingStore } from "../stores/brandingStore";
+import { nextTabTitle, tabTitle } from "../lib/branding";
 
 /** Bundled, see global.css: shell prompts draw with its icons. */
 const FONT = '"FiraCode Nerd Font Mono"';
@@ -53,8 +55,18 @@ export function TerminalPage({ onNavigate }: { onNavigate: (path: string) => voi
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
+    // The tab's title belongs to this page while it is open, named after the brand. The brand
+    // can still change meanwhile (its first load may answer after sign-in), so the title
+    // follows it, and on leaving the page the tab gets the brand as it is then.
     const pageTitle = document.title;
-    document.title = "Terminal | anpan-os";
+    const brandAtStart = useBrandingStore.getState().title;
+    document.title = tabTitle(brandAtStart, "Terminal");
+    // What the terminal program has set as its title ("vim"), or "Terminal"; the brand after it
+    // is added fresh each time, so a brand that changes does not leave the old one in the tab.
+    let programTitle = "Terminal";
+    const unfollowBrand = useBrandingStore.subscribe((state, previous) => {
+      if (state.title !== previous.title) document.title = tabTitle(state.title, programTitle);
+    });
 
     const term = new Terminal({
       fontFamily: `${FONT}, ui-monospace, monospace`,
@@ -93,7 +105,10 @@ export function TerminalPage({ onNavigate }: { onNavigate: (path: string) => voi
     term.onData(text => { if (!replaying) link.input(text); });
     term.onBinary(binary => { if (!replaying) link.inputBinary(binary); });
     term.onResize(size => link.resize(size));
-    term.onTitleChange(title => { document.title = `${title || "Terminal"} | anpan-os`; });
+    term.onTitleChange(title => {
+      programTitle = title || "Terminal";
+      document.title = tabTitle(useBrandingStore.getState().title, programTitle);
+    });
     term.attachCustomKeyEventHandler(e => {
       if (e.type !== "keydown" || !e.ctrlKey || !e.shiftKey) return true;
       // Ctrl+C belongs to the shell. The browser's own paste works with Ctrl+Shift+V; its
@@ -128,7 +143,8 @@ export function TerminalPage({ onNavigate }: { onNavigate: (path: string) => voi
       observer.disconnect();
       link.stop();
       term.dispose();
-      document.title = pageTitle;
+      unfollowBrand();
+      document.title = nextTabTitle(pageTitle, brandAtStart, useBrandingStore.getState().title);
     };
   }, []);
 

@@ -45,25 +45,31 @@ export function avatarPath(userId: number): string {
 }
 
 /**
- * Store `bytes` as `userId`'s avatar.
+ * Write `bytes` to `dir/name`, replacing any file there.
  *
  * Written to a temporary file beside the target and renamed over it, so a reader — or a
- * crash — never sees half a picture: rename within one directory is atomic. The directory is
- * 0700 and the file 0600 because nothing but this service has reason to read them.
+ * crash — never sees half a picture, and a file already there stays whole until the new one is
+ * complete: rename within one directory is atomic. The directory is 0700 and the file 0600
+ * because nothing but this service has reason to read them. `name` must be a fixed name of
+ * ours, never user input.
  */
-export async function writeAvatar(userId: number, bytes: Uint8Array): Promise<void> {
-  const dir = avatarDir();
+export async function writePrivateFile(dir: string, name: string, bytes: Uint8Array): Promise<void> {
   await mkdir(dir, { recursive: true, mode: 0o700 });
   // mkdir's mode applies only when it creates the directory, and is masked by the umask.
   await chmod(dir, 0o700);
-  const tmp = join(dir, `.${userId}.${crypto.randomUUID()}.tmp`);
+  const tmp = join(dir, `.${name}.${crypto.randomUUID()}.tmp`);
   try {
     await writeFile(tmp, bytes, { mode: 0o600, flag: "wx" });
-    await rename(tmp, avatarPath(userId));
+    await rename(tmp, join(dir, name));
   } catch (err) {
     await rm(tmp, { force: true });
     throw err;
   }
+}
+
+/** Store `bytes` as `userId`'s avatar; see {@link writePrivateFile}. */
+export async function writeAvatar(userId: number, bytes: Uint8Array): Promise<void> {
+  await writePrivateFile(avatarDir(), String(userId), bytes);
 }
 
 /** Remove `userId`'s avatar file. A file already gone is not an error. */
