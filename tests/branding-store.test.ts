@@ -55,3 +55,50 @@ test("a read asked for after a save is taken", async () => {
   expect(useBrandingStore.getState().title).toBe("newer");
   answer = { ...answer, title: "old" };
 });
+
+test("of two public reads in flight, the one asked for last wins, whichever answers last", async () => {
+  // Each read is answered by its own call to the fake, in the order they were asked for.
+  const held: Array<{ title: string; go: () => void }> = [];
+  const titles = ["first", "second"];
+  let asked = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), "http://localhost");
+    if (url.pathname !== "/api/branding") return Response.json({ error: "offline" }, { status: 503 });
+    const title = titles[asked++]!;
+    await new Promise<void>(resolve => held.push({ title, go: resolve }));
+    return Response.json({ title, logoUrl: null, backgroundUrl: null, cardOpacity: 100, cardBlur: false });
+  }) as unknown as typeof fetch;
+
+  const a = useBrandingStore.getState().load();
+  const b = useBrandingStore.getState().load();
+  await settle();
+  expect(held.map(h => h.title)).toEqual(["first", "second"]);
+  held[1]!.go(); // the later read answers first,
+  await b;
+  held[0]!.go(); // and the earlier one after it, with older state
+  await a;
+  expect(useBrandingStore.getState().title).toBe("second");
+});
+
+test("the earlier read answering first is simply replaced by the later one", async () => {
+  const held: Array<{ go: () => void }> = [];
+  const titles = ["first", "second"];
+  let asked = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), "http://localhost");
+    if (url.pathname !== "/api/branding") return Response.json({ error: "offline" }, { status: 503 });
+    const title = titles[asked++]!;
+    await new Promise<void>(resolve => held.push({ go: resolve }));
+    return Response.json({ title, logoUrl: null, backgroundUrl: null, cardOpacity: 100, cardBlur: false });
+  }) as unknown as typeof fetch;
+
+  const a = useBrandingStore.getState().load();
+  const b = useBrandingStore.getState().load();
+  await settle();
+  held[0]!.go();
+  await a;
+  expect(useBrandingStore.getState().title).toBe("first");
+  held[1]!.go();
+  await b;
+  expect(useBrandingStore.getState().title).toBe("second");
+});

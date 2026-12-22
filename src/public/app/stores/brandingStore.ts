@@ -26,6 +26,13 @@ interface BrandingState extends Branding {
  * answer if it moved: whatever it read was the server's state before that save.
  */
 let adoptedSaves = 0;
+/**
+ * Public reads are numbered as they are asked for, and the newest number adopted is kept: two
+ * can be in flight at once (each late answer after leaving the settings page asks again), and an
+ * older one that answers last carries older state than the newer one already shown.
+ */
+let readsAsked = 0;
+let newestReadAdopted = 0;
 
 /**
  * The login screen's branding, shared by every page: the title for the heading and the tab,
@@ -51,10 +58,14 @@ export const useBrandingStore = create<BrandingState>((set, get) => {
 
     async load() {
       const asked = adoptedSaves;
+      const mine = ++readsAsked;
       try {
         const { data } = await api.api.branding.get();
         const branding = parseBranding(data);
-        if (branding && adoptedSaves === asked) take(branding);
+        if (branding && adoptedSaves === asked && mine > newestReadAdopted) {
+          newestReadAdopted = mine;
+          take(branding);
+        }
       } catch {
         // Offline or the server is restarting: the cached copy, or the default, stays.
       }
