@@ -87,10 +87,22 @@ export function isExtractable(name: string): boolean {
   return /\.(zip|tar|tar\.gz|tgz)$/i.test(name);
 }
 
-/** Collapse duplicate slashes and strip trailing slash, always keep leading /. */
+/**
+ * Collapse duplicate slashes, strip a trailing slash, and for an absolute path resolve "." and
+ * ".." the way the server does (Node's resolve, which is lexical), so one folder has one
+ * spelling: "/data/media/.." and "/data" are the same key for the history, the breadcrumbs and
+ * Up. ".." above "/" stays at "/".
+ */
 export function normalizePath(p: string): string {
   const normalized = p.replace(/\/+/g, "/").replace(/\/$/, "");
-  return normalized || "/";
+  if (!normalized.startsWith("/")) return normalized || "/";
+  const names: string[] = [];
+  for (const name of normalized.split("/")) {
+    if (name === "" || name === ".") continue;
+    if (name === "..") names.pop();
+    else names.push(name);
+  }
+  return `/${names.join("/")}`;
 }
 
 /** Return the parent directory of a path, or "/" if already at root. */

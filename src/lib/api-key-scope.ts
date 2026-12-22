@@ -124,7 +124,8 @@ export const API_KEY_RULES: readonly ApiKeyRule[] = [
   // ── full: everything else authGuard covers ───────────────────────────────────
   {
     prefix: "/api", methods: "*", minScope: "full",
-    reason: "Files, Samba, CasaOS import, self-update, restart and shutdown — and any route " +
+    reason: "Files, music playlists (their tracks are paths under files.root), Samba, CasaOS " +
+            "import, self-update, restart and shutdown — and any route " +
             "added later, until a line above says otherwise.",
   },
 ];

@@ -35,6 +35,17 @@ interface DialogProps {
 /** What Tab can reach inside an element. */
 const TABBABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
+/** Open dialogs, oldest first: the last is the one Escape closes. */
+const openDialogs: symbol[] = [];
+
+/**
+ * Whether any dialog is open. A surface with its own Escape (the expanded Music Player) leaves
+ * the key to the dialog then, as a dialog opened from inside it sits on top of it.
+ */
+export function anyDialogOpen(): boolean {
+  return openDialogs.length > 0;
+}
+
 const SIZE_CLASS: Record<NonNullable<DialogProps["size"]>, string> = {
   md:  "max-w-lg",
   lg:  "max-w-3xl",
@@ -101,12 +112,26 @@ export function Dialog({ open, title, children, footer, notification, onClose, s
     else if (!e.shiftKey && active === last) { e.preventDefault(); first.focus(); }
   };
 
+  // Escape closes the newest open dialog only. Every dialog listens on the window, so with one
+  // opened over another (a tag editor over the file preview, a folder picker over that) a
+  // single press used to close the whole pile, and whatever was typed in the one beneath.
+  // The stack is joined on opening alone; onClose is read through a ref, as it is a new
+  // function on most renders and re-joining on each would reorder the stack.
+  const onCloseRef = useRef(onClose);
+  useEffect(() => { onCloseRef.current = onClose; }, [onClose]);
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    const token = Symbol("dialog");
+    openDialogs.push(token);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && openDialogs[openDialogs.length - 1] === token) onCloseRef.current();
+    };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      openDialogs.splice(openDialogs.indexOf(token), 1);
+    };
+  }, [open]);
 
   if (!open) return null;
 

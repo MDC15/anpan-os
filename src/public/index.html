@@ -5,6 +5,22 @@
     <title>anpan-os</title>
     <link rel="icon" type="image/svg+xml" href="./anpan-icon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#030712" />
+    <!-- The stored theme, set before the first paint so the page never flashes the other
+         one. Inline and not a module on purpose. stores/themeStore.ts takes over from here
+         and must agree with it (tests/theme-store.test.ts runs both). -->
+    <script>
+      (function () {
+        var choice = null;
+        try { choice = localStorage.getItem("anpan-theme"); } catch (e) {}
+        var theme = choice === "light" || choice === "dark" ? choice
+          : matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        document.documentElement.setAttribute("data-theme", theme);
+        document.querySelector('meta[name="color-scheme"]').setAttribute("content", theme);
+        document.querySelector('meta[name="theme-color"]').setAttribute("content", theme === "light" ? "#f3f4f6" : "#030712");
+      })();
+    </script>
     <link rel="stylesheet" href="global.css" />
   </head>
   <body class="bg-gray-950 text-white min-h-screen">

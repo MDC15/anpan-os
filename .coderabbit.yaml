@@ -1,0 +1,67 @@
+# yaml-language-server: $schema=https://www.coderabbit.ai/integrations/schema.v2.json
+reviews:
+  # "chill" is the default, kept explicit here. Use "quiet" for only the most important findings.
+  profile: chill
+  auto_review:
+    # Review each push to an open pull request. The plan allows about one included review an
+    # hour, so batch fixes into one push; "@coderabbitai review" still asks for one on demand.
+    auto_incremental_review: true
+    # No pause after a number of reviewed pushes (the default is five): this is the review
+    # asked for on every push.
+    auto_pause_after_reviewed_commits: 0
+  path_instructions:
+    # What matters for this project, so reviews spend less on unlikely cases.
+    - path: "**/*"
+      instructions: |
+        anpan-os is a self-hosted home server OS run by one person or a few trusted admins.
+        Report security, permission and data-loss problems in full.
+        Leave out races that need two admins changing the same item within moments,
+        unless they lose data or cross a permission boundary.
+        Also leave out, as decided in earlier reviews:
+        - Path checks that can be raced: a file or symlink swapped for another inside the files
+          root between the guardPath check and the open. That needs another process with write
+          access to the folder, which is outside what this project defends against.
+        - A file replaced by another writer between two requests of one action, such as tags and
+          then artwork saved as two calls, asking for revision or ETag checks.
+        - Embedded pictures beyond the first: node-id3 0.2.9 reads and writes one picture per
+          file, so a back cover is lost on any tag save. A known limit of the library.
+        - Crash-atomicity of ID3 rewrites. The tag is built on a copy, then written into the
+          original in place, so the file stays the same file (ACLs, extended attributes, hard
+          links, owner and mode untouched). A crash during that last write is not covered;
+          that is the price of not renaming a new file over the old one. For the same reason a
+          full copy left behind by a crash carries no record of its target.
+        - Music Player: a saved playlist edited from two places at once (the track editor and
+          Files) is last-writer-wins, as is the queue saved in the browser. No revision check.
+        - Music Player: the browser keeps the queue under the username, so a new account that
+          reuses a name on the same browser profile sees the old one's queue. Server-side data
+          is not affected, and the account reset is run by the person who owns that browser.
+        - A migration that an older binary cannot open: every schema change does that. The
+          installer's rollback replaces the binary only and warns that the database is not
+          downgraded; restoring a database from a backup is a separate, manual step.
+        - Music Player: a queue kept in the browser across a restore of the database from an
+          older backup may name a playlist id that now belongs to another playlist of the same
+          account; reopening the playlist or saving the queue as a new one is the remedy. The
+          same holds for a playlist list, editor or Files picker left open across the restore.
+        - Music Player: Save writes the queue over its playlist on purpose; after the playlist
+          is changed elsewhere (Files) the queue shows as differing so Save is offered, and
+          what Save does is the user's choice.
+        - --reset-user while the server runs: it is for a stopped service, and does not try to
+          coordinate with a running one.
+        - Dialogs opened over the phone sheet (the tag editor): none of the app's dialogs trap
+          Tab by default, so one opened from the sheet behaves as it does anywhere else; the
+          sheet's own Tab loop covers the sheet. That is a matter for Dialog, not this player.
+        - An old Music Player tab saving its queue into a replacement account after
+          --reset-user: it needs a tab left open across the reset and a Save, and the server
+          stores it under whoever the cookie now names, as for any request from that browser.
+        - Music Player: the play button's state during the instant between choosing a track and
+          the browser reporting that it plays.
+        - Files: two spellings of one folder ("/a/b/../c" and "/a/c") share one key in the store,
+          so an answer for one is an answer for the other. They name the same folder, and
+          differ only if it changes on disk between two requests a moment apart, as the slash
+          spellings ("/a//c") already did.
+        - Files: a "last folder" or bookmark saved by a newer client for a folder whose name ends
+          in a space is opened by an older client (which trims it) as the unspaced sibling, if
+          one exists. It takes a client downgrade, such a folder name and that sibling.
+        - A download already streaming while its tags are saved: the same file is rewritten
+          under the reader, which may get a short file and fetch it again. Documented in the
+          helper; a snapshot per download is not worth a rare overlap.

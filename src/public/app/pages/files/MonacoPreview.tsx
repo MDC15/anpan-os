@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import MonacoEditor, { type OnMount } from "@monaco-editor/react";
 import { Loader2, Maximize2, Minimize2, Save } from "lucide-react";
+import { useMonacoTheme } from "../../stores/themeStore";
 
 // ─── Monaco language map ──────────────────────────────────────────────────────
 
@@ -40,6 +41,7 @@ export interface MonacoPreviewProps {
 
 export function MonacoPreview({ ext, content, onContentChange, onSave, saving, saveMsg }: MonacoPreviewProps) {
   const [fullscreen, setFullscreen] = useState(false);
+  const monacoTheme = useMonacoTheme();
   const onSaveRef = useRef(onSave);
   const savingRef = useRef(saving);
   useEffect(() => { onSaveRef.current = onSave; }, [onSave]);
@@ -98,7 +100,7 @@ export function MonacoPreview({ ext, content, onContentChange, onSave, saving, s
             language={lang}
             value={content}
             onChange={(val) => onContentChange(val ?? "")}
-            theme="vs-dark"
+            theme={monacoTheme}
             onMount={handleMount}
             options={{ minimap: { enabled: true }, fontSize: 14, lineNumbers: "on", scrollBeyondLastLine: false, wordWrap: "on", automaticLayout: true, padding: { top: 8 } }}
           />
@@ -115,7 +117,7 @@ export function MonacoPreview({ ext, content, onContentChange, onSave, saving, s
         language={lang}
         value={content}
         onChange={(val) => onContentChange(val ?? "")}
-        theme="vs-dark"
+        theme={monacoTheme}
         onMount={handleMount}
         options={{ minimap: { enabled: false }, fontSize: 13, lineNumbers: "on", scrollBeyondLastLine: false, wordWrap: "on", automaticLayout: true, padding: { top: 8 } }}
       />

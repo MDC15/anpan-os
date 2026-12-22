@@ -142,7 +142,7 @@ export function TerminalPage({ onNavigate }: { onNavigate: (path: string) => voi
 
   const text = statusText(status);
   return (
-    <div className="h-dvh flex flex-col bg-gray-950">
+    <div className="h-app flex flex-col bg-gray-950">
       <TopBar version={version} onNavigate={onNavigate} currentPath="/terminal" showUpdates={false} />
       <main className="flex-1 min-h-0 flex flex-col">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-5 py-2 border-b border-gray-800">
@@ -185,7 +185,8 @@ export function TerminalPage({ onNavigate }: { onNavigate: (path: string) => voi
         )}
 
         {/* The padding is outside the element xterm measures, or the last row would be cut off. */}
-        <div className="flex-1 min-h-0 p-2">
+        {/* Dark in both themes: programs in a terminal pick their colors for a dark screen. */}
+        <div data-theme="dark" className="flex-1 min-h-0 p-2 bg-gray-950">
           <div ref={hostRef} className="h-full overflow-hidden [font-variant-ligatures:none]" />
         </div>
       </main>

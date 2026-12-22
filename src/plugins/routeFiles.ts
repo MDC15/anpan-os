@@ -1,6 +1,6 @@
 import { Elysia, t, sse } from "elysia";
 import { resolve, join, basename, dirname, extname } from "node:path";
-import { readdir, stat, lstat, mkdir, rename, rm, chmod, chown } from "node:fs/promises";
+import { readdir, stat, lstat, mkdir, rename, rm, chmod, chown, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { authGuard } from "./authGuard";
 import { config } from "../config";
@@ -13,6 +13,7 @@ import { DEFAULT_ARCHIVE_LIMITS, archiveKind } from "../lib/archives";
 import { compressAsOwner, extractAsOwner } from "../lib/file-worker/as-owner";
 import { parseFile } from "music-metadata";
 import NodeID3 from "node-id3";
+import { ART_MAX_BYTES, ART_TYPES, invalidChange, readEditableTags, removeArt, sniffArtType, writeArt, writeTagChanges } from "../lib/id3-tags";
 import { StreamAggregator, drainStream } from "../lib/sse";
 import { abandonUpload, checkChunkQuery, receiveChunk, sweepStaleUploads } from "../lib/chunked-upload";
 import type { SSEMsg } from "../lib/sse";
@@ -209,10 +210,73 @@ async function deleteRefusal(path: string): Promise<string | null> {
   return null;
 }
 
+/**
+ * The Files bookmarks as stored; a malformed value reads as none. A read that fails throws:
+ * the list is saved whole, so answering "none" would let the next save erase it.
+ */
+async function storedBookmarks(): Promise<{ name: string; path: string }[]> {
+  const raw = await SettingsStore.get("files_bookmarks");
+  try {
+    const parsed: unknown = JSON.parse(raw ?? "[]");
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is { name: string; path: string } =>
+        typeof item?.name === "string" && typeof item?.path === "string",
+    );
+  } catch {
+    return [];
+  }
+}
+
+async function saveBookmarks(bookmarks: { name: string; path: string }[]) {
+  await SettingsStore.set("files_bookmarks", JSON.stringify(bookmarks));
+  return { bookmarks };
+}
+
+const bookmarkBody = t.Object({ name: t.String({ minLength: 1 }), path: t.String({ minLength: 1 }) });
+/** For a rename: any stored path, an empty one included, so that such a row can be mended. */
+const storedBookmarkBody = t.Object({ name: t.String({ minLength: 1 }), path: t.String() });
+
+/** The Files settings saves, one after another. */
+let configSaves: Promise<unknown> = Promise.resolve();
+
+function inConfigTurn<T>(job: () => Promise<T>): Promise<T> {
+  const result = configSaves.then(job, job);
+  configSaves = result;
+  return result;
+}
+
 function forbidden()   { return Response.json({ error: "Access denied" },     { status: 403 }); }
 function notFound()    { return Response.json({ error: "Not found" },          { status: 404 }); }
 function tooLarge()    { return Response.json({ error: "File too large" },     { status: 413 }); }
 function serverError() { return Response.json({ error: "Internal server error" }, { status: 500 }); }
+
+/** Longest single-line tag value accepted; far past any real title or name. */
+const TAG_TEXT_MAX = 1024;
+/** Longest comment or lyrics accepted. */
+const TAG_LONG_TEXT_MAX = 64 * 1024;
+
+/**
+ * The guarded path of an existing MP3 for the tag routes, or the response refusing it.
+ *
+ * MP3 only: ID3 is MP3's tagging format, and node-id3 would prepend a tag to anything else.
+ * The name is checked, and so is the file it leads to: a link called x.mp3 that points at a
+ * text file is not an MP3, and the tag writers follow links.
+ */
+async function mp3Target(path: string): Promise<string | Response> {
+  let resolved: string;
+  try { resolved = guardPath(path); } catch { return forbidden(); }
+  if (extname(resolved).toLowerCase() !== ".mp3") {
+    return Response.json({ error: "Only MP3 files can be tagged" }, { status: 422 });
+  }
+  if (!(await stat(resolved).catch(() => null))?.isFile()) return notFound();
+  const real = await realpath(resolved).catch(() => null);
+  if (real === null) return notFound();
+  if (extname(real).toLowerCase() !== ".mp3") {
+    return Response.json({ error: "Only MP3 files can be tagged" }, { status: 422 });
+  }
+  return resolved;
+}
 
 /**
  * 202 with the archive job `start` starts, or 409 with the compress or extract already running.
@@ -665,13 +729,16 @@ export function filesPlugin(jwtSecret: string) {
       detail: { summary: "Extract a zip, tar or tar.gz archive (starts a job)" },
     })
 
-    // GET /api/files/home — return homedir if within filesRoot, else filesRoot
+    // GET /api/files/home — return homedir if within filesRoot, else filesRoot. The root
+    // comes along so the address bar can tell which of its folders the user may open.
     .get("/home", () => {
+      const root = resolve(config.filesRoot);
       try {
         const guarded = guardPath(homedir());
-        return { path: guarded };
+        return { path: guarded, root };
       } catch {
-        return { path: config.filesRoot };
+        // The resolved root, as `root` says it, not the configured spelling (it may be relative).
+        return { path: root, root };
       }
     })
 
@@ -741,7 +808,9 @@ export function filesPlugin(jwtSecret: string) {
           "X-Content-Type-Options": "nosniff",
           "Content-Length": String(pic.data.length),
           // Private: this is the user's own library, not something a shared proxy may hold.
-          "Cache-Control": "private, max-age=300",
+          // Not cached without asking: a cover replaced from the Files menu would otherwise stay
+          // the old one in a reopened preview, which has no way to know. A cover is small.
+          "Cache-Control": "private, no-cache",
         },
       });
     }, { query: t.Object({ path: t.String() }) })
@@ -843,63 +912,123 @@ export function filesPlugin(jwtSecret: string) {
     }, { query: t.Object({ q: t.String() }) })
 
     /**
+     * GET /api/files/audio-tags?path= — the ID3 frames the tag editor shows, as written.
+     *
+     * Unlike /audio-meta, which describes any audio file through music-metadata, this reads the
+     * MP3's own frames: the editor saves back what it loads, so it must load what is there.
+     */
+    .get("/audio-tags", async ({ query }) => {
+      const target = await mp3Target(query.path);
+      if (target instanceof Response) return target;
+      try {
+        return await readEditableTags(target);
+      } catch {
+        return Response.json({ error: "Could not read the tags of this file" }, { status: 422 });
+      }
+    }, {
+      query: t.Object({ path: t.String() }),
+      detail: { summary: "Read the editable ID3 tags of an MP3" },
+    })
+
+    /**
      * POST /api/files/audio-tags — write ID3 tags to an MP3.
      *
      * MP3 only: node-id3 writes ID3 frames, which is not the tagging format FLAC or MP4
      * use. Editing those would mean remuxing through ffmpeg — a whole-file rewrite to
      * change one string — so they are refused here rather than silently mishandled.
      *
-     * Uses update() rather than write(): update merges into the existing tag, so frames
-     * this UI does not expose — embedded art above all — survive an edit instead of being
-     * dropped on the first save.
+     * Merges into the existing tag rather than replacing it, so frames this request does not
+     * name — embedded art above all — survive an edit instead of being dropped on the first
+     * save. A field left out is left alone; an empty one is removed.
      */
     .post("/audio-tags", async ({ body }) => {
-      let resolved: string;
-      try { resolved = guardPath(body.path); } catch { return forbidden(); }
+      const { path, ...changes } = body;
+      const target = await mp3Target(path);
+      if (target instanceof Response) return target;
 
-      if (extname(resolved).toLowerCase() !== ".mp3") {
-        return Response.json({ error: "Only MP3 files can be tagged" }, { status: 422 });
-      }
-      if (!(await Bun.file(resolved).exists())) return notFound();
-
-      // Undefined leaves a frame untouched; empty string clears it. Without this
-      // distinction a UI that omits a field would silently wipe it.
-      const tags: Record<string, string> = {};
-      for (const key of ["title", "artist", "album", "genre", "year", "trackNumber"] as const) {
-        const value = body[key];
-        if (value !== undefined) tags[key] = value;
-      }
-
-      if (Object.keys(tags).length === 0) {
+      if (Object.values(changes).every(v => v === undefined)) {
         return Response.json({ error: "No tags supplied" }, { status: 422 });
       }
+      const invalid = invalidChange(changes);
+      if (invalid) return Response.json({ error: invalid }, { status: 422 });
 
       try {
-        const result = NodeID3.update(tags, resolved);
-        if (result !== true) {
-          return Response.json(
-            { error: result instanceof Error ? result.message : "Failed to write tags" },
-            { status: 500 },
-          );
-        }
+        return { ok: true, written: writeTagChanges(target, changes) };
       } catch (err) {
         return Response.json(
           { error: err instanceof Error ? err.message : "Failed to write tags" },
           { status: 500 },
         );
       }
-
-      return { ok: true };
     }, {
       body: t.Object({
         path:        t.String(),
-        title:       t.Optional(t.String()),
-        artist:      t.Optional(t.String()),
-        album:       t.Optional(t.String()),
-        genre:       t.Optional(t.String()),
-        year:        t.Optional(t.String()),
-        trackNumber: t.Optional(t.String()),
+        title:       t.Optional(t.String({ maxLength: TAG_TEXT_MAX })),
+        artist:      t.Optional(t.String({ maxLength: TAG_TEXT_MAX })),
+        album:       t.Optional(t.String({ maxLength: TAG_TEXT_MAX })),
+        albumArtist: t.Optional(t.String({ maxLength: TAG_TEXT_MAX, description: "TPE2" })),
+        year:        t.Optional(t.String({ pattern: "^(\\d{4})?$", description: "Four digits, or empty to remove" })),
+        trackNumber: t.Optional(t.String({ pattern: "^([1-9]\\d{0,3}(/[1-9]\\d{0,3})?)?$", description: "\"3\" or \"3/12\"" })),
+        discNumber:  t.Optional(t.String({ pattern: "^([1-9]\\d{0,3}(/[1-9]\\d{0,3})?)?$", description: "TPOS: \"1\" or \"1/2\"" })),
+        genre:       t.Optional(t.String({ maxLength: TAG_TEXT_MAX })),
+        composer:    t.Optional(t.String({ maxLength: TAG_TEXT_MAX })),
+        lyricist:    t.Optional(t.String({ maxLength: TAG_TEXT_MAX, description: "TEXT" })),
+        conductor:   t.Optional(t.String({ maxLength: TAG_TEXT_MAX })),
+        publisher:   t.Optional(t.String({ maxLength: TAG_TEXT_MAX })),
+        copyright:   t.Optional(t.String({ maxLength: TAG_TEXT_MAX })),
+        bpm:         t.Optional(t.String({ pattern: "^([1-9]\\d{0,2})?$" })),
+        comment:     t.Optional(t.String({ maxLength: TAG_LONG_TEXT_MAX })),
+        lyrics:      t.Optional(t.String({ maxLength: TAG_LONG_TEXT_MAX, description: "Unsynchronised lyrics (USLT)" })),
       }),
+      detail: { summary: "Write ID3 tags to an MP3; an empty value removes a tag" },
+    })
+
+    /**
+     * PUT /api/files/audio-art — make an uploaded JPEG or PNG an MP3's front cover.
+     *
+     * The upload's declared type is the client's say-so; the bytes are sniffed, as for an
+     * avatar, so the picture frame never claims a type its contents are not.
+     */
+    .put("/audio-art", async ({ body }) => {
+      const target = await mp3Target(body.path);
+      if (target instanceof Response) return target;
+
+      const bytes = new Uint8Array(await body.file.arrayBuffer());
+      const mime = sniffArtType(bytes);
+      if (!mime) return Response.json({ error: "Artwork must be a JPEG or PNG image" }, { status: 422 });
+
+      try {
+        writeArt(target, bytes, mime);
+      } catch (err) {
+        return Response.json(
+          { error: err instanceof Error ? err.message : "Failed to write artwork" },
+          { status: 500 },
+        );
+      }
+      return { ok: true, art: { mime, size: bytes.length } };
+    }, {
+      body: t.Object({
+        path: t.String(),
+        file: t.File({ type: [...ART_TYPES], maxSize: ART_MAX_BYTES }),
+      }),
+      detail: { summary: "Replace an MP3's embedded artwork (multipart: path, file)" },
+    })
+
+    /** DELETE /api/files/audio-art?path= — remove an MP3's embedded artwork. */
+    .delete("/audio-art", async ({ query }) => {
+      const target = await mp3Target(query.path);
+      if (target instanceof Response) return target;
+      try {
+        return { ok: true, removed: removeArt(target) };
+      } catch (err) {
+        return Response.json(
+          { error: err instanceof Error ? err.message : "Failed to remove artwork" },
+          { status: 500 },
+        );
+      }
+    }, {
+      query: t.Object({ path: t.String() }),
+      detail: { summary: "Remove an MP3's embedded artwork" },
     })
 
     /**
@@ -1411,25 +1540,12 @@ export function filesPlugin(jwtSecret: string) {
 
     // GET /api/files/config — returns file browser configuration
     .get("/config", async () => {
-      const [startPath, persistRaw, lastPath, bookmarksRaw] = await Promise.all([
+      const [startPath, persistRaw, lastPath, bookmarks] = await Promise.all([
         SettingsStore.get("files_start_path"),
         SettingsStore.get("files_persist_last_path"),
         SettingsStore.get("files_last_path"),
-        SettingsStore.get("files_bookmarks"),
+        storedBookmarks(),
       ]);
-
-      let bookmarks: { name: string; path: string }[] = [];
-      try {
-        const parsed: unknown = JSON.parse(bookmarksRaw ?? "[]");
-        if (Array.isArray(parsed)) {
-          bookmarks = parsed.filter(
-            (item): item is { name: string; path: string } =>
-              typeof item?.name === "string" && typeof item?.path === "string",
-          );
-        }
-      } catch {
-        bookmarks = [];
-      }
 
       return {
         startPath:       startPath       ?? "",
@@ -1440,35 +1556,44 @@ export function filesPlugin(jwtSecret: string) {
     })
 
     // PATCH /api/files/config — update file browser configuration (all fields optional)
-    .patch("/config", async ({ body, set: s }) => {
-      const tasks: Promise<void>[] = [];
-
-      if (body.startPath !== undefined) {
-        // Empty string resets to default — only validate non-empty paths.
-        if (body.startPath !== "") {
-          try { guardPath(body.startPath); } catch { s.status = 400; return { error: "startPath is outside the allowed root" }; }
-        }
-        tasks.push(SettingsStore.set("files_start_path", body.startPath));
+    // Saves run one at a time: what the bookmark check read is then still what is stored
+    // when the list is written, so an overlapping save cannot put a removed entry back.
+    .patch("/config", ({ body, set: s }) => inConfigTurn(async () => {
+      // Everything is checked before anything is written: a refused save changes nothing.
+      // Empty string resets a path to default — only validate non-empty ones.
+      for (const key of ["startPath", "lastPath"] as const) {
+        const path = body[key];
+        if (!path) continue;
+        try { guardPath(path); } catch { s.status = 400; return { error: `${key} is outside the allowed root` }; }
       }
+      if (body.bookmarks !== undefined) {
+        // Only a path not already stored is checked. The list is saved whole, so checking the
+        // stored ones too would refuse every change, the removal of a bad one included, once
+        // two of them no longer resolve (files.root narrowed, a folder gone). Keeping one
+        // grants nothing: opening it goes through the path guard like any other path.
+        const refused = body.bookmarks.filter((bm) => {
+          try { guardPath(bm.path); return false; } catch { return true; }
+        });
+        // The stored list is read only when it can make a difference, so a list of allowed
+        // paths can still replace one that cannot be read.
+        if (refused.length > 0) {
+          const stored = new Set((await storedBookmarks()).map(b => b.path));
+          const bad = refused.find(bm => !stored.has(bm.path));
+          if (bad) { s.status = 400; return { error: `Bookmark path "${bad.path}" is outside the allowed root` }; }
+        }
+      }
+
+      const tasks: Promise<void>[] = [];
+      if (body.startPath !== undefined) tasks.push(SettingsStore.set("files_start_path", body.startPath));
       if (body.persistLastPath !== undefined) {
         tasks.push(SettingsStore.set("files_persist_last_path", body.persistLastPath ? "1" : "0"));
       }
-      if (body.lastPath !== undefined) {
-        if (body.lastPath !== "") {
-          try { guardPath(body.lastPath); } catch { s.status = 400; return { error: "lastPath is outside the allowed root" }; }
-        }
-        tasks.push(SettingsStore.set("files_last_path", body.lastPath));
-      }
-      if (body.bookmarks !== undefined) {
-        for (const bm of body.bookmarks) {
-          try { guardPath(bm.path); } catch { s.status = 400; return { error: `Bookmark path "${bm.path}" is outside the allowed root` }; }
-        }
-        tasks.push(SettingsStore.set("files_bookmarks", JSON.stringify(body.bookmarks)));
-      }
+      if (body.lastPath !== undefined) tasks.push(SettingsStore.set("files_last_path", body.lastPath));
+      if (body.bookmarks !== undefined) tasks.push(SettingsStore.set("files_bookmarks", JSON.stringify(body.bookmarks)));
 
       await Promise.all(tasks);
       return { ok: true };
-    }, {
+    }), {
       body: t.Object({
         startPath:       t.Optional(t.String()),
         persistLastPath: t.Optional(t.Boolean()),
@@ -1478,5 +1603,26 @@ export function filesPlugin(jwtSecret: string) {
           path: t.String(),
         }))),
       }),
-    });
+    })
+
+    // One bookmark at a time, applied to the list as stored: a browser holding an older
+    // list (another tab has changed it, or an answer was lost) then undoes nothing. Each
+    // answers with the list as it now is.
+    .post("/config/bookmarks", ({ body, set: s }) => inConfigTurn(async () => {
+      const stored = await storedBookmarks();
+      if (stored.some(b => b.path === body.path)) return { bookmarks: stored };
+      try { guardPath(body.path); } catch { s.status = 400; return { error: `Bookmark path "${body.path}" is outside the allowed root` }; }
+      return saveBookmarks([...stored, { name: body.name, path: body.path }]);
+    }), { body: bookmarkBody })
+
+    // Rename. One that is gone by now stays gone.
+    .patch("/config/bookmarks", ({ body }) => inConfigTurn(async () => {
+      const stored = await storedBookmarks();
+      return saveBookmarks(stored.map(b => b.path === body.path ? { ...b, name: body.name } : b));
+    }), { body: storedBookmarkBody })
+
+    .delete("/config/bookmarks", ({ query }) => inConfigTurn(async () => {
+      const stored = await storedBookmarks();
+      return saveBookmarks(stored.filter(b => b.path !== query.path));
+    }), { query: t.Object({ path: t.String() }) });
 }

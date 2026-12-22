@@ -53,7 +53,7 @@ export function ServerSettingsPage({ onNavigate }: { onNavigate: (path: string) 
   const shown = (id: SectionId) => visited.has(id) || id === current;
 
   return (
-    <div className="flex flex-col h-screen bg-gray-950 text-white overflow-hidden">
+    <div className="flex flex-col h-app bg-gray-950 text-white overflow-hidden">
       <TopBar version={version} onNavigate={onNavigate} currentPath={path} showUpdates={false} />
 
       <div className="flex-1 min-h-0 flex flex-col md:flex-row">
@@ -80,7 +80,7 @@ export function ServerSettingsPage({ onNavigate }: { onNavigate: (path: string) 
                       aria-current={active ? "page" : undefined}
                       className={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm whitespace-nowrap transition-colors ${TARGET} ${
                         active
-                          ? "bg-gray-800 text-white font-medium shadow-[inset_0_-2px_0_var(--color-amber-400)] md:shadow-[inset_3px_0_0_var(--color-amber-400)]"
+                          ? "bg-gray-800 text-white font-medium shadow-[inset_0_-2px_0_var(--ink-amber-400)] md:shadow-[inset_3px_0_0_var(--ink-amber-400)]"
                           : "text-gray-400 hover:text-white hover:bg-gray-800/60"
                       }`}
                     >

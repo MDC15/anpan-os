@@ -14,6 +14,80 @@ function debounce<T extends unknown[]>(fn: (...args: T) => void, ms: number) {
   };
 }
 
+/**
+ * Where Home goes in Files: the configured start path when one is set, else the user's
+ * home folder. The start path is where Files opens, so Home returning there keeps the two
+ * the same place.
+ */
+export function homeFolder(startPath: string, homePath: string): string {
+  return startPath.trim() || homePath;
+}
+
+type Bookmark = FileBrowserConfig["bookmarks"][number];
+type ConfigAnswer = Promise<{ data: unknown; error: { value: unknown } | null }>;
+
+/** The Files settings routes, as far as they are used here. */
+function configApi() {
+  return (api.api.files as unknown as { config: {
+    get:   () => ConfigAnswer;
+    patch: (body: Partial<FileBrowserConfig>) => ConfigAnswer;
+    bookmarks: {
+      post:   (body: Bookmark) => ConfigAnswer;
+      patch:  (body: Bookmark) => ConfigAnswer;
+      delete: (body: undefined, options: { query: { path: string } }) => ConfigAnswer;
+    };
+  } }).config;
+}
+
+/** A change to the Files settings. */
+export interface ConfigChange {
+  /** What it does to the settings, for showing it before the server has answered. */
+  apply: (config: FileBrowserConfig) => FileBrowserConfig;
+  send:  () => ConfigAnswer;
+}
+
+/** `config` with each of `changes` applied in turn. */
+function withChanges(config: FileBrowserConfig, changes: readonly ConfigChange[]): FileBrowserConfig {
+  return changes.reduce((result, change) => change.apply(result), config);
+}
+
+/** What a share request answers with, through Eden Treaty. */
+interface ShareAnswer { data: unknown; error: { value: unknown } | null }
+
+/**
+ * Run a change to the shares, leaving the reason in `sambaError` when the server refuses
+ * it or cannot be reached.
+ *
+ * Treaty does not throw for a refusal: it comes back as `error`, and one with no message
+ * of ours (a validation failure, a proxy's page) must not pass for success.
+ *
+ * @returns Whether the server took the change.
+ */
+async function sambaChange(
+  set: (state: { sambaError: string }) => void,
+  request: () => Promise<ShareAnswer>,
+  fallback: string,
+): Promise<boolean> {
+  set({ sambaError: "" });
+  let reason: string | null;
+  try {
+    const { data, error } = await request();
+    const told = (value: unknown) => (value as { error?: string } | null | undefined)?.error;
+    reason = error ? told(error.value) ?? fallback : told(data) ?? null;
+  } catch (e) {
+    reason = e instanceof Error ? e.message : fallback;
+  }
+  if (reason === null) return true;
+  set({ sambaError: reason });
+  return false;
+}
+
+/** A bookmark's default name: the folder's own name, or the path itself for "/". */
+export function bookmarkLabel(path: string): string {
+  const segments = path.split("/").filter(Boolean);
+  return segments[segments.length - 1] ?? path;
+}
+
 const SHOW_HIDDEN_KEY = "anpan.files.showHidden";
 
 /**
@@ -30,6 +104,31 @@ let firstLoad: { requested?: string } | null = null;
  * folder already shown; any other answer is stale and dropped.
  */
 let wantedPath: string | null = null;
+
+/** The read of the Files settings on its way, if any (see `loadFileBrowserConfig`). */
+let configRequest: Promise<boolean> | null = null;
+
+/**
+ * Settings saves and reads take turns, one at a time: a read cannot then answer with less
+ * than a save already made, and replace it. `confirmedConfig` is what the server last had and
+ * `pendingChanges` the saves not yet answered, oldest first; the settings on screen are
+ * the one with the others applied. A refused save just drops out, and undoing it cannot
+ * undo anything else. Bookmarks are saved one at a time, never as a whole list, and each
+ * answer brings the stored list, changes made in other tabs included.
+ */
+let confirmedConfig: FileBrowserConfig;
+const pendingChanges: ConfigChange[] = [];
+let configQueue: Promise<unknown> = Promise.resolve();
+
+/** Run `job`, which must not reject, after the settings reads and saves ahead of it. */
+function inTurn<T>(job: () => Promise<T>): Promise<T> {
+  const result = configQueue.then(job);
+  configQueue = result;
+  return result;
+}
+
+/** The read of the home folder on its way, if any (see `loadHomePath`). */
+let homeRequest: Promise<void> | null = null;
 
 /**
  * Listings still running, counted by folder. `loadingDir` stays on while the wanted (or
@@ -73,7 +172,7 @@ interface NavHistory {
   idx:   number;
 }
 
-interface NewShare {
+export interface NewShare {
   name:     string;
   path:     string;
   comment:  string;
@@ -84,12 +183,16 @@ interface NewShare {
 interface FileState {
   // ── Navigation ────────────────────────────────────────────────────────────
   currentPath:  string;
-  addressValue: string;
   entries:      FileEntry[];
   loadingDir:   boolean;
   navError:     string;
   navHistory:   NavHistory;
   homePath:     string;
+  /** Whether `homePath` has been read; until then it is only the "/" it starts as. */
+  homeLoaded:   boolean;
+  /** The file manager's root (config files.root): folders above it cannot be opened. */
+  filesRoot:    string;
+  loadHomePath: () => Promise<void>;
 
   // ── Preview ───────────────────────────────────────────────────────────────
   drawerEntry:  FileEntry | null;
@@ -153,15 +256,15 @@ interface FileState {
 
   // ── Samba ─────────────────────────────────────────────────────────────────
   shares:             SambaShare[];
-  sambaOpen:          boolean;
-  removeShareTarget:  SambaShare | null;
-  addShareOpen:       boolean;
-  newShare:           NewShare;
+  /** Why the share list could not be read; "" when it could. */
+  sharesError:        string;
   reloadingSmbd:      boolean;
-  /** Which backend publishes shares, and whether it is ready. null until checked. */
+  /** Which backend publishes shares, and whether it is ready and running. null until checked. */
   sambaBackend:       ShareBackend | null;
   /** null = not yet checked, true/false = backend ready to serve shares */
   sambaSetupPresent:  boolean | null;
+  /** The last status check failed, so what is held may be out of date. */
+  sambaStatusFailed:  boolean;
   sambaError:         string;
 
   // ── Cross-page navigation ─────────────────────────────────────────────────
@@ -171,9 +274,23 @@ interface FileState {
   // ── File browser config ───────────────────────────────────────────────────
   fileBrowserConfig:     FileBrowserConfig;
   configLoaded:          boolean;
-  loadFileBrowserConfig: () => Promise<void>;
-  saveFileBrowserConfig: (patch: Partial<FileBrowserConfig>) => Promise<void>;
-  toggleBookmark:        (path: string, name?: string) => Promise<void>;
+  /** Whether the settings were read. */
+  loadFileBrowserConfig: () => Promise<boolean>;
+  /**
+   * Apply `patch` at once and save it. Refused, the fields it changed are put back (those
+   * not changed again meanwhile) and a toast says so. Resolves to the reason it failed, or
+   * null when it was saved.
+   */
+  saveFileBrowserConfig: (patch: Partial<FileBrowserConfig>) => Promise<string | null>;
+  /**
+   * Bookmark `path` as `name` (its folder name when blank); a path already bookmarked is
+   * left as it is. Like the two below, resolves to why the save failed, or null.
+   */
+  addBookmark:           (path: string, name?: string) => Promise<string | null>;
+  /** Remove the bookmark for `path`. The folder itself is untouched. */
+  removeBookmark:        (path: string) => Promise<string | null>;
+  /** Rename the bookmark for `path`; a blank name keeps the old one. */
+  renameBookmark:        (path: string, name: string) => Promise<string | null>;
   updateLastPath:        (path: string) => void;
 
   // ── Init ──────────────────────────────────────────────────────────────────
@@ -192,6 +309,8 @@ interface FileState {
    */
   loadDirContent:   (path: string, opts?: { navigation?: boolean; background?: boolean }) => Promise<ListingResult>;
   navigateTo:       (path: string) => Promise<void>;
+  /** Go to the Home folder: the configured start path when set, else the user's home (see `homeFolder`). */
+  goHome:           () => Promise<void>;
   goBack:           () => void;
   goForward:        () => void;
 
@@ -220,17 +339,17 @@ interface FileState {
   convertFlac:       (path: string, overwrite?: boolean) => Promise<void>;
   convertFlacFolder: (path: string) => Promise<void>;
 
-  // Samba
+  // Samba. The changes resolve true when the server took them; else sambaError says why.
   loadShares:       () => Promise<void>;
   checkSambaSetup:  () => Promise<void>;
-  doSambaSetup:     () => Promise<void>;
-  doSambaUnpatch:   () => Promise<void>;
-  doSambaRebuild:   () => Promise<void>;
-  addShare:         () => Promise<void>;
-  removeShare:      () => Promise<void>;
-  takeOverShare:    (name: string) => Promise<void>;
-  editShare:        (name: string, patch: { comment?: string; readOnly?: boolean; guestOk?: boolean; browseable?: boolean }) => Promise<void>;
-  reloadSmbd:       () => Promise<void>;
+  doSambaSetup:     () => Promise<boolean>;
+  doSambaUnpatch:   () => Promise<boolean>;
+  doSambaRebuild:   () => Promise<boolean>;
+  addShare:         (share: NewShare) => Promise<boolean>;
+  removeShare:      (name: string) => Promise<boolean>;
+  takeOverShare:    (name: string) => Promise<boolean>;
+  editShare:        (name: string, patch: { comment?: string; readOnly?: boolean; guestOk?: boolean; browseable?: boolean }) => Promise<boolean>;
+  reloadSmbd:       () => Promise<boolean>;
 
   // Selection
   toggleSelect:    (path: string) => void;
@@ -241,8 +360,15 @@ interface FileState {
   setFilterQuery: (v: string) => void;
 
   // Setters
-  setAddressValue:      (v: string) => void;
   setNavError:          (v: string) => void;
+  /**
+   * Refuse a path typed in the address bar that does not start with "/": the server would list
+   * it from its working directory, and the breadcrumbs, built from "/", would then name other
+   * folders than the one on screen. A folder still being opened is dropped, as it would be by
+   * any newer path, so its answer does not move the page after this error. Only typed text is
+   * held to this: a saved start folder or bookmark that is relative keeps working as before.
+   */
+  refusePath:           (path: string) => void;
   setDrawerEntry:       (e: FileEntry | null) => void;
   setFileContent:       (v: string) => void;
   setSaveMsg:           (v: string) => void;
@@ -258,10 +384,6 @@ interface FileState {
   setChmodValue:        (v: string) => void;
   setInfoTarget:        (e: FileEntry | null) => void;
   setArchiveJob:        (job: FileState["archiveJob"]) => void;
-  setSambaOpen:         (v: boolean) => void;
-  setRemoveShareTarget: (s: SambaShare | null) => void;
-  setAddShareOpen:      (v: boolean) => void;
-  setNewShare:          (s: NewShare) => void;
   setSambaError:        (v: string) => void;
   setPendingPath:       (path: string | null) => void;
 }
@@ -365,12 +487,26 @@ function settleArchiveJobs(jobs: ReturnType<typeof useJobsStore.getState>["jobs"
 
 export const useFileStore = create<FileState>((set, get) => ({
   currentPath:  "/",
-  addressValue: "/",
   entries:      [],
   loadingDir:   false,
   navError:     "",
   navHistory:   { stack: [], idx: -1 },
   homePath:     "/",
+  homeLoaded:   false,
+  filesRoot:    "/",
+
+  loadHomePath: () => {
+    homeRequest ??= (async () => {
+      try {
+        const { data } = await api.api.files.home.get();
+        const { path, root } = (data as { path?: string; root?: string } | null) ?? {};
+        if (path) set({ homePath: path, homeLoaded: true, ...(root ? { filesRoot: root } : {}) });
+      } finally {
+        homeRequest = null;
+      }
+    })();
+    return homeRequest;
+  },
 
   drawerEntry:  null,
   fileContent:  "",
@@ -407,12 +543,10 @@ export const useFileStore = create<FileState>((set, get) => ({
   folderSizes:      {},
 
   shares:             [],
-  sambaOpen:          false,
-  removeShareTarget:  null,
-  addShareOpen:       false,
-  newShare:           { name: "", path: "/", comment: "", readOnly: false, guestOk: true },
+  sharesError:        "",
   reloadingSmbd:      false,
   sambaSetupPresent:  null,
+  sambaStatusFailed:  false,
   sambaBackend:       null,
   sambaError:         "",
 
@@ -453,10 +587,9 @@ export const useFileStore = create<FileState>((set, get) => ({
     const startedAt = listings.mark();
     const userMoved = () => !listings.current(startedAt);
 
-    api.api.files.home.get()
-      .then(async ({ data }) => {
-        const homePath = (data as { path: string })?.path ?? "/";
-        set({ homePath });
+    store.loadHomePath()
+      .then(async () => {
+        const { homePath } = get();
 
         await store.loadFileBrowserConfig();
         const asked = takeRequested();
@@ -470,6 +603,7 @@ export const useFileStore = create<FileState>((set, get) => ({
         const tryNavigate = async (path: string, label: string): Promise<boolean> => {
           const result = await get().loadDirContent(path, { navigation: true });
           if (result === "failed") {
+            set({ navError: "" });
             useToastStore.getState().push(`Configured ${label} "${path}" is inaccessible — returning to home`, "error");
           }
           return result !== "failed";
@@ -501,7 +635,10 @@ export const useFileStore = create<FileState>((set, get) => ({
   // ── Navigation ───────────────────────────────────────────────────────────
 
   loadDirContent: async (path, opts) => {
-    const trimmed = normalizePath(path.trim());
+    // Not trimmed again: what comes here is a folder's name (a listed one, or typed text the
+    // entry point has already trimmed once), and a name may end in a space, which "team /."
+    // resolves to, and which trimming here would turn into another folder.
+    const trimmed = normalizePath(path);
     if (!trimmed) return "failed";
     const navigation = opts?.navigation === true;
     const background = !navigation && opts?.background === true;
@@ -554,7 +691,7 @@ export const useFileStore = create<FileState>((set, get) => ({
         ? new Set([...get().selectedPaths].filter(p => listed.has(p)))
         : new Set<string>();
       set({
-        entries: data2, currentPath: trimmed, addressValue: trimmed,
+        entries: data2, currentPath: trimmed,
         selectedPaths,
         ...(samePath ? {} : { filterQuery: "" }),
       });
@@ -578,17 +715,30 @@ export const useFileStore = create<FileState>((set, get) => ({
     }
   },
 
-  navigateTo: async (path) => {
-    const trimmed = normalizePath(path.trim());
-    // Overtaken, it is not where the user is: kept out of the history and the last path.
-    if (await get().loadDirContent(trimmed, { navigation: true }) !== "shown") return;
-    set((state) => {
-      const { stack, idx } = state.navHistory;
-      if (stack[idx] === trimmed) return state;
-      const newStack = [...stack.slice(0, idx + 1), trimmed];
-      return { navHistory: { stack: newStack, idx: newStack.length - 1 } };
-    });
-    get().updateLastPath(trimmed);
+  navigateTo: async (path) => { await openFolder(path); },
+
+  goHome: async () => {
+    // Home takes the navigation before it waits for anything: the first load then leaves
+    // the folder to it, and a folder opened while it waits wins over it.
+    listings.navigate();
+    let mine = listings.mark();
+    // Before the settings have loaded the start path is not known yet. The first load's own
+    // request is waited on if it is still running.
+    if (!get().configLoaded) await get().loadFileBrowserConfig();
+    // Only blank is tested for: a saved path is a folder's exact name (the settings dialog
+    // trims what is typed), and one ending in a space must not open its unspaced sibling.
+    const startPath = get().fileBrowserConfig.startPath;
+    if (startPath.trim()) {
+      if (!listings.current(mine)) return;
+      // A start path that is gone, or no longer allowed, leaves Home at the home folder.
+      if (await openFolder(startPath) !== "failed") return;
+      set({ navError: "" });
+      useToastStore.getState().push(`Configured start path "${startPath}" is inaccessible — returning to home`, "error");
+      mine = listings.mark();
+    }
+    if (!get().homeLoaded) await get().loadHomePath().catch(() => {});
+    if (!listings.current(mine)) return;
+    return get().navigateTo(get().homePath);
   },
 
   goBack: () => {
@@ -610,74 +760,59 @@ export const useFileStore = create<FileState>((set, get) => ({
   },
 
   loadShares: async () => {
+    // Load all shares (our + external) for display in the file browser.
+    const fallback = "Could not read the shares";
     try {
-      // Load all shares (our + external) for display in the file browser.
-      const { data } = await (api.api.samba as unknown as { "all-shares": { get: () => Promise<{ data: unknown }> } })["all-shares"].get();
-      if (data) set({ shares: data as unknown as SambaShare[] });
-    } catch { /* ignore */ }
+      const { data, error } = await (api.api.samba as unknown as { "all-shares": { get: () => Promise<ShareAnswer> } })["all-shares"].get();
+      if (Array.isArray(data)) set({ shares: data as SambaShare[], sharesError: "" });
+      else set({ sharesError: (error?.value as { error?: string } | undefined)?.error ?? fallback });
+    } catch {
+      set({ sharesError: fallback });
+    }
   },
 
   checkSambaSetup: async () => {
     try {
-      const { data } = await (api.api.samba as unknown as { "setup-status": { get: () => Promise<{ data: unknown }> } })["setup-status"].get();
+      const { data } = await (api.api.samba as unknown as { "setup-status": { get: () => Promise<ShareAnswer> } })["setup-status"].get();
       const d = data as (Partial<ShareBackend> & { present?: boolean }) | null;
+      // No answer is not "not set up": what was last known is kept, and marked as doubtful.
+      if (!d || typeof d !== "object" || !("present" in d)) return set({ sambaStatusFailed: true });
       set({
-        sambaSetupPresent: d?.present ?? false,
-        sambaBackend: d
-          ? {
-              provider:     d.provider     ?? null,
-              providerName: d.providerName,
-              capabilities: d.capabilities,
-              ready:        d.ready        ?? d.present ?? false,
-              detail:       d.detail       ?? "",
-              fixable:      d.fixable      ?? false,
-            }
-          : null,
+        sambaStatusFailed: false,
+        sambaSetupPresent: d.present ?? false,
+        sambaBackend: {
+          provider:     d.provider     ?? null,
+          providerName: d.providerName,
+          capabilities: d.capabilities,
+          ready:        d.ready        ?? d.present ?? false,
+          detail:       d.detail       ?? "",
+          fixable:      d.fixable      ?? false,
+          installed:    d.installed    ?? false,
+          active:       d.active       ?? false,
+          enabled:      d.enabled      ?? null,
+        },
       });
-    } catch { /* ignore */ }
+    } catch {
+      set({ sambaStatusFailed: true });
+    }
   },
 
   doSambaSetup: async () => {
-    try {
-      const { data } = await (api.api.samba as unknown as { setup: { post: () => Promise<{ data: unknown }> } }).setup.post();
-      const d = data as { ok?: boolean; error?: string } | null;
-      if (d?.ok) {
-        set({ sambaSetupPresent: true, sambaError: "" });
-      } else {
-        set({ sambaError: d?.error ?? "Setup failed" });
-      }
-    } catch (e) {
-      set({ sambaError: e instanceof Error ? e.message : "Setup failed" });
-    }
+    const done = await sambaChange(set, () =>
+      (api.api.samba as unknown as { setup: { post: () => Promise<ShareAnswer> } }).setup.post(), "Setup failed");
+    if (done) set({ sambaSetupPresent: true });
+    return done;
   },
 
   doSambaUnpatch: async () => {
-    try {
-      const { data } = await (api.api.samba as unknown as { setup: { delete: () => Promise<{ data: unknown }> } }).setup.delete();
-      const d = data as { ok?: boolean; error?: string } | null;
-      if (d?.ok) {
-        set({ sambaSetupPresent: false, sambaError: "" });
-      } else {
-        set({ sambaError: d?.error ?? "Unpatch failed" });
-      }
-    } catch (e) {
-      set({ sambaError: e instanceof Error ? e.message : "Unpatch failed" });
-    }
+    const done = await sambaChange(set, () =>
+      (api.api.samba as unknown as { setup: { delete: () => Promise<ShareAnswer> } }).setup.delete(), "Unpatch failed");
+    if (done) set({ sambaSetupPresent: false });
+    return done;
   },
 
-  doSambaRebuild: async () => {
-    try {
-      const { data } = await (api.api.samba as unknown as { rebuild: { post: () => Promise<{ data: unknown }> } }).rebuild.post();
-      const d = data as { ok?: boolean; error?: string } | null;
-      if (!d?.ok) {
-        set({ sambaError: d?.error ?? "Rebuild failed" });
-      } else {
-        set({ sambaError: "" });
-      }
-    } catch (e) {
-      set({ sambaError: e instanceof Error ? e.message : "Rebuild failed" });
-    }
-  },
+  doSambaRebuild: () => sambaChange(set, () =>
+    (api.api.samba as unknown as { rebuild: { post: () => Promise<ShareAnswer> } }).rebuild.post(), "Rebuild failed"),
 
   // ── File ops ─────────────────────────────────────────────────────────────
 
@@ -957,38 +1092,59 @@ export const useFileStore = create<FileState>((set, get) => ({
 
   // ── File browser config ───────────────────────────────────────────────────
 
-  loadFileBrowserConfig: async () => {
-    try {
-      const { data } = await (api.api.files as unknown as { config: { get: () => Promise<{ data: unknown }> } }).config.get();
-      if (data) {
-        set({ fileBrowserConfig: data as FileBrowserConfig, configLoaded: true });
+  loadFileBrowserConfig: () => {
+    // Asked for again while a read is on its way (Home pressed during the first load), the
+    // same read is waited on rather than a second one sent.
+    configRequest ??= inTurn(async () => {
+      try {
+        const { data } = await configApi().get();
+        if (data) {
+          const read = data as FileBrowserConfig;
+          // Saves asked for since have yet to be sent: they stay on top of what was read.
+          confirmedConfig = read;
+          set({ fileBrowserConfig: withChanges(read, pendingChanges), configLoaded: true });
+          return true;
+        }
+      } catch { /* told by the answer */ } finally {
+        configRequest = null;
       }
-    } catch { /* ignore */ }
+      return false;
+    });
+    return configRequest;
   },
 
-  saveFileBrowserConfig: async (patch) => {
-    const prev = get().fileBrowserConfig;
-    set((s) => ({ fileBrowserConfig: { ...s.fileBrowserConfig, ...patch } }));
-    try {
-      await (api.api.files as unknown as { config: { patch: (b: Partial<FileBrowserConfig>) => Promise<{ data: unknown }> } }).config.patch(patch);
-    } catch {
-      set({ fileBrowserConfig: prev });
-      useToastStore.getState().push("Failed to save file browser settings", "error");
-    }
+  saveFileBrowserConfig: (patch) => commitConfigChange({
+    apply: (config) => ({ ...config, ...patch }),
+    send:  () => configApi().patch(patch),
+  }),
+
+  addBookmark: async (path, name) => {
+    if (get().fileBrowserConfig.bookmarks.some(b => b.path === path)) return null;
+    const added = { name: name?.trim() || bookmarkLabel(path), path };
+    return commitConfigChange({
+      apply: (config) => config.bookmarks.some(b => b.path === path)
+        ? config
+        : { ...config, bookmarks: [...config.bookmarks, added] },
+      send: () => configApi().bookmarks.post(added),
+    });
   },
 
-  toggleBookmark: async (path, name) => {
-    const { fileBrowserConfig, saveFileBrowserConfig } = get();
-    const exists = fileBrowserConfig.bookmarks.some(b => b.path === path);
-    let bookmarks: FileBrowserConfig["bookmarks"];
-    if (exists) {
-      bookmarks = fileBrowserConfig.bookmarks.filter(b => b.path !== path);
-    } else {
-      const segments = path.split("/").filter(Boolean);
-      const label = name ?? (segments[segments.length - 1] ?? path);
-      bookmarks = [...fileBrowserConfig.bookmarks, { name: label, path }];
-    }
-    await saveFileBrowserConfig({ bookmarks });
+  removeBookmark: async (path) => {
+    if (!get().fileBrowserConfig.bookmarks.some(b => b.path === path)) return null;
+    return commitConfigChange({
+      apply: (config) => ({ ...config, bookmarks: config.bookmarks.filter(b => b.path !== path) }),
+      send:  () => configApi().bookmarks.delete(undefined, { query: { path } }),
+    });
+  },
+
+  renameBookmark: async (path, name) => {
+    const trimmed = name.trim();
+    const current = get().fileBrowserConfig.bookmarks.find(b => b.path === path);
+    if (!trimmed || !current || current.name === trimmed) return null;
+    return commitConfigChange({
+      apply: (config) => ({ ...config, bookmarks: config.bookmarks.map(b => b.path === path ? { ...b, name: trimmed } : b) }),
+      send:  () => configApi().bookmarks.patch({ name: trimmed, path }),
+    });
   },
 
   updateLastPath: debounce((path: string) => {
@@ -1000,79 +1156,39 @@ export const useFileStore = create<FileState>((set, get) => ({
 
   // ── Samba ─────────────────────────────────────────────────────────────────
 
-  addShare: async () => {
-    const { newShare, currentPath, loadShares } = get();
-    if (!newShare.name.trim() || !newShare.path.trim()) return;
-    set({ sambaError: "" });
-    try {
-      const { data, error } = await api.api.samba.shares.post(newShare);
-      const errMsg = (error?.value as { error?: string })?.error
-        ?? (data as { error?: string } | null)?.error;
-      if (errMsg) { set({ sambaError: errMsg }); return; }
-      await loadShares();
-      set({ addShareOpen: false, newShare: { name: "", path: currentPath, comment: "", readOnly: false, guestOk: true } });
-    } catch (e) {
-      set({ sambaError: e instanceof Error ? e.message : "Failed to add share" });
-    }
+  addShare: async (share) => {
+    if (!share.name.trim() || !share.path.trim()) return false;
+    const done = await sambaChange(set, () => api.api.samba.shares.post(share), "Failed to add share");
+    if (done) await get().loadShares();
+    return done;
   },
 
-  removeShare: async () => {
-    const { removeShareTarget, loadShares } = get();
-    if (!removeShareTarget) return;
-    set({ sambaError: "" });
-    try {
-      const { data, error } = await api.api.samba.shares({ name: removeShareTarget.name }).delete();
-      const errMsg = (error?.value as { error?: string })?.error
-        ?? (data as { error?: string } | null)?.error;
-      if (errMsg) {
-        set({ sambaError: errMsg });
-      } else {
-        await loadShares();
-      }
-    } catch (e) {
-      set({ sambaError: e instanceof Error ? e.message : "Failed to remove share" });
-    } finally {
-      set({ removeShareTarget: null });
-    }
+  removeShare: async (name) => {
+    const done = await sambaChange(set, () => api.api.samba.shares({ name }).delete(), "Failed to remove share");
+    if (done) await get().loadShares();
+    return done;
   },
 
   takeOverShare: async (name) => {
-    set({ sambaError: "" });
-    try {
-      const sambaShares = api.api.samba.shares as unknown as {
-        "take-over": (params: { name: string }) => { post: () => Promise<{ data: unknown; error: { value: unknown } | null }> };
-      };
-      const { data, error } = await sambaShares["take-over"]({ name }).post();
-      const errMsg = (error?.value as { error?: string })?.error
-        ?? (data as { error?: string } | null)?.error;
-      if (errMsg) { set({ sambaError: errMsg }); return; }
-      await get().loadShares();
-    } catch (e) {
-      set({ sambaError: e instanceof Error ? e.message : "Failed to migrate share" });
-    }
+    const sambaShares = api.api.samba.shares as unknown as {
+      "take-over": (params: { name: string }) => { post: () => Promise<ShareAnswer> };
+    };
+    const done = await sambaChange(set, () => sambaShares["take-over"]({ name }).post(), "Failed to migrate share");
+    if (done) await get().loadShares();
+    return done;
   },
 
   editShare: async (name, patch) => {
-    set({ sambaError: "" });
-    try {
-      const { data, error } = await api.api.samba.shares({ name }).patch(patch);
-      const errMsg = (error?.value as { error?: string })?.error
-        ?? (data as { error?: string } | null)?.error;
-      if (errMsg) { set({ sambaError: errMsg }); return; }
-      await get().loadShares();
-    } catch (e) {
-      set({ sambaError: e instanceof Error ? e.message : "Failed to update share" });
-    }
+    const done = await sambaChange(set, () => api.api.samba.shares({ name }).patch(patch), "Failed to update share");
+    if (done) await get().loadShares();
+    return done;
   },
 
   reloadSmbd: async () => {
-    set({ reloadingSmbd: true, sambaError: "" });
-    try {
-      await api.api.samba.reload.post();
-    } catch (e) {
-      set({ sambaError: e instanceof Error ? e.message : "Reload failed" });
-    }
+    set({ reloadingSmbd: true });
+    const done = await sambaChange(set, () => api.api.samba.reload.post(), "Reload failed");
     set({ reloadingSmbd: false });
+    return done;
   },
 
   // ── Selection ─────────────────────────────────────────────────────────────
@@ -1129,8 +1245,16 @@ export const useFileStore = create<FileState>((set, get) => ({
 
   // ── Setters ───────────────────────────────────────────────────────────────
 
-  setAddressValue:      (addressValue) => set({ addressValue }),
   setNavError:          (navError)     => set({ navError }),
+  refusePath: (path) => {
+    wantedPath = null;
+    listings.navigate();
+    set({ navError: `Cannot open "${path}": a path starts with /` });
+    // The folder that was being opened is no longer wanted: "Loading…" stays only for a
+    // listing of the folder on screen.
+    if (!dirRequestsInFlight.has(get().currentPath)) set({ loadingDir: false });
+    catchUpOnScreen();
+  },
   setDrawerEntry:       (drawerEntry)  => set({ drawerEntry }),
   setFileContent:       (fileContent)  => set({ fileContent }),
   setSaveMsg:           (saveMsg)      => set({ saveMsg }),
@@ -1147,12 +1271,74 @@ export const useFileStore = create<FileState>((set, get) => ({
   setChmodValue:        (chmodValue)   => set({ chmodValue }),
   setInfoTarget:        (infoTarget)   => set({ infoTarget }),
   setArchiveJob:        (archiveJob)    => set({ archiveJob }),
-  setSambaOpen:         (sambaOpen)    => set({ sambaOpen }),
-  setRemoveShareTarget: (removeShareTarget) => set({ removeShareTarget }),
-  setAddShareOpen:      (addShareOpen) => set({ addShareOpen }),
-  setNewShare:          (newShare)     => set({ newShare }),
   setSambaError:        (sambaError)   => set({ sambaError }),
   setPendingPath:       (path)         => set({ pendingNavigatePath: path }),
 }));
 
 export type { FileState };
+
+/** Open `path`, keeping it in the history and as the last path once it is shown. */
+async function openFolder(path: string): Promise<ListingResult> {
+  // Not trimmed: a folder's own path (a breadcrumb, the history, a bookmark) is exact, and a
+  // name may end in a space. The address bar trims what was typed, before it gets here.
+  const trimmed = normalizePath(path);
+  const { loadDirContent, updateLastPath } = useFileStore.getState();
+  const outcome = await loadDirContent(trimmed, { navigation: true });
+  // Overtaken, it is not where the user is: kept out of the history and the last path.
+  if (outcome !== "shown") return outcome;
+  useFileStore.setState((state) => {
+    const { stack, idx } = state.navHistory;
+    if (stack[idx] === trimmed) return state;
+    const newStack = [...stack.slice(0, idx + 1), trimmed];
+    return { navHistory: { stack: newStack, idx: newStack.length - 1 } };
+  });
+  updateLastPath(trimmed);
+  return outcome;
+}
+
+/** Ask the browser to confirm before a reload or close drops saves not yet answered. */
+if (typeof window !== "undefined") {
+  window.addEventListener("beforeunload", (event) => {
+    if (pendingChanges.length > 0) event.preventDefault();
+  });
+}
+
+/** Show `change` at once, save it after the saves ahead of it, and give why it failed. */
+function commitConfigChange(change: ConfigChange): Promise<string | null> {
+  if (pendingChanges.length === 0) confirmedConfig = useFileStore.getState().fileBrowserConfig;
+  pendingChanges.push(change);
+  useFileStore.setState({ fileBrowserConfig: withChanges(confirmedConfig, pendingChanges) });
+  return inTurn(() => sendConfigChange(change));
+}
+
+/** Save the oldest pending change. Never rejects, so the queue behind it always runs. */
+async function sendConfigChange(change: ConfigChange): Promise<string | null> {
+  let failure: string | null = null;
+  const failed = (detail?: string): string =>
+    detail ? `Failed to save file browser settings: ${detail}` : "Failed to save file browser settings";
+  try {
+    // A refusal (a path outside the allowed root, say) comes back as `error`, not a throw.
+    const { data, error } = await change.send();
+    if (error) {
+      failure = failed((error.value as { error?: string } | null)?.error);
+    } else {
+      const stored = (data as { bookmarks?: Bookmark[] } | null)?.bookmarks;
+      confirmedConfig = { ...change.apply(confirmedConfig), ...(stored ? { bookmarks: stored } : {}) };
+    }
+  } catch {
+    failure = failed();
+  }
+  pendingChanges.shift();
+  useFileStore.setState({ fileBrowserConfig: withChanges(confirmedConfig, pendingChanges) });
+  if (failure !== null) {
+    useToastStore.getState().push(failure, "error");
+    // The server may have written part of it, or all of it with the answer lost: what is
+    // stored is read again, after the saves still waiting.
+    void useFileStore.getState().loadFileBrowserConfig().then((read) => {
+      if (read) return;
+      useToastStore.getState().push(
+        "The file browser settings could not be read back: what is shown may differ from what is saved. Reload the page to check.", "error");
+    });
+  }
+  return failure;
+}

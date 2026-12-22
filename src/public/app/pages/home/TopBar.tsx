@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from "react";
-import { Menu, X, LayoutGrid, FolderOpen, Activity, Network, RotateCcw, PowerOff, ShoppingBag, HardDrive, Archive, UserRound, LogOut, ChevronDown, SquareTerminal, Settings2 } from "lucide-react";
+import { Menu, X, LayoutGrid, FolderOpen, Activity, Network, RotateCcw, PowerOff, ShoppingBag, HardDrive, Archive, UserRound, LogOut, ChevronDown, SquareTerminal, Settings2, Music } from "lucide-react";
 import { DoctorDialog }   from "../../components/DoctorDialog";
 import { DiskCleanupDialog } from "../../components/DiskCleanupDialog";
 import { VersionDialog }  from "../../components/VersionDialog";
@@ -16,6 +16,8 @@ import type { PowerAction } from "../../lib/power-flow";
 import { UpdatesMenu } from "./UpdatesMenu";
 import { JobsMenu } from "./JobsMenu";
 import { AnpanLogo } from "../../components/AnpanLogo";
+import { ThemeMenu } from "../../components/ThemeMenu";
+import { useMusicStore } from "../../stores/musicStore";
 
 interface NavItem {
   icon: React.ReactNode;
@@ -30,9 +32,10 @@ interface NavItem {
 
 const MENU_ITEMS: NavItem[] = [
   { icon: <LayoutGrid   size={14} />, label: "Home",       path: "/",       section: "Navigation" },
-  { icon: <FolderOpen   size={14} />, label: "Files",      path: "/files",  section: "Navigation", newTab: true },
+  { icon: <FolderOpen   size={14} />, label: "Files",      path: "/files",  section: "Navigation" },
   { icon: <ShoppingBag  size={14} />, label: "App Store",  path: "/store",  section: "Navigation" },
   { icon: <Archive      size={14} />, label: "Backups",    path: "/backups", section: "Navigation" },
+  { icon: <Music        size={14} />, label: "Music Player", path: "/music", section: "Navigation" },
   { icon: <SquareTerminal size={14} />, label: "Terminal", path: "/terminal", section: "Tools", newTab: true, feature: "terminal" },
   { icon: <Activity     size={14} />, label: "Doctor",     path: "/doctor", section: "Tools"      },
   { icon: <Network      size={14} />, label: "Port Scan",  path: "/ports",  section: "Tools"      },
@@ -46,7 +49,8 @@ const MENU_ITEMS: NavItem[] = [
  * links that open in a new tab), exposes system power actions when allowed, and controls
  * the tool dialogs (Doctor, Disk Cleanup, Ports, Version). Account actions (Docker Hub,
  * password, passkey, API keys) live on the Account page. The user button at the right end
- * of the bar opens a short menu: Account, Server settings, and Sign out.
+ * of the bar opens a short menu: Account, Server settings, and Sign out. The theme button
+ * sits left of the version.
  *
  * @param version - Application version string shown next to the branding
  * @param onNavigate - Callback invoked with a path when a navigation item, the branding or the user button is activated
@@ -128,6 +132,12 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
       setCleanupOpen(true);
     } else if (path === "/ports") {
       setPortsOpen(true);
+    } else if (path === "/music") {
+      // Not a page: the player opens over this one, which stays where it is. The menu item
+      // is removed with the menu, so the Menu button, which stays, takes focus first and is
+      // where it returns when the player is put away (as askPower does).
+      btnRef.current?.focus();
+      useMusicStore.getState().openPanel();
     } else {
       onNavigate(path);
     }
@@ -158,11 +168,12 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
         aria-label="Go to dashboard"
       >
         <AnpanLogo size={24} />
-        <span className="font-bold text-amber-400 tracking-wide">anpan-os</span>
+        {/* The logo alone on narrow screens, or the right end of the bar is cut off. */}
+        <span className="font-bold text-amber-400 tracking-wide hidden min-[480px]:inline">anpan-os</span>
       </button>
 
       {/* Separator */}
-      <div className="mx-2 sm:mx-3 h-5 w-px bg-gray-800 shrink-0" />
+      <div className="mx-1 min-[400px]:mx-2 sm:mx-3 h-5 w-px bg-gray-800 shrink-0" />
 
       {/* Menu button */}
       <button
@@ -187,10 +198,13 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
       {/* Server jobs (install, deploy, update, migrate) — shown on every page that has jobs */}
       <JobsMenu />
 
+      {/* Theme: System, Light or Dark. It starts the group at the right end of the bar. */}
+      <ThemeMenu className="ml-auto" onOpen={() => { setOpen(false); setUserMenuOpen(false); }} />
+
       {/* Version badge — far right, before the user button */}
       <button
         onClick={() => setVersionOpen(true)}
-        className="ml-auto text-xs text-gray-500 font-mono hover:text-gray-300 px-1.5 sm:px-2 py-1 rounded-lg hover:bg-gray-800 transition-colors shrink-0"
+        className="text-xs text-gray-500 font-mono hover:text-gray-300 px-1.5 sm:px-2 py-1 rounded-lg hover:bg-gray-800 transition-colors shrink-0"
         aria-label={`Show version and update info — anpan-os ${version}${shortOs ? ` on ${platformLabel}` : ""}`}
         title={[platformLabel, `v${version}`].filter(Boolean).join(" · ")}
       >
@@ -215,7 +229,8 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
         }`}
       >
         <Avatar url={avatarUrl} username={username} size={24} alt="" />
-        {username && <span className="hidden sm:inline text-xs max-w-32 truncate">{username}</span>}
+        {/* From md: at sm the labels of Menu and Jobs appear, and there is no room for both. */}
+        {username && <span className="hidden md:inline text-xs max-w-32 truncate">{username}</span>}
         <ChevronDown size={12} aria-hidden="true" className={`transition-transform ${userMenuOpen ? "rotate-180" : ""}`} />
       </button>
 
