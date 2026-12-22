@@ -21,7 +21,7 @@ import { HOST_LINKS_BODY } from "./routeDocker";
 import { checkHostLinks } from "../lib/host-links";
 import { isWithinAny } from "../lib/path-guard";
 import { EnvFileError, listEnvFiles, readEnvFile } from "../lib/env-files";
-import { saveEnvFileKeepingOld } from "../lib/file-worker/as-owner";
+import { writeEnvFileAsOwner } from "../lib/file-worker/as-owner";
 import { DEFAULT_ENV_FILE } from "../constants/env-file";
 import { MAX_ENV_FILES } from "../lib/stack-ops";
 
@@ -73,7 +73,7 @@ async function readStackEnvFile(set: { status?: number | string }, stack: string
  * Write the env file `file` of `stack`, for the write routes, outside any job.
  *
  * Exclusive with every job on the stack from start to end (see JobManager.holdFiles). A
- * check only before the write would leave a redeploy free to start meanwhile, snapshot the
+ * check only before the write would leave a redeploy free to start meanwhile, back up the
  * old content and, refused, put it back over this acknowledged write; or this write could
  * land after a deploy's config check, so that Compose starts on contents nobody checked.
  */
@@ -96,7 +96,8 @@ async function writeStackEnvFile(
     return { error: `"${held.busyWith.title}" is still running for this stack`, job: held.busyWith };
   }
   try {
-    await saveEnvFileKeepingOld(dir, file, content);
+    // Checked by reading it back, and undone from its backup if it fails part way.
+    await writeEnvFileAsOwner(dir, file, content);
     return { ok: true };
   } catch (err) {
     if (err instanceof EnvFileError) return envFileRefusal(set, err);

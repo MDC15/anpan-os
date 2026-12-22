@@ -32,8 +32,8 @@ import { PROJECT_NAME_RE } from "../constants/stack";
 import { invalidateOriginCache } from "../plugins/routeDocker";
 import { buildComposeSourceReport, adoptComposeFile, findOrphanServices } from "./compose-source";
 import { updateChecker } from "./update-checker";
-import { EnvFileError, readEnvFile } from "./env-files";
-import { removeEnvFileAsOwner, writeEnvFileAsOwner } from "./file-worker/as-owner";
+import { EnvFileError, envBackupName, readEnvFile } from "./env-files";
+import { discardEnvBackupAsOwner, recoverEnvFileAsOwner, writeEnvFileAsOwner } from "./file-worker/as-owner";
 import { DEFAULT_ENV_FILE, isEnvFileName } from "../constants/env-file";
 
 /** Stack metadata a deploy may set: what the home tile and its links show. */
@@ -126,20 +126,37 @@ function asJobError(err: unknown): never {
 /**
  * Write the env file `name` for a deploy, recorded in `wrote` before it is tried.
  *
- * A write that fails may still have changed the file: a worker killed for overrunning its
- * time, say, never gets to put the old content back itself. So the file stays in `wrote`,
- * and the deploy's rollback puts back what it held before (through the same checks as any
- * write). Only a refusal is taken out again: an EnvFileError (a link, not a regular file,
- * another hard link, no permission) is decided before a byte is written, and a rollback
- * must not then touch what the deploy never changed.
+ * With `keepBackup` (a redeploy, which may have to roll back), the write leaves its backup of
+ * what the file held beside it, and the deploy's rollback puts that back (see
+ * restoreFiles), or drops it once the deploy has passed its checks (see discardBackups).
+ * A write that fails has already been undone from that backup where it could be, and stays
+ * in `wrote` all the same, so the rollback tries again where it could not. Only a refusal is
+ * taken out again: an EnvFileError (a link, not a regular file, another hard link, no
+ * permission) is decided before a byte is written, and a rollback must not then touch what
+ * the deploy never changed.
  */
-async function writeForDeploy(dir: string, name: string, content: string, wrote: string[]): Promise<void> {
+async function writeForDeploy(dir: string, name: string, content: string, wrote: string[], keepBackup: boolean): Promise<void> {
   wrote.push(name);
   try {
-    await writeEnvFileAsOwner(dir, name, content);
+    await writeEnvFileAsOwner(dir, name, content, { keepBackup });
   } catch (err) {
     if (err instanceof EnvFileError) wrote.splice(wrote.lastIndexOf(name), 1);
     asJobError(err);
+  }
+}
+
+/**
+ * Drop the backups a redeploy's writes kept, once it has passed its checks and keeps its new
+ * files. One left behind would be taken for an unfinished write and put back before the
+ * next change to that file, so a failure is logged for the person to remove it.
+ */
+async function discardBackups(ctx: JobContext, dir: string, wrote: readonly string[]): Promise<void> {
+  for (const name of wrote) {
+    try {
+      await discardEnvBackupAsOwner(dir, name);
+    } catch (err) {
+      ctx.log(`Could not remove ${envBackupName(name)}, the backup of ${name} before this deploy; remove it by hand: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 }
 
@@ -396,8 +413,9 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
   const previous = mode === "redeploy"
     ? { compose: await readIfExists(composePath), env: await readIfExists(envPath) }
     : null;
-  // The extra env files as they are, to put back if the new ones are refused. Read before
-  // anything is written, so a name that is a link is refused with nothing to undo.
+  // The extra env files as they are, to leave alone those the deploy does not change. Read
+  // before anything is written, so a name that is a link is refused with nothing to undo.
+  // Only compared here: a rollback puts files back from the backups their writes keep.
   const extras = Object.entries(req.envFiles ?? {});
   const previousExtras = new Map<string, string | null>();
   if (mode === "redeploy") {
@@ -430,14 +448,14 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
       // it, when its content changed. Unchanged, it is left alone: a .env that is a link
       // keeps working as before, since only a write is refused through one.
       if ((env || (previous && previous.env !== null)) && env !== previous?.env) {
-        await writeForDeploy(dir, DEFAULT_ENV_FILE, env, wrote);
+        await writeForDeploy(dir, DEFAULT_ENV_FILE, env, wrote, previous !== null);
       }
       if (added.length > 0) ctx.log(`Added to .env: ${added.join(", ")}`);
       // Before the check: Compose reads every env_file: while resolving the configuration,
       // and refuses a missing one that is required.
       for (const [name, content] of extras) {
         if (previousExtras.get(name) === content) continue;
-        await writeForDeploy(dir, name, content, wrote);
+        await writeForDeploy(dir, name, content, wrote, previous !== null);
         ctx.log(`Wrote ${name}`);
       }
 
@@ -450,13 +468,10 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
 
       releasePaths = await holdBindPaths(req.name, mode, resolved);
     } catch (err) {
-      if (previous) {
-        const envBefore = new Map(previousExtras);
-        if (wrote.includes(DEFAULT_ENV_FILE)) envBefore.set(DEFAULT_ENV_FILE, previous.env);
-        await restoreFiles(ctx, dir, previous.compose, wrote, envBefore);
-      }
+      if (previous) await restoreFiles(ctx, dir, previous.compose, wrote);
       throw err;
     }
+    if (previous) await discardBackups(ctx, dir, wrote);
 
     await prepareDataFolders(ctx, resolved, ownerFor(env), done.dataDirs);
 
@@ -481,21 +496,20 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
 
 /**
  * Put a redeploy's files back as they were before it wrote them: `compose` (null: there was
- * none to put back), and the env files in `wrote`, each to its content in `before` (null:
- * the deploy created it).
+ * none to put back), and the env files in `wrote`, each from the backup its write kept
+ * beside it (see recoverEnvFile): the old content put back in place, or a file the deploy
+ * created removed. That is done as the folder's owner, so no old content passes through
+ * this process, and it is safe to repeat for a file whose failed write was undone already.
  *
  * Every file is attempted whatever happened to the others, as one that cannot be put back
- * must not leave the rest as the refused deploy wrote them. Files the deploy created go
- * first: removing them cannot leave a half-restored file, and once gone Compose no longer
- * reads them. The failures are logged together at the end; the deploy's own error is what
- * the job fails with.
+ * must not leave the rest as the refused deploy wrote them. The failures are logged together
+ * at the end; the deploy's own error is what the job fails with.
  */
 async function restoreFiles(
   ctx: JobContext,
   dir: string,
   compose: string | null,
   wrote: string[],
-  before: ReadonlyMap<string, string | null>,
 ): Promise<void> {
   const failures: string[] = [];
   const attempt = async (what: string, fn: () => Promise<unknown>) => {
@@ -505,12 +519,9 @@ async function restoreFiles(
       failures.push(`${what}: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
-  const created = wrote.filter(name => (before.get(name) ?? null) === null);
-  const replaced = wrote.filter(name => (before.get(name) ?? null) !== null);
 
-  for (const name of created) await attempt(name, () => removeEnvFileAsOwner(dir, name));
+  for (const name of wrote) await attempt(name, () => recoverEnvFileAsOwner(dir, name));
   if (compose !== null) await attempt(COMPOSE_FILE, () => Bun.write(join(dir, COMPOSE_FILE), compose));
-  for (const name of replaced) await attempt(name, () => writeEnvFileAsOwner(dir, name, before.get(name)!));
 
   if (failures.length > 0) {
     ctx.log(`Could not put back every file as it was; check these by hand:`);

@@ -362,6 +362,8 @@ describe("redeploy", () => {
     expect((await stat(join(stackDir(name), "oidc.env"))).mode & 0o777).toBe(0o640);
     // .env was not sent, so it is as it was.
     expect(await Bun.file(join(stackDir(name), ".env")).text()).toStartWith("OLD=1\n");
+    // The backups the writes kept for a rollback are dropped once the deploy passed its checks.
+    expect((await readdir(stackDir(name))).filter(f => f.endsWith(".anpan-backup"))).toEqual([]);
   });
 
   test("when Compose rejects the file, other env files are put back, and new ones removed", async () => {
@@ -374,6 +376,8 @@ describe("redeploy", () => {
     expect(await exists(join(stackDir(name), "gopeed.env"))).toBe(false);
     expect(await Bun.file(join(stackDir(name), ".env")).text()).toBe("OLD=1\n");
     expect(log.some(l => l.startsWith("Restored the previous compose and env files"))).toBe(true);
+    // Put back from the backups beside each file, which are then gone.
+    expect((await readdir(stackDir(name))).sort()).toEqual([".env", "docker-compose.yml", "oidc.env"]);
   });
 
   test("a file that cannot be put back does not stop the others being restored", async () => {

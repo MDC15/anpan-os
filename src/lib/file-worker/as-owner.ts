@@ -18,7 +18,9 @@ import { constants, type Stats } from "node:fs";
 import { lstat, open, realpath, stat, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { compressToZip, extractArchive, workspaceOptions, type ArchiveLimits, type ArchiveReporter } from "../archives";
-import { EnvFileError, readEnvFile, removeEnvFile, writeEnvFile, assertEnvFileName } from "../env-files";
+import {
+  EnvFileError, assertEnvFileName, envBackupName, readEnvFileBytes, recoverEnvFile, writeEnvFile, type EnvWriteOptions,
+} from "../env-files";
 import { JobError } from "../jobs";
 import { KeyedLock } from "../keyed-lock";
 import { SYSTEM_PATH } from "../platform";
@@ -184,86 +186,127 @@ export function compressAsOwner(
     dest => compressToZip(ctx, sources, dest, limits, root));
 }
 
+/** The env file operations, as a worker is asked to do them. */
+type EnvRequest = Extract<WorkerRequest, { op: "write-env" | "recover-env" }>;
+
 /**
- * Run an env file operation in the stack folder `dir`: in a worker as the folder's owner,
- * or in this process, through the held folder, for a folder of root's.
+ * How env file requests reach a worker. Changed only by tests, to stand in for a worker
+ * that says it did what it did not.
  */
-async function envAsOwner(
-  dir: string, name: string, request: WorkerRequest, here: (dir: string) => Promise<void>,
-): Promise<void> {
+export const envWorker = { run: runInWorker };
+
+/** One env file, its folder held and its lock taken, for the operations on it. */
+interface LockedEnvFile {
+  name: string;
+  /** The stack folder as given, for requests to a worker. */
+  dir: string;
+  /** The folder held (see HeldFolder), for this process's own reads. */
+  heldPath: string;
+  /** Do `request` as the folder's owner: in a worker, or here for a folder of root's. */
+  run(request: EnvRequest): Promise<void>;
+}
+
+/** Do `request` in this process, in the folder reached as `dir`. */
+async function envHere(request: EnvRequest, dir: string): Promise<void> {
+  if (request.op === "write-env") await writeEnvFile(dir, request.name, request.content, { keepBackup: request.keepBackup });
+  else await recoverEnvFile(dir, request.name, { discard: request.discard });
+}
+
+/**
+ * Run `body` on the env file `name` in the stack folder `dir`, holding the file's lock
+ * throughout: every write and recovery of one sequence happens in one hold, so no other
+ * change to the file comes between them. KeyedLock is not reentrant; `body` uses only what
+ * it is given, never the public functions below.
+ */
+async function withEnvFile<T>(dir: string, name: string, body: (file: LockedEnvFile) => Promise<T>): Promise<T> {
+  // Refused here too, so a bad name never costs a worker.
+  assertEnvFileName(name);
   const held = await holdFolder(dir);
   try {
     // One change to a file at a time, from the open to the last byte, worker included (it
     // has exited, or been killed, when runInWorker returns). A save writes in place, so two
     // at once could leave the end of one behind the other, or a run of NULs. Keyed by the
     // folder held rather than its spelling, so two names for one folder share the lock.
-    await envFileLock.run(`${held.stat.dev}:${held.stat.ino}/${name}`, async () => {
+    return await envFileLock.run(`${held.stat.dev}:${held.stat.ino}/${name}`, async () => {
       const who = await workerIdentityFor(held.stat);
-      if (who) {
-        await held.close();
-        await runInWorker(who, request, { timeoutMs: ENV_WRITE_TIMEOUT_MS });
-        return;
-      }
-      await here(held.path);
+      return body({
+        name, dir, heldPath: held.path,
+        run: async request => {
+          if (who) await envWorker.run(who, request, { timeoutMs: ENV_WRITE_TIMEOUT_MS });
+          else await envHere(request, held.path);
+        },
+      });
     });
   } finally {
     await held.close();
   }
 }
 
-/** {@link writeEnvFile}, done as the stack folder's owner. */
-export async function writeEnvFileAsOwner(dir: string, name: string, content: string): Promise<void> {
-  // Refused here too, so a bad name never costs a worker.
-  assertEnvFileName(name);
-  return envAsOwner(dir, name, { op: "write-env", dir, name, content }, held => writeEnvFile(held, name, content));
-}
-
-/** {@link removeEnvFile}, done as the stack folder's owner. */
-export async function removeEnvFileAsOwner(dir: string, name: string): Promise<void> {
-  assertEnvFileName(name);
-  return envAsOwner(dir, name, { op: "remove-env", dir, name }, held => removeEnvFile(held, name));
-}
-
-/** The operations {@link saveEnvFileKeepingOld} performs; replaced in tests. */
-interface SaveOps {
-  /** The save itself. */
-  write?: (dir: string, name: string, content: string) => Promise<void>;
-  /** Putting the old state back: its content, or null for the file not having existed. */
-  restore?: (dir: string, name: string, before: string | null) => Promise<void>;
+/**
+ * Write `content` to the env file, check it is there, and undo the write if anything went
+ * wrong but a refusal. Called with the file's lock held.
+ *
+ * The check is this process's own read (readEnvFileBytes, as the env file routes read),
+ * compared byte for byte: a worker runs as a user who may tamper with it, so its "done" is
+ * not taken as proof. It shows the bytes were there when read, not that they stay: the
+ * folder's owner can change their file at any time after.
+ *
+ * A refusal (an EnvFileError) is decided before a byte is written and passed on as it is.
+ * Any other failure may have left the file partly written (a worker killed for overrunning
+ * its time cannot undo itself), so the file is recovered from the backup the write keeps
+ * beside it (see recoverEnvFile). That happens in the folder, as its owner: none of the old
+ * content passes through this process.
+ */
+async function writeChecked(file: LockedEnvFile, content: string, keepBackup: boolean): Promise<void> {
+  const { name } = file;
+  let failure: unknown;
+  try {
+    await file.run({ op: "write-env", dir: file.dir, name, content, keepBackup });
+    const now = await readEnvFileBytes(file.heldPath, name).catch((err: unknown) => {
+      throw new Error(`${name} could not be read back after it was written: ${err instanceof Error ? err.message : String(err)}`);
+    });
+    if (now === null || !now.equals(Buffer.from(content, "utf8"))) {
+      throw new Error(`${name} did not hold what was written to it when read back, so it was not saved`);
+    }
+    return;
+  } catch (err) {
+    if (err instanceof EnvFileError) throw err;
+    failure = err;
+  }
+  try {
+    await file.run({ op: "recover-env", dir: file.dir, name, discard: false });
+  } catch (again) {
+    const reason = failure instanceof Error ? failure.message : String(failure);
+    throw new Error(
+      `${reason}. ${name} may be left partly written, and putting back what it held failed too `
+      + `(${again instanceof Error ? again.message : String(again)}); it is put back from ${envBackupName(name)} `
+      + `before the next change to ${name}.`,
+      // The write's own failure leads the message; the recovery's is the cause.
+      { cause: again },
+    );
+  }
+  throw failure;
 }
 
 /**
- * Write the env file `name` for a save outside any deploy, and put back what it held if the
- * write fails in a way that may have changed it.
- *
- * A write is in place, so one that fails part way (a worker killed for overrunning its time
- * cannot put the old content back itself) leaves the new content over the start of the old.
- * A deploy takes a snapshot first and rolls back from it; this does the same for a plain save.
- * A refusal (an EnvFileError) is decided before a byte is written, and is passed on as it is,
- * with nothing put back. If the old content cannot be put back either, the error says so.
+ * {@link writeEnvFile}, done as the stack folder's owner, checked by reading it back, and
+ * undone if it fails part way (see writeChecked). With `keepBackup`, the backup of what the
+ * file held stays after a successful write, for a deploy to roll back to with
+ * {@link recoverEnvFileAsOwner} or drop with {@link discardEnvBackupAsOwner}.
  */
-export async function saveEnvFileKeepingOld(
-  dir: string, name: string, content: string, ops: SaveOps = {},
-): Promise<void> {
-  const write = ops.write ?? writeEnvFileAsOwner;
-  const restore = ops.restore ?? ((d, n, before) => before === null ? removeEnvFileAsOwner(d, n) : writeEnvFileAsOwner(d, n, before));
-  // Read by the server itself, as the env file routes read it (see readEnvFile), and before
-  // the write. A refusal here is the same one the write would have given.
-  const before = await readEnvFile(dir, name);
-  try {
-    await write(dir, name, content);
-  } catch (err) {
-    if (err instanceof EnvFileError) throw err;
-    const reason = err instanceof Error ? err.message : String(err);
-    let putBack = true;
-    try {
-      await restore(dir, name, before);
-    } catch {
-      putBack = false;
-    }
-    throw new Error(
-      putBack ? reason : `${reason}. ${name} could not be put back as it was and may be left partly written: check it.`,
-      { cause: err },
-    );
-  }
+export function writeEnvFileAsOwner(dir: string, name: string, content: string, options: EnvWriteOptions = {}): Promise<void> {
+  return withEnvFile(dir, name, file => writeChecked(file, content, options.keepBackup ?? false));
+}
+
+/**
+ * Put the env file back as it was before the write that kept a backup of it, if one did:
+ * {@link recoverEnvFile}, done as the stack folder's owner. A deploy's rollback.
+ */
+export function recoverEnvFileAsOwner(dir: string, name: string): Promise<void> {
+  return withEnvFile(dir, name, file => file.run({ op: "recover-env", dir, name, discard: false }));
+}
+
+/** Drop the backup a deploy's write kept, once the deploy has succeeded. */
+export function discardEnvBackupAsOwner(dir: string, name: string): Promise<void> {
+  return withEnvFile(dir, name, file => file.run({ op: "recover-env", dir, name, discard: true }));
 }

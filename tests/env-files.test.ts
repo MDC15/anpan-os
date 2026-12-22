@@ -12,7 +12,7 @@ import { chown, link, lstat, mkdir, open, readdir, rm, stat, symlink, chmod, typ
 import { createApp } from "../src/app";
 import { TEST_JWT, loginAs } from "./helpers";
 import { DEFAULT_ENV_FILE, envFileRefs, isEnvFileName, sortEnvFiles } from "../src/constants/env-file";
-import { EnvFileError, listEnvFiles, readEnvFile, writeEnvFile } from "../src/lib/env-files";
+import { EnvFileError, envBackupName, listEnvFiles, readEnvFile, recoverEnvFile, writeEnvFile } from "../src/lib/env-files";
 import { writeEnvFileAsOwner } from "../src/lib/file-worker/as-owner";
 import { stackDir } from "../src/lib/stack-ops";
 import { config } from "../src/config";
@@ -222,6 +222,7 @@ describe("writing", () => {
       spy.mockRestore();
     }
     expect(await Bun.file(path).text()).toBe("OLD=1\n");
+    expect(await readdir(dir)).toEqual(["half.env"]);
   });
 
   test("saves of one file at once are taken one at a time, so it ends as one whole value", async () => {
@@ -286,6 +287,105 @@ describe("writing", () => {
       chownSpy.mockRestore();
     }
     expect(await Bun.file(join(dir, "mine.env")).text()).toBe("NEW=1\n");
+  });
+});
+
+describe("the backup a write keeps beside the file", () => {
+  const backupOf = (name: string) => join(dir, envBackupName(name));
+
+  test("is hidden, never taken for an env file, and gone once the write is done", async () => {
+    expect(envBackupName(".env")).toBe("..env.anpan-backup");
+    expect(isEnvFileName(envBackupName("gopeed.env"))).toBe(false);
+    await writeEnvFile(dir, "gopeed.env", "A=1\n", { keepBackup: true });
+    expect((await listEnvFiles(dir))?.files).toEqual(["gopeed.env"]);
+    expect(await modeOf(backupOf("gopeed.env"))).toBe(0o600);
+    expect(await recoverEnvFile(dir, "gopeed.env", { discard: true })).toBe("discarded");
+    expect(await readdir(dir)).toEqual(["gopeed.env"]);
+  });
+
+  test("a write that could not put the old content back itself leaves the backup, and recovery uses it", async () => {
+    const path = join(dir, "half.env");
+    await Bun.write(path, "OLD=1\n");
+    // The write lands, then fails, and so does its own attempt to undo itself.
+    const realTruncate = fileHandleProto.truncate;
+    let calls = 0;
+    const spy = spyOn(fileHandleProto, "truncate").mockImplementation(async function (this: FileHandle, len?: number) {
+      if (calls++ < 2) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+      return realTruncate.call(this, len);
+    });
+    try {
+      await expect(writeEnvFile(dir, "half.env", "NEW=a longer value\n")).rejects.toThrow("EIO");
+      expect(await Bun.file(path).text()).not.toBe("OLD=1\n");
+      expect(await recoverEnvFile(dir, "half.env")).toBe("restored");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await Bun.file(path).text()).toBe("OLD=1\n");
+    expect(await readdir(dir)).toEqual(["half.env"]);
+    expect(await recoverEnvFile(dir, "half.env")).toBe("none");
+  });
+
+  test("one left by a write that was never acknowledged is put back before the next write", async () => {
+    const path = join(dir, "stale.env");
+    await Bun.write(path, "OLD=1\n");
+    await writeEnvFile(dir, "stale.env", "HALF", { keepBackup: true });
+    await writeEnvFile(dir, "stale.env", "NEXT=1\n", { keepBackup: true });
+    expect(await Bun.file(path).text()).toBe("NEXT=1\n");
+    // Its backup was made from the content put back, not from the unacknowledged write.
+    await recoverEnvFile(dir, "stale.env");
+    expect(await Bun.file(path).text()).toBe("OLD=1\n");
+  });
+
+  test("one recording that there was no file removes the file", async () => {
+    await writeEnvFile(dir, "made.env", "NEW=1\n", { keepBackup: true });
+    expect(await recoverEnvFile(dir, "made.env")).toBe("removed");
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  test("one cut short while it was made is dropped, and the file left alone: it was not touched yet", async () => {
+    const path = join(dir, "cut.env");
+    await Bun.write(path, "CURRENT=1\n");
+    await Bun.write(backupOf("cut.env"), "anpan-env-backup/1 present 40\nOLD=");
+    expect(await recoverEnvFile(dir, "cut.env")).toBe("discarded");
+    expect(await Bun.file(path).text()).toBe("CURRENT=1\n");
+    expect(await readdir(dir)).toEqual(["cut.env"]);
+  });
+
+  test("anything at its name that a write did not make is refused, never followed, and nothing written", async () => {
+    const path = join(dir, "x.env");
+    await Bun.write(path, "CURRENT=1\n");
+    await Bun.write(outside, "anpan-env-backup/1 present 7\nPWNED=1");
+    // A link to a file elsewhere: not followed, so its content never reaches the env file.
+    await symlink(outside, backupOf("x.env"));
+    await expect(recoverEnvFile(dir, "x.env")).rejects.toThrow(/not a backup anpan-os made/);
+    await expect(writeEnvFile(dir, "x.env", "NEW=1\n")).rejects.toBeInstanceOf(EnvFileError);
+    // A second hard link to it: refused too.
+    await rm(backupOf("x.env"));
+    await link(outside, backupOf("x.env"));
+    await expect(recoverEnvFile(dir, "x.env")).rejects.toThrow(/not a backup anpan-os made/);
+    // A folder.
+    await rm(backupOf("x.env"));
+    await mkdir(backupOf("x.env"));
+    await expect(recoverEnvFile(dir, "x.env")).rejects.toThrow(/not a backup anpan-os made/);
+    expect(await Bun.file(path).text()).toBe("CURRENT=1\n");
+    expect(await Bun.file(outside).text()).toBe("anpan-env-backup/1 present 7\nPWNED=1");
+  });
+
+  test("a backup someone else's (another uid) is refused", async () => {
+    const path = join(dir, "y.env");
+    await Bun.write(path, "CURRENT=1\n");
+    await writeEnvFile(dir, "y.env", "NEW=1\n", { keepBackup: true });
+    const real = fileHandleProto.stat as (this: FileHandle) => Promise<Stats>;
+    const spy = spyOn(fileHandleProto, "stat").mockImplementation(async function (this: FileHandle) {
+      const s = await real.call(this);
+      return Object.assign(s, { uid: s.uid + 1 });
+    } as FileHandle["stat"]);
+    try {
+      await expect(recoverEnvFile(dir, "y.env")).rejects.toThrow(/not a backup anpan-os made/);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await Bun.file(path).text()).toBe("NEW=1\n");
   });
 });
 
@@ -371,6 +471,42 @@ describe("routes", () => {
     }
   });
 
+  test("a PUT that fails part way never undoes a PUT that succeeded while it waited", async () => {
+    const path = join(dir, "race.env");
+    await Bun.write(path, "OLD=1\n");
+    // The successful PUT stalls in its write, holding the file, until the failing one is
+    // waiting behind it; the failing one's write then fails.
+    let writing!: () => void;
+    const started = new Promise<void>(r => { writing = r; });
+    let letWrite!: () => void;
+    const gate = new Promise<void>(r => { letWrite = r; });
+    let gated = false;
+    const realWrite = fileHandleProto.write as (...a: Parameters<FileHandle["write"]>) => ReturnType<FileHandle["write"]>;
+    const spy = spyOn(fileHandleProto, "write").mockImplementation(async function (this: FileHandle, ...args: Parameters<FileHandle["write"]>) {
+      const text = Buffer.isBuffer(args[0]) ? args[0].toString() : "";
+      if (text === "FAIL=1\n") throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+      if (text === "OK=1\n" && !gated) {
+        gated = true;
+        writing();
+        await gate;
+      }
+      return realWrite.apply(this, args);
+    } as FileHandle["write"]);
+    try {
+      const ok = call("PUT", `${base}/envfiles/race.env`, { content: "OK=1\n" });
+      await started;
+      const failing = call("PUT", `${base}/envfiles/race.env`, { content: "FAIL=1\n" });
+      await Bun.sleep(50);
+      letWrite();
+      expect((await ok).status).toBe(200);
+      expect((await failing).status).toBe(500);
+    } finally {
+      letWrite();
+      spy.mockRestore();
+    }
+    expect(await Bun.file(path).text()).toBe("OK=1\n");
+  });
+
   test("a redeploy started during a PUT waits for it, so its rollback cannot erase the write", async () => {
     await Bun.write(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
     await Bun.write(join(dir, "oidc.env"), "OLD=1\n");
@@ -404,6 +540,7 @@ describe("routes", () => {
       expect(jobs.get(id)?.job.status).toBe("failed");
       // The redeploy saw the PUT's content as the file before it, and put that back.
       expect(await Bun.file(join(dir, "oidc.env")).text()).toBe("PUT=1\n");
+      expect((await readdir(dir)).sort()).toEqual(["docker-compose.yml", "oidc.env"]);
     } finally {
       letWrite();
       for (const spy of spies) spy.mockRestore();
@@ -438,6 +575,7 @@ describe("routes", () => {
       for (const spy of spies) spy.mockRestore();
     }
     expect(await Bun.file(join(dir, "oidc.env")).text()).toBe("OLD=1\n");
+    expect((await readdir(dir)).sort()).toEqual(["docker-compose.yml", "oidc.env"]);
   });
 
   test("a redeploy whose env write is refused leaves that name out of its rollback", async () => {

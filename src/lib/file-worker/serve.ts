@@ -7,7 +7,7 @@
  * may be touched: that is the kernel's job, since the worker has only its user's rights.
  */
 import { compressToZip, extractArchive, type ArchiveReporter } from "../archives";
-import { EnvFileError, removeEnvFile, writeEnvFile } from "../env-files";
+import { EnvFileError, recoverEnvFile, writeEnvFile } from "../env-files";
 import { JobError } from "../jobs";
 import { dropTo, identityProblem } from "./identity";
 import {
@@ -86,11 +86,11 @@ async function perform(request: WorkerRequest, reporter: WorkerReporter): Promis
     // change it can no longer hear about is not started. One under way is not interrupted.
     case "write-env":
       reporter.throwIfCancelled();
-      await writeEnvFile(request.dir, request.name, request.content);
+      await writeEnvFile(request.dir, request.name, request.content, { keepBackup: request.keepBackup });
       return null;
-    case "remove-env":
+    case "recover-env":
       reporter.throwIfCancelled();
-      await removeEnvFile(request.dir, request.name);
+      await recoverEnvFile(request.dir, request.name, { discard: request.discard });
       return null;
   }
 }

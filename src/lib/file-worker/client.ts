@@ -118,11 +118,17 @@ export interface WorkerHost {
 }
 
 /**
- * How long a cancelled worker has to stop on its own before it is killed. Usually it stops
- * at its next check; this covers a worker stopped by its user (who can signal it), which
- * would otherwise hold the one archive job slot for good. Changed only by tests.
+ * How long a worker may take in the two stretches nothing else bounds. Changed only by tests.
+ *
+ * - `cancelGraceMs`: a cancelled worker's time to stop on its own before it is killed.
+ *   Usually it stops at its next check; this covers a worker stopped by its user (who can
+ *   signal it), which would otherwise hold the one archive job slot for good.
+ * - `postCommitMs`: a worker's time to finish once it has passed the commit point. A
+ *   cancel is refused from then on, so without this a worker its user stopped while it
+ *   published would hold the slot for every user indefinitely. Publishing is a rename or a
+ *   link in the same folder, so this is generous.
  */
-export const workerTimings = { cancelGraceMs: 30_000 };
+export const workerTimings = { cancelGraceMs: 30_000, postCommitMs: 5 * 60_000 };
 
 /** The worker's error as the error the in-process code would have thrown. */
 function asError(message: Extract<WorkerMessage, { type: "error" }>): Error {
@@ -159,6 +165,10 @@ export async function runInWorker(who: Identity, request: WorkerRequest, host: W
 
   let outcome: { path: string | null } | Error | null = null;
   let protocolError: string | null = null;
+  /** Past the commit point: from here on a kill is never reported as a cancel. */
+  let committed = false;
+  /** The worker has exited (or been killed) and its timers cleared. */
+  let finished = false;
   const stderrTail: string[] = [];
   const timers: Timer[] = [];
   const kill = (why: string) => {
@@ -180,6 +190,14 @@ export async function runInWorker(who: Identity, request: WorkerRequest, host: W
             await host.commit?.();
           } catch {
             ok = false;
+          }
+          // Not armed once the worker is done with: the timer would only outlive it.
+          if (ok && !finished) {
+            committed = true;
+            timers.push(setTimeout(() => kill(
+              "The file worker did not finish after it began publishing and was killed; "
+              + "what it made may be incomplete: check the destination folder",
+            ), workerTimings.postCommitMs));
           }
           send({ type: "commit-reply", ok });
         })();
@@ -220,6 +238,7 @@ export async function runInWorker(who: Identity, request: WorkerRequest, host: W
       proc.exited,
     ]);
   } finally {
+    finished = true;
     for (const timer of timers) clearTimeout(timer);
     host.signal?.removeEventListener("abort", onCancel);
     if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
@@ -227,7 +246,7 @@ export async function runInWorker(who: Identity, request: WorkerRequest, host: W
 
   // A kill decided the outcome, even after a result: one that came with it is not trusted.
   if (protocolError !== null) {
-    if (!host.signal?.aborted) throw new JobError(protocolError);
+    if (committed || !host.signal?.aborted) throw new JobError(protocolError);
     host.log?.(protocolError);
     throw new JobError("Cancelled");
   }
@@ -235,7 +254,8 @@ export async function runInWorker(who: Identity, request: WorkerRequest, host: W
   if (final instanceof Error) throw final;
   if (final === null) {
     const tail = stderrTail.length > 0 ? `: ${stderrTail.at(-1)}` : "";
-    throw new JobError(`The file worker stopped without an answer (exit code ${proc.exitCode ?? proc.signalCode})${tail}`);
+    const after = committed ? " after it began publishing; what it made may be incomplete: check the destination folder" : "";
+    throw new JobError(`The file worker stopped without an answer (exit code ${proc.exitCode ?? proc.signalCode})${after}${tail}`);
   }
   return final.path;
 }

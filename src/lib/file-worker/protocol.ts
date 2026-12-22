@@ -27,8 +27,10 @@ export interface Identity {
 export type WorkerRequest =
   | { op: "extract"; archive: string; destDir: string; limits: ArchiveLimits; root: string }
   | { op: "compress"; sources: string[]; destDir: string; limits: ArchiveLimits; root: string }
-  | { op: "write-env"; dir: string; name: string; content: string }
-  | { op: "remove-env"; dir: string; name: string };
+  /** Write an env file; `keepBackup` leaves its backup for a deploy (see writeEnvFile). */
+  | { op: "write-env"; dir: string; name: string; content: string; keepBackup: boolean }
+  /** Put an env file back from its backup, or with `discard` only drop the backup (see recoverEnvFile). */
+  | { op: "recover-env"; dir: string; name: string; discard: boolean };
 
 /** The first line the server sends. */
 export interface WorkerHello {
@@ -61,7 +63,10 @@ export type WorkerMessage =
   | { type: "result"; path: string | null }
   | { type: "error"; kind: WorkerErrorKind; message: string; status?: 404 | 422 };
 
-/** The longest line either side accepts. A request carries at most an env file's content. */
+/**
+ * The longest line either side accepts. A request carries at most the new content of an env
+ * file; old content never crosses, as a backup stays in the folder (see recoverEnvFile).
+ */
 export const MAX_LINE_BYTES = 8 * 1024 * 1024;
 
 /** The longest log or step text kept from a worker. */
@@ -96,9 +101,9 @@ function isRequest(value: unknown): value is WorkerRequest {
       return Array.isArray(value.sources) && value.sources.every(isString)
         && isString(value.destDir) && isLimits(value.limits) && isString(value.root);
     case "write-env":
-      return isString(value.dir) && isString(value.name) && isString(value.content);
-    case "remove-env":
-      return isString(value.dir) && isString(value.name);
+      return isString(value.dir) && isString(value.name) && isString(value.content) && typeof value.keepBackup === "boolean";
+    case "recover-env":
+      return isString(value.dir) && isString(value.name) && typeof value.discard === "boolean";
     default:
       return false;
   }

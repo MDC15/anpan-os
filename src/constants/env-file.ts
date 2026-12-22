@@ -11,7 +11,7 @@
 /** Compose's interpolation file, and the one the editor opens first. */
 export const DEFAULT_ENV_FILE = ".env";
 
-/** Longest name accepted; leaves room under NAME_MAX for the temporary file a save writes. */
+/** Longest name accepted; leaves room under NAME_MAX for the backup a save keeps beside it. */
 const MAX_NAME_LENGTH = 200;
 
 /**
