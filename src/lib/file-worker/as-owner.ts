@@ -19,7 +19,7 @@ import { lstat, open, realpath, stat, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { compressToZip, extractArchive, workspaceOptions, type ArchiveLimits, type ArchiveReporter } from "../archives";
 import {
-  EnvFileError, assertEnvFileName, readEnvFileBytes, readEnvFileWithId, removeEnvFile, writeEnvFile, type FileId,
+  EnvFileError, assertEnvFileName, envTextOf, readEnvFileBytes, readEnvFileWithId, removeEnvFile, writeEnvFile, type FileId,
 } from "../env-files";
 import { JobError } from "../jobs";
 import { KeyedLock } from "../keyed-lock";
@@ -220,7 +220,7 @@ async function envHere(request: EnvRequest, dir: string): Promise<WorkerReply> {
       return NOTHING;
     case "read-env": {
       const bytes = await readEnvFileBytes(dir, request.name, request.maxBytes);
-      return { ...NOTHING, content: bytes === null ? null : bytes.toString("utf8") };
+      return { ...NOTHING, content: bytes === null ? null : envTextOf(bytes, request.name) };
     }
   }
 }
@@ -310,11 +310,9 @@ export function readEnvFileAsOwner(dir: string, name: string, maxBytes: number):
   return withEnvFile(dir, name, async file => {
     const { content } = await file.run({ op: "read-env", dir: file.dir, name, maxBytes });
     // A worker's word is checked: what it sends back is bounded by what was asked for. The
-    // worker bounds the bytes it reads to `maxBytes`, then decodes them; each byte that is not
-    // valid UTF-8 becomes U+FFFD, three bytes as UTF-8. So a file within the limit can come
-    // back as up to three times as many, and only more than that is refused here: a looser
-    // bound than the read's own, but still one on what a worker may send.
-    if (content !== null && Buffer.byteLength(content, "utf8") > 3 * maxBytes) throw new Error(`The file worker sent more of ${name} than was asked for`);
+    // worker reads at most `maxBytes` bytes and refuses any that are not UTF-8 (envTextOf), so
+    // the text is exactly those bytes, counted as UTF-8.
+    if (content !== null && Buffer.byteLength(content, "utf8") > maxBytes) throw new Error(`The file worker sent more of ${name} than was asked for`);
     return content;
   });
 }

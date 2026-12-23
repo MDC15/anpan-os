@@ -111,10 +111,9 @@ system are unchanged; `refused` is a worker that did nothing at all (it was not 
 request it understands, or is not who it was meant to be) and is raised as a
 `WorkerRefusalError`. Requests: `extract`, `compress`, `write-env`, `remove-env` (with the
 `id` of the file to remove; see Env files), and `read-env` (a bounded read as the owner; the
-text comes back as `content`). The server bounds that reply at three times the bytes it asked
-for, counted as UTF-8: the worker reads at most `maxBytes` bytes and decodes them, and every
-byte that is not valid UTF-8 becomes U+FFFD, three bytes, so a file within the limit can come
-back that much larger. An env request's folder must be an absolute path (the server resolves
+text comes back as `content`). The worker reads at most `maxBytes` bytes and refuses a file
+that is not valid UTF-8 (a byte-order mark is kept), so the text is exactly the file's bytes;
+the server refuses a reply of more than `maxBytes` bytes counted as UTF-8. An env request's folder must be an absolute path (the server resolves
 it once per sequence; a worker starts in `/`, where a relative one names another place), or
 the request is refused. A request carries at most an env file's content to write, and nothing
 the owner could not read is read by the server and sent to them. Archive limits are validated as finite
@@ -222,7 +221,14 @@ its own workspace; the workspace is now made only after the walk and the opens.
 - An extract/compress or env save in someone's folder fails where that user could not do it
   (e.g. another user's file in their folder: "change its owner first").
 - An env save is a new file renamed into place: its inode changes, and ACLs or xattrs on the
-  old file are not kept. Mode and owner are.
+  old file are not kept. Mode and owner are. Two consequences of the new file:
+  - **A folder's default ACL applies to it**, as to any file made there: in a folder whose
+    default ACL grants another user access, the saved file grants it too, even if the old file
+    had no ACL. Keep default ACLs off stack folders that hold secrets.
+  - **A container that bind-mounts the env file itself** (`./app.env:/app/.env`, not through
+    `env_file:`) keeps seeing the old file: a file mount holds the inode it was given. Recreate
+    that service after a save (`docker compose up -d --force-recreate <service>`); a restart
+    keeps the old mount. Env files read through `env_file:` or a folder mount are not affected.
 - Results in a user's folder are owned by that user (and their primary group, or the
   folder's group when it has the setgid bit).
 
@@ -265,9 +271,9 @@ its own workspace; the workspace is now made only after the walk and the opens.
   - A write killed outright (its worker past its 30 s limit, the machine gone) can leave its
     hidden `.<name>.anpan-tmp-<random>` file in the folder. It is harmless and never listed;
     anpan-os does not sweep it, so remove it by hand.
-  - A rollback puts back the old content as text: an env file that is not valid UTF-8 comes
-    back with each invalid byte as U+FFFD, as the editor would save it. A redeploy refuses to
-    change an env file larger than 1 MiB, which it could not keep.
+  - A redeploy keeps the old content as text, so it refuses to change an env file that is not
+    valid UTF-8 (read leniently, its rollback would write other bytes back) or that is larger
+    than 1 MiB, which it could not keep. Nothing is written in either case.
   - A `.<name>.anpan-backup` left by an unreleased build of this branch is ignored: not
     listed, not acted on. Remove it by hand.
 - A stray process a worker leaves holding its output cannot hold a call any more, but it keeps

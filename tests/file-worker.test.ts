@@ -435,21 +435,22 @@ describe("reading an env file as its folder's owner", () => {
     envWorker.run = async (who, request, host) => { sent.push(request); return realRun(who, request, host); };
     await readEnvFileAsOwner(dest, ".env", 1024);
     expect(sent).toEqual([{ op: "read-env", dir: dest, name: ".env", maxBytes: 1024 }]);
-    // A worker its user tampered with, sending more than it could have read: past three bytes
-    // for each byte asked for (see below).
-    envWorker.run = async () => ({ path: null, content: "x".repeat(3 * 1024 + 1) });
+    // A worker its user tampered with, sending more than it could have read.
+    envWorker.run = async () => ({ path: null, content: "x".repeat(1024 + 1) });
     await expect(readEnvFileAsOwner(dest, ".env", 1024)).rejects.toThrow(/more of \.env than was asked/);
-    // Counted in bytes, not characters: 1100 of these are 3300 bytes.
-    envWorker.run = async () => ({ path: null, content: "€".repeat(1100) });
+    // Counted in bytes, not characters: 400 of these are 1200 bytes.
+    envWorker.run = async () => ({ path: null, content: "€".repeat(400) });
     await expect(readEnvFileAsOwner(dest, ".env", 1024)).rejects.toThrow(/more of \.env than was asked/);
   });
 
-  test("a file within the limit that is not valid UTF-8 is not taken for a worker sending too much", async () => {
-    // Every byte that is not UTF-8 comes back as U+FFFD, three bytes: 1000 bytes read, 3000 sent.
-    await Bun.write(join(dest, ".env"), new Uint8Array(1000).fill(0xff));
-    const text = await readEnvFileAsOwner(dest, ".env", 1024);
-    expect(text).toBe("\uFFFD".repeat(1000));
-    expect(Buffer.byteLength(text ?? "", "utf8")).toBe(3000);
+  test("a file that is not UTF-8 is refused, not read as text that would write back other bytes", async () => {
+    // Read leniently, each 0xFF would come back as U+FFFD, and a rollback would write EF BF BD.
+    await Bun.write(join(dest, ".env"), new Uint8Array([0x41, 0x3d, 0xff, 0x0a]));
+    await expect(readEnvFileAsOwner(dest, ".env", 1024)).rejects.toThrow(/not UTF-8 text/);
+    // Valid text, a byte-order mark included, comes back as exactly its bytes.
+    const bom = Buffer.from([0xef, 0xbb, 0xbf, ...Buffer.from("A=é\n")]);
+    await Bun.write(join(dest, ".env"), bom);
+    expect(Buffer.from((await readEnvFileAsOwner(dest, ".env", 1024)) ?? "", "utf8").equals(bom)).toBe(true);
   });
 
   workerTest("a stack folder given as a relative path reaches the worker as the absolute one this process holds", async () => {

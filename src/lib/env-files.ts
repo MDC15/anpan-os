@@ -83,6 +83,23 @@ export async function readEnvFile(dir: string, name: string): Promise<string | n
   return bytes === null ? null : bytes.toString("utf8");
 }
 
+/** Strict: a byte that is not UTF-8 throws rather than turning into U+FFFD; a BOM is kept. */
+const STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/**
+ * The env file `name`'s bytes as text that turns back into exactly these bytes, for a read
+ * whose text may be written back (a redeploy's rollback keeps the old content as text). A file
+ * that is not valid UTF-8 is refused: decoded leniently, each invalid byte would come back as
+ * U+FFFD, and a rollback reported as done would have changed the file.
+ */
+export function envTextOf(bytes: Buffer, name: string): string {
+  try {
+    return STRICT_UTF8.decode(bytes);
+  } catch (err) {
+    throw new EnvFileError(`${name} is not UTF-8 text, so anpan-os cannot keep it as it is; it was not changed`, 422, { cause: err });
+  }
+}
+
 /**
  * {@link readEnvFile}, as the bytes on disk. With `maxBytes`, a file that holds more is
  * refused, and at most `maxBytes + 1` bytes are ever read from it.

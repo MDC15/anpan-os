@@ -7,7 +7,7 @@
  * may be touched: that is the kernel's job, since the worker has only its user's rights.
  */
 import { compressToZip, extractArchive, type ArchiveReporter } from "../archives";
-import { EnvFileError, readEnvFileBytes, removeEnvFile, writeEnvFile } from "../env-files";
+import { EnvFileError, envTextOf, readEnvFileBytes, removeEnvFile, writeEnvFile } from "../env-files";
 import { JobError } from "../jobs";
 import { dropTo, identityProblem } from "./identity";
 import {
@@ -98,7 +98,7 @@ async function perform(request: WorkerRequest, reporter: WorkerReporter): Promis
     case "read-env": {
       reporter.throwIfCancelled();
       const bytes = await readEnvFileBytes(request.dir, request.name, request.maxBytes);
-      return { path: null, content: bytes === null ? undefined : bytes.toString("utf8") };
+      return { path: null, content: bytes === null ? undefined : envTextOf(bytes, request.name) };
     }
   }
 }
