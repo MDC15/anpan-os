@@ -16,7 +16,9 @@ import {
  *
  * The panel is `--color-gray-900` at the chosen opacity; the picture under it carries a veil in
  * `--color-gray-950`; nobody knows the picture, so the worst two are judged, pure black and pure
- * white. Text is `text-white` (the strongest ink) and `text-gray-400` (secondary).
+ * white. Text is every ink the pages put on a panel: `text-white` (the strongest) down to
+ * `text-gray-600` (the weakest real text; App Store taglines are `text-gray-500`). The floor is the
+ * strongest requirement of them all, so a weaker ink raises it.
  */
 
 const themes = ["dark", "light"] as Theme[];
@@ -42,7 +44,8 @@ function panel(theme: Theme, picture: string, veil: number, opacity: number): st
   return mix(color(theme, "--color-gray-900"), veiled, opacity / 100);
 }
 
-const INKS = ["--ink-white", "--ink-gray-400"];
+/** Every ink small text sits in on a panel, strongest first; the palette in the code lists the same, in this order. */
+const INKS = ["--ink-white", "--ink-gray-400", "--ink-gray-500", "--ink-gray-600"];
 
 /** The weakest text contrast over either extreme picture. */
 function worst(theme: Theme, veil: number, opacity: number): number {
@@ -60,8 +63,24 @@ describe.each(themes)("the readability palette, %s theme", theme => {
     const near = (a: string, b: string) => srgb(a).every((c, i) => Math.abs(c - srgb(b)[i]!) <= 1);
     expect(near(palette.panel, color(theme, "--color-gray-900"))).toBe(true);
     expect(near(palette.veil, color(theme, "--color-gray-950"))).toBe(true);
-    expect(near(palette.inks[0]!, color(theme, "--ink-white"))).toBe(true);
-    expect(near(palette.inks[1]!, color(theme, "--ink-gray-400"))).toBe(true);
+    expect(palette.inks).toHaveLength(INKS.length);
+    INKS.forEach((ink, i) => expect(near(palette.inks[i]!, color(theme, ink))).toBe(true));
+  });
+
+  test("the weaker inks really lower the floor: the old two-ink judgement was too generous at the defaults' neighbourhood", () => {
+    // At veil 45 and 60 % panels, gray-500 (App Store taglines) is below AA in both themes' worst case.
+    expect(worst(theme, VEIL_DEFAULT, 60)).toBeLessThan(4.5);
+    expect(panelOpacityFloor(theme, VEIL_DEFAULT)).toBeGreaterThan(60);
+    expect(panelReadable(VEIL_DEFAULT, 60)).toBe(false);
+  });
+
+  test.each(INKS.slice(2))("%s alone meets AA at the floor, at every veil", ink => {
+    for (let veil = VEIL_MIN; veil <= VEIL_MAX; veil += 5) {
+      const floor = panelOpacityFloor(theme, veil);
+      for (const picture of ["#000000", "#ffffff"]) {
+        expect(contrast(color(theme, ink), panel(theme, picture, veil, floor))).toBeGreaterThanOrEqual(4.5);
+      }
+    }
   });
 
   test("the solid copies the wallpaper stylesheet reads are the very surfaces panels use", () => {
@@ -104,22 +123,28 @@ describe.each(themes)("the readability palette, %s theme", theme => {
 });
 
 describe("the defaults are safe", () => {
-  test("the default panel opacity is readable at EVERY veil, not only the default one", () => {
-    for (let veil = VEIL_MIN; veil <= VEIL_MAX; veil += 5) {
-      for (const theme of themes) expect(PANEL_OPACITY_DEFAULT).toBeGreaterThanOrEqual(panelOpacityFloor(theme, veil));
+  test("the default panel opacity is readable at the default veil and at every stronger one, with every ink", () => {
+    for (let veil = VEIL_DEFAULT; veil <= VEIL_MAX; veil += 5) {
+      for (const theme of themes) {
+        expect(PANEL_OPACITY_DEFAULT).toBeGreaterThanOrEqual(panelOpacityFloor(theme, veil));
+        expect(worst(theme, veil, PANEL_OPACITY_DEFAULT)).toBeGreaterThanOrEqual(4.5);
+      }
       expect(panelReadable(veil, PANEL_OPACITY_DEFAULT)).toBe(true);
     }
+  });
+
+  test("a weaker veil than the default needs more opacity than the default, and the warning says so truthfully", () => {
+    // The weakest ink is judged, so with the veil taken down the default panel is honestly below AA somewhere.
+    expect(panelReadable(VEIL_MIN, PANEL_OPACITY_DEFAULT)).toBe(false);
+    for (const theme of themes) expect(worst(theme, VEIL_MIN, PANEL_OPACITY_DEFAULT)).toBeLessThan(4.5);
   });
 
   test("the default veil and opacity together meet AA in both themes", () => {
     for (const theme of themes) expect(worst(theme, VEIL_DEFAULT, PANEL_OPACITY_DEFAULT)).toBeGreaterThanOrEqual(4.5);
   });
 
-  test("the floors are the login card's, worked out for this veil: at the default one no stricter than the card's", () => {
-    const floors = panelOpacityFloors(VEIL_DEFAULT);
-    expect(floors.dark).toBeLessThanOrEqual(CARD_OPACITY_READABLE.dark);
-    expect(floors.light).toBeLessThanOrEqual(CARD_OPACITY_READABLE.light);
-    // With no veil the picture itself can be as bright as the page gets, and the floors rise toward the card's worst case.
+  test("with no veil the floors are at least the login card's: the same worst case, with weaker inks on top", () => {
+    // The card judges two inks; the app's panels carry weaker ones too, so they are never judged more kindly.
     expect(panelOpacityFloors(0).dark).toBeGreaterThanOrEqual(CARD_OPACITY_READABLE.dark);
     expect(panelOpacityFloors(0).light).toBeGreaterThanOrEqual(CARD_OPACITY_READABLE.light);
   });
@@ -136,6 +161,43 @@ describe("the defaults are safe", () => {
     expect(panelReadable(0, between - 5)).toBe(false);
     if (floors.dark !== floors.light) expect(panelReadable(0, between)).toBe(false);
     expect(panelReadable(0, Math.max(floors.dark, floors.light))).toBe(true);
+  });
+});
+
+describe("the inks the pages use are the inks judged", () => {
+  /** `text-gray-N` steps used anywhere under the wallpaper's three pages, with the shared components. */
+  async function stepsUsed(): Promise<Set<number>> {
+    const root = join(import.meta.dir, "../src/public/app");
+    const steps = new Set<number>();
+    for (const pattern of ["pages/HomePage.tsx", "pages/FilesPage.tsx", "pages/home/**/*.tsx", "pages/files/**/*.tsx", "pages/store/**/*.tsx", "components/**/*.tsx"]) {
+      for await (const file of new Bun.Glob(pattern).scan({ cwd: root })) {
+        const source = await Bun.file(join(root, file)).text();
+        for (const m of source.matchAll(/(?<![\w-])text-gray-(\d+)(?![\w-])/g)) steps.add(Number(m[1]));
+      }
+    }
+    return steps;
+  }
+
+  /** 700 and 800 are separators, drag handles and placeholders, 950 is dark text on a bright fill: none is text read on a panel. */
+  const NOT_READ_ON_PANELS = new Set([700, 800, 950]);
+
+  test("every grey that is real text on a panel is in the palette, so a new weaker one cannot slip past the floor", async () => {
+    const used = [...await stepsUsed()].sort((a, b) => a - b);
+    expect(used).toContain(500);
+    expect(used).toContain(600);
+    for (const step of used) {
+      if (NOT_READ_ON_PANELS.has(step) || step <= 300) continue;
+      expect(INKS).toContain(`--ink-gray-${step}`);
+    }
+    // Nothing new outside what was weighed: a step that is neither judged nor known to be decoration needs a decision.
+    for (const step of used) expect([50, 100, 200, 300, 400, 500, 600, 700, 800, 950]).toContain(step);
+  });
+
+  test("the greyer an ink, the lower its contrast: the last of the palette is the weakest", () => {
+    for (const theme of themes) {
+      const ratios = INKS.map(ink => contrast(color(theme, ink), color(theme, "--color-gray-900")));
+      expect([...ratios].sort((a, b) => b - a)).toEqual(ratios);
+    }
   });
 });
 

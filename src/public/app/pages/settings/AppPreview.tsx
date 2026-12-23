@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { AnpanLogo } from "../../components/AnpanLogo";
 import { WallpaperLayer, wallpaperVars } from "../../components/Wallpaper";
-import type { Appearance } from "../../lib/appearance";
+import { previewShowsWallpaper, type Appearance } from "../../lib/appearance";
 import { fitPreview, PREVIEW_SCREENS, type PreviewScreen } from "../../lib/preview-fit";
 import { useThemeStore, type ResolvedTheme } from "../../stores/themeStore";
 import { SCREENS, THEMES, Toggle } from "./SignInPreview";
@@ -104,7 +104,7 @@ export function AppPreview({ appearance, note }: { appearance: Appearance; note?
   const { stageRef, space } = usePreviewSpace();
   const screen = PREVIEW_SCREENS[device];
   const fit = fitPreview(screen, space);
-  const withPicture = appearance.wallpaperUrl !== null;
+  const withPicture = previewShowsWallpaper(appearance);
 
   const menu = (
     <div className="solid-surface absolute right-5 top-14 w-52 bg-gray-900 border border-gray-700 rounded-xl shadow-2xl py-2 text-sm">
@@ -127,7 +127,7 @@ export function AppPreview({ appearance, note }: { appearance: Appearance; note?
         {fit && (
           <div
             role="img"
-            aria-label={`Preview of the app with the wallpaper: ${theme} theme, ${device === "phone" ? "phone" : "desktop"} size${withPicture ? "" : ", no wallpaper set"}`}
+            aria-label={`Preview of the app with the wallpaper: ${theme} theme, ${device === "phone" ? "phone" : "desktop"} size${withPicture ? "" : appearance.wallpaperUrl === null ? ", no wallpaper set" : ", the wallpaper is switched off for Home"}`}
             className="relative shrink-0 overflow-hidden rounded-lg ring-1 ring-gray-700 shadow-lg"
             style={{ width: fit.width, height: fit.height }}
           >
@@ -144,7 +144,7 @@ export function AppPreview({ appearance, note }: { appearance: Appearance; note?
                 style={withPicture ? wallpaperVars(appearance.panelOpacity, appearance.panelBlur) : undefined}
                 className="relative isolate h-full overflow-hidden"
               >
-                {appearance.wallpaperUrl && <WallpaperLayer url={appearance.wallpaperUrl} veil={appearance.veil} contained />}
+                {withPicture && appearance.wallpaperUrl && <WallpaperLayer url={appearance.wallpaperUrl} veil={appearance.veil} contained />}
                 <Schematic device={device} menu={menu} />
               </div>
             </div>

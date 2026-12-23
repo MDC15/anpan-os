@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   APPEARANCE_CACHE_KEY, DEFAULT_APPEARANCE, parseAppearance, previewAppearance, readCachedAppearance,
-  sameAppearance, wallpaperPageOf, wallpaperShown, writeCachedAppearance,
+  previewShowsWallpaper, sameAppearance, wallpaperPageOf, wallpaperShown, writeCachedAppearance,
   type Appearance, type AppearanceStorage,
 } from "../src/public/app/lib/appearance";
 import { defaultAppearance } from "../src/lib/appearance";
@@ -130,6 +130,21 @@ describe("which pages show the wallpaper", () => {
     expect(wallpaperShown(WITH_PICTURE, "/settings")).toBe(false);
     expect(wallpaperShown(WITH_PICTURE, "/account")).toBe(false);
     expect(wallpaperShown({ ...WITH_PICTURE, pages: { home: false, files: false, store: false } }, "/")).toBe(false);
+  });
+
+  test("the preview draws the wallpaper only while Home's own switch is on and a picture is set (it sketches Home)", () => {
+    const pages = (home: boolean, files: boolean, store: boolean) => ({ ...WITH_PICTURE, pages: { home, files, store } });
+    expect(previewShowsWallpaper(WITH_PICTURE)).toBe(true);
+    expect(previewShowsWallpaper(pages(false, true, true))).toBe(false);
+    // The other pages' switches do not matter to a sketch of Home.
+    expect(previewShowsWallpaper(pages(true, false, false))).toBe(true);
+    expect(previewShowsWallpaper(DEFAULT_APPEARANCE)).toBe(false);
+    // What the page holds before saving counts: a draft that switches Home off.
+    expect(previewShowsWallpaper(previewAppearance(WITH_PICTURE, { pages: { home: false, files: true, store: true } }))).toBe(false);
+    // And it agrees with the real page at "/".
+    for (const draft of [pages(true, true, true), pages(false, true, true), DEFAULT_APPEARANCE]) {
+      expect(previewShowsWallpaper(draft)).toBe(wallpaperShown(draft, "/"));
+    }
   });
 
   test("every page that can show it has a path that does", () => {

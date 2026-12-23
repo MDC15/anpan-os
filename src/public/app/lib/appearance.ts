@@ -113,6 +113,15 @@ export function wallpaperShown(appearance: Appearance, path: string): boolean {
 }
 
 /**
+ * Whether the settings page's preview draws the wallpaper. The preview is a sketch of the Home
+ * page, so it follows Home's switch exactly as the real page does ({@link wallpaperShown} at
+ * `/`): a picture with the Home switch off shows nothing, like the page.
+ */
+export function previewShowsWallpaper(appearance: Appearance): boolean {
+  return wallpaperShown(appearance, "/");
+}
+
+/**
  * What a settings page holds but has not saved yet, for a preview. Each field left undefined
  * shows the saved value.
  */

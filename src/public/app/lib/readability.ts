@@ -24,13 +24,19 @@ export interface ReadabilityPalette {
   panel: string;
   /** `--color-gray-950`: the page's colour, which the veil is made of. */
   veil: string;
-  /** The inks small text on a panel uses: `text-white` (strongest) and `text-gray-400` (secondary). */
+  /**
+   * The inks small text on a panel uses, strongest to weakest: `text-white`, `text-gray-400`,
+   * `text-gray-500` (App Store taglines, most captions) and `text-gray-600` (small labels and
+   * hints). The weakest decides the floor, so every one used for real text must be listed.
+   * `text-gray-700` is left out on purpose: the pages use it only for separators ("·"), a drag
+   * handle's icon and a few placeholder hints, never for something a person must read.
+   */
   inks: readonly string[];
 }
 
 export const READABILITY_PALETTE: Readonly<Record<ThemeName, ReadabilityPalette>> = {
-  dark: { panel: "#101828", veil: "#030712", inks: ["#ffffff", "#b9bfcb"] },
-  light: { panel: "#ffffff", veil: "#f3f4f6", inks: ["#101828", "#3f495a"] },
+  dark: { panel: "#101828", veil: "#030712", inks: ["#ffffff", "#b9bfcb", "#a7aebc", "#959dac"] },
+  light: { panel: "#ffffff", veil: "#f3f4f6", inks: ["#101828", "#3f495a", "#4a5466", "#535c6e"] },
 };
 
 /** The two pictures nothing can be worse than. */
