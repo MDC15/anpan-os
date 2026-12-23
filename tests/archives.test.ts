@@ -28,18 +28,14 @@ beforeEach(() => {
   dest = join(root, "dest");
   mkdirSync(dest);
   lines.length = 0;
-  // /proc where there is one, else a private folder beside `dest` (as on macOS).
+  // /proc where there is one; a test turns it off to work as macOS does.
   workspaceOptions.viaProc = true;
-  workspaceOptions.privateDirs = () => [join(root, "private")];
 });
 
-/** The workspace a running job made, in `dest` (Linux) or the private folder; "" if none. */
+/** The workspace a running job made in `dest`; "" if none. */
 function workspaceIn(prefix: string): string {
-  for (const dir of [dest, join(root, "private")]) {
-    const name = existsSync(dir) ? readdirSync(dir).find(n => n.startsWith(prefix)) : undefined;
-    if (name) return join(dir, name);
-  }
-  return "";
+  const name = existsSync(dest) ? readdirSync(dest).find(n => n.startsWith(prefix)) : undefined;
+  return name ? join(dest, name) : "";
 }
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
@@ -480,54 +476,29 @@ describe("the staging name taken over by someone else", () => {
     expect(readdirSync(`${staging}-moved`)).toEqual([]);
   });
 
-  test("with neither /proc nor a private folder on the same disk, extracting and compressing are refused", async () => {
+  test("without /proc, the workspace is made in the destination by name, shut to others, and cleared", async () => {
+    // As on macOS. Who could rename it there is settled before an archive job starts (see
+    // file-worker/as-owner): another user's folder is worked in as that user.
     workspaceOptions.viaProc = false;
-    workspaceOptions.privateDirs = () => [];
-    const path = await put("many.zip", makeZip([{ name: "a.txt", data: "a" }]));
-    await expect(extractArchive(ctx, path, dest)).rejects.toThrow("no private place on the same disk");
+    const path = await put("many.zip", makeZip([{ name: "a.txt", data: "a" }, { name: "b.txt", data: "b" }]));
+    let mode = -1;
+    const reporter = {
+      ...ctx,
+      step: (s: string) => {
+        lines.push(s);
+        if (s === "Checking the extracted files") mode = statSync(workspaceIn(".anpan-extract-")).mode & 0o777;
+      },
+    };
+    expect(await extractArchive(reporter, path, dest)).toBe(join(dest, "many"));
+    expect(mode).toBe(0o700);
+    expect(readdirSync(dest).sort()).toEqual(["many", "many.zip"]);
+    expect(readdirSync(join(dest, "many")).sort()).toEqual(["a.txt", "b.txt"]);
+
     const src = join(root, "photos");
     mkdirSync(src);
     await Bun.write(join(src, "a.jpg"), "jpeg");
-    await expect(compressToZip(ctx, [src], dest)).rejects.toThrow("no private place on the same disk");
-    expect(readdirSync(dest)).toEqual(["many.zip"]);
-  });
-
-  test("in the service's private folder, nothing is staged where others can write", async () => {
-    workspaceOptions.viaProc = false;
-    const own = join(root, "private");
-    const path = await put("many.zip", makeZip([{ name: "a.txt", data: "a" }, { name: "b.txt", data: "b" }]));
-    const seen: string[][] = [];
-    const reporter = { ...ctx, step: (s: string) => { lines.push(s); if (s === "Checking the extracted files") seen.push(readdirSync(dest), readdirSync(own)); } };
-    expect(await extractArchive(reporter, path, dest)).toBe(join(dest, "many"));
-    expect(seen[0]).toEqual(["many.zip"]);
-    expect(seen[1]!.length).toBe(1);
-    expect(statSync(own).mode & 0o777).toBe(0o700);
-    expect(readdirSync(own)).toEqual([]);
-    expect(readdirSync(join(dest, "many")).sort()).toEqual(["a.txt", "b.txt"]);
-  });
-
-  test("a private folder others can enter is not used", async () => {
-    workspaceOptions.viaProc = false;
-    const own = join(root, "private");
-    mkdirSync(own);
-    chmodSync(own, 0o755);
-    const path = await put("many.zip", makeZip([{ name: "a.txt", data: "a" }]));
-    await expect(extractArchive(ctx, path, dest)).rejects.toThrow("no private place on the same disk");
-    expect(readdirSync(own)).toEqual([]);
-  });
-
-  test("a private folder inside one others can write to is not used, unless that one is sticky", async () => {
-    workspaceOptions.viaProc = false;
-    const open = join(root, "open");
-    mkdirSync(open);
-    chmodSync(open, 0o777);
-    workspaceOptions.privateDirs = () => [join(open, "private")];
-    const path = await put("many.zip", makeZip([{ name: "a.txt", data: "a" }]));
-    // Anyone could rename "private" away and put their own folder at its name.
-    await expect(extractArchive(ctx, path, dest)).rejects.toThrow("no private place on the same disk");
-    // Sticky, as /tmp is: only its owner may rename it.
-    chmodSync(open, 0o1777);
-    expect(await extractArchive(ctx, path, dest)).toBe(join(dest, "many"));
+    expect(await compressToZip(ctx, [src], dest)).toBe(join(dest, "photos.zip"));
+    expect(readdirSync(dest).sort()).toEqual(["many", "many.zip", "photos.zip"]);
   });
 
   test("swapped while it is checked, then published: the result is what was extracted", async () => {
@@ -584,8 +555,8 @@ describe("the staging name taken over by someone else", () => {
   });
 
   test("a compressed zip, once handed over, is not removed again by its job", async () => {
-    // Through /proc the workspace is reached whatever its name holds; in a private folder no
-    // other user can get at the name to swap it, so there is nothing to simulate there.
+    // Through /proc the workspace is reached whatever its name holds. Without it the job
+    // works by name, which only the folder's owner, whom it then runs as, could swap.
     if (process.platform !== "linux") return;
     const src = join(root, "photos");
     mkdirSync(src);
@@ -842,8 +813,8 @@ describe("compress", () => {
     mkdirSync(join(src, "sub"), { recursive: true });
     for (const name of ["a", "b", join("sub", "c")]) await Bun.write(join(src, name), "x");
     // What is open when the budget is asked for: on Linux /proc shows it, and it must be
-    // what was open before the job plus the one held on its workspace, not one more per
-    // file already seen.
+    // what was open before the job, not one more per file already seen. (The workspace is
+    // made only after the budget and the opens.)
     const openNow = () => process.platform === "linux" ? readdirSync("/proc/self/fd").length : 0;
     const before = openNow();
     let atCheck = -1;
@@ -853,7 +824,7 @@ describe("compress", () => {
     } finally {
       spare.mockRestore();
     }
-    expect(atCheck).toBe(process.platform === "linux" ? before + 1 : before);
+    expect(atCheck).toBe(before);
     expect(readdirSync(dest)).toEqual([]);
   });
 
@@ -894,6 +865,17 @@ describe("compress", () => {
     expect(Number.isInteger(spare)).toBe(true);
     // 0 is a real answer: a hard limit of 512 is all reserve.
     expect(spare).toBeGreaterThanOrEqual(0);
+  });
+
+  test("a selection holding the destination does not take the job's own workspace into the zip", async () => {
+    const src = join(root, "photos");
+    mkdirSync(src);
+    await Bun.write(join(src, "a.jpg"), "jpeg");
+    const out = await compressToZip(ctx, [src], src);
+    expect(out).toBe(join(src, "photos.zip"));
+    const names = (await listZip(Bun.file(out), "photos.zip", DEFAULT_ARCHIVE_LIMITS)).map(e => e.name).sort();
+    expect(names).toEqual(["photos/", "photos/a.jpg"]);
+    expect(readdirSync(src).sort()).toEqual(["a.jpg", "photos.zip"]);
   });
 
   test("two items with one name are refused", async () => {

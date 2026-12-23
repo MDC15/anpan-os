@@ -1,4 +1,5 @@
 import { DEFAULT_CONFIG_DIR } from "./lib/platform";
+import { parseCli } from "./cli-parser";
 
 /**
  * Bootstrap environment configuration — only what's needed before config.toml is loaded.
@@ -38,4 +39,5 @@ class EnvConfig {
 
 export const envConfig = EnvConfig.getInstance();
 
-console.log("🔧 Run mode:", envConfig.RUN_MODE || "source");
+// Not from a file worker, whose stdout is its protocol (see lib/file-worker).
+if (parseCli().type !== "file-worker") console.log("🔧 Run mode:", envConfig.RUN_MODE || "source");

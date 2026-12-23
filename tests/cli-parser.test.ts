@@ -25,6 +25,12 @@ describe("parseCli", () => {
     }
   });
 
+  test("--file-worker, the server's internal worker mode, only ever stands alone", () => {
+    expect(parseCli(["--file-worker"])).toEqual({ type: "file-worker" });
+    expect(parseCli(["--file-worker", "--doctor"]).type).toBe("invalid");
+    expect(parseCli(["--version", "--file-worker"]).type).toBe("invalid");
+  });
+
   test("an unknown option is an error, never the server", () => {
     expect(parseCli(["--upgarde"]).type).toBe("invalid");
     expect(parseCli(["--port", "5000"]).type).toBe("invalid");

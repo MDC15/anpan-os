@@ -9,7 +9,8 @@ import { canonicalDir, canonicalTarget, isProtectedRoot } from "../lib/bind-path
 import { resolveEntryWithin, resolveWithin } from "../lib/path-guard";
 import { bins, commands } from "../lib/commands";
 import { ARCHIVE_KINDS, jobs, type JobSummary } from "../lib/jobs";
-import { DEFAULT_ARCHIVE_LIMITS, archiveKind, compressToZip, extractArchive } from "../lib/archives";
+import { DEFAULT_ARCHIVE_LIMITS, archiveKind } from "../lib/archives";
+import { compressAsOwner, extractAsOwner } from "../lib/file-worker/as-owner";
 import { parseFile } from "music-metadata";
 import NodeID3 from "node-id3";
 import { ART_MAX_BYTES, ART_TYPES, invalidChange, readEditableTags, removeArt, sniffArtType, writeArt, writeTagChanges } from "../lib/id3-tags";
@@ -703,7 +704,8 @@ export function filesPlugin(jwtSecret: string) {
      *
      * A job rather than a request: a large folder takes longer to compress than a reverse
      * proxy keeps a request open. The zip is named after the item (`Archive.zip` for several)
-     * and never replaces a file; see compressToZip. Paths are guarded as entries, like copy:
+     * and never replaces a file; see compressToZip. Done as the destination folder's owner;
+     * see compressAsOwner. Paths are guarded as entries, like copy:
      * the walk does not follow symlinks, so a link is skipped rather than archived. 409 with
      * the running job while another compress or extract runs; see startArchiveJob.
      */
@@ -725,7 +727,7 @@ export function filesPlugin(jwtSecret: string) {
       }
       return startArchiveJob(set, () => jobs.start(
         { kind: "compress", title: names.length === 1 ? `Compress ${names[0]}` : `Compress ${names.length} items` },
-        async ctx => { await compressToZip(ctx, sources, dest, DEFAULT_ARCHIVE_LIMITS, config.filesRoot); },
+        async ctx => { await compressAsOwner(ctx, sources, dest, DEFAULT_ARCHIVE_LIMITS, config.filesRoot); },
       ));
     }, {
       body: t.Object({ paths: t.Array(t.String(), { minItems: 1, maxItems: 10_000 }), dest: t.String() }),
@@ -735,7 +737,8 @@ export function filesPlugin(jwtSecret: string) {
     /**
      * POST /api/files/extract — extract a zip, tar or tar.gz into a new folder in `dest`, as a
      * job (202). The archive's index is checked before anything is written (names leading out
-     * of the folder, entry count, size, free space); see extractArchive. 409 with the running
+     * of the folder, entry count, size, free space); see extractArchive. Done as the
+     * destination folder's owner; see extractAsOwner. 409 with the running
      * job while another compress or extract runs; see startArchiveJob.
      */
     .post("/extract", async ({ body, set }) => {
@@ -754,7 +757,7 @@ export function filesPlugin(jwtSecret: string) {
       const limits = { ...DEFAULT_ARCHIVE_LIMITS, maxBytes: config.extractMaxBytes };
       return startArchiveJob(set, () => jobs.start(
         { kind: "extract", title: `Extract ${basename(archive)}` },
-        async ctx => { await extractArchive(ctx, archive, dest, limits, config.filesRoot); },
+        async ctx => { await extractAsOwner(ctx, archive, dest, limits, config.filesRoot); },
       ));
     }, {
       body: t.Object({ path: t.String(), dest: t.String() }),

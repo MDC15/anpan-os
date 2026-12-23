@@ -62,6 +62,13 @@ reviews:
         - Files: a "last folder" or bookmark saved by a newer client for a folder whose name ends
           in a space is opened by an older client (which trims it) as the unspaced sibling, if
           one exists. It takes a client downgrade, such a folder name and that sibling.
+        - File worker: an owner with no account (a container's uid) runs with its folder's group.
+          The group is the folder's, which only root or a member can set; group 0 on such a
+          folder is the usual arrangement for containers run as an arbitrary uid. Refusing it
+          would stop those folders working, and it grants no group the system's owner did not.
+        - File worker: archive helpers work in the held folder as /proc/self/fd/N in this process
+          (no external tool is started with the path). The files root is only checked against
+          the archive and the sources, never the destination, which the route has guarded.
         - Login branding: an image replaced over an existing one is renamed into place before the
           record gets its new version, so for the moment between them (or after a crash there) the
           old version's address serves the new bytes. It is cosmetic (an admin's own picture on a
@@ -76,3 +83,18 @@ reviews:
         - A download already streaming while its tags are saved: the same file is rewritten
           under the reader, which may get a short file and fetch it again. Documented in the
           helper; a snapshot per download is not worth a rare overlap.
+        - Chains of several failures: a problem that needs two or more things to go wrong in a
+          row (a crash, then a failed sync or removal, then an edit that happens to look like
+          something else). One ordinary failure that loses or corrupts data is still in scope.
+        - A folder's owner working against their own files: the file worker runs as the folder's
+          owner, so an owner who tampers with it, or with their own files, can only do to their
+          stack what they could do by editing it directly. Still report anything that lets a
+          non-root user make root read, write or remove outside what they could already reach.
+        - Another writer racing a write in a folder it can write to: a file changed between the
+          read and the rename of an env-file save is overwritten; a file swapped in before a
+          rollback removes a created one may be removed; a killed write can leave a hidden
+          temporary file. Env files are saved by rename, so ACLs and extended attributes on them
+          are not kept, by choice.
+        - An admin changing who owns a stack folder (or a Files destination) while a job runs on
+          it: work already under way finishes under the owner it started with, and a later step
+          of that job may refuse. Ownership changes are an admin action, done between jobs.

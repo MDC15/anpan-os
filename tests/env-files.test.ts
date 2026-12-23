@@ -7,12 +7,15 @@
  */
 import { test, expect, describe, beforeAll, beforeEach, afterAll, spyOn } from "bun:test";
 import { join, resolve } from "node:path";
-import type { Stats } from "node:fs";
-import { chown, lstat, mkdir, open, readdir, rm, stat, symlink, chmod, writeFile, type FileHandle } from "node:fs/promises";
+import { mkdtempSync, type Stats } from "node:fs";
+import { tmpdir } from "node:os";
+import { chown, link, lstat, mkdir, open, readdir, rm, stat, symlink, chmod, writeFile, type FileHandle } from "node:fs/promises";
+import * as fsPromises from "node:fs/promises";
 import { createApp } from "../src/app";
 import { TEST_JWT, loginAs } from "./helpers";
 import { DEFAULT_ENV_FILE, envFileRefs, isEnvFileName, sortEnvFiles } from "../src/constants/env-file";
-import { EnvFileError, listEnvFiles, readEnvFile, writeEnvFile } from "../src/lib/env-files";
+import { EnvFileError, MAX_ENV_FILE_BYTES, envTempName, listEnvFiles, readEnvFile, readEnvFileBytes, writeEnvFile } from "../src/lib/env-files";
+import { envWorker, writeEnvFileAsOwner } from "../src/lib/file-worker/as-owner";
 import { stackDir } from "../src/lib/stack-ops";
 import { config } from "../src/config";
 import { commands } from "../src/lib/commands";
@@ -26,7 +29,7 @@ const outside = join(config.composeFolder, "..", "envf-outside.env");
 beforeEach(async () => {
   await rm(dir, { recursive: true, force: true });
   await mkdir(dir, { recursive: true });
-  await writeFile(outside, "SECRET=outside\n");
+  await Bun.write(outside, "SECRET=outside\n");
 });
 afterAll(async () => {
   await rm(dir, { recursive: true, force: true });
@@ -104,14 +107,14 @@ describe("env file names", () => {
 
 describe("listing", () => {
   test("regular *.env files, .env first; links, folders and other names are left out", async () => {
-    await writeFile(join(dir, ".env"), "A=1\n");
-    await writeFile(join(dir, "oidc.env"), "B=1\n");
-    await writeFile(join(dir, "gopeed.env"), "C=1\n");
-    await writeFile(join(dir, "notes.txt"), "x");
-    await writeFile(join(dir, "gopeed.env.bak"), "x");
+    await Bun.write(join(dir, ".env"), "A=1\n");
+    await Bun.write(join(dir, "oidc.env"), "B=1\n");
+    await Bun.write(join(dir, "gopeed.env"), "C=1\n");
+    await Bun.write(join(dir, "notes.txt"), "x");
+    await Bun.write(join(dir, "gopeed.env.bak"), "x");
     await mkdir(join(dir, "folder.env"));
     await symlink(outside, join(dir, "linked.env"));
-    await writeFile(join(dir, "docker-compose.yml"),
+    await Bun.write(join(dir, "docker-compose.yml"),
       "services:\n  web:\n    image: nginx\n    env_file:\n      - gopeed.env\n      - path: ./later.env\n        required: false\n      - ../escape.env\n");
 
     const listing = await listEnvFiles(dir);
@@ -123,14 +126,14 @@ describe("listing", () => {
 
   test("a folder that does not exist is null; a compose file that does not parse names nothing", async () => {
     expect(await listEnvFiles(join(dir, "nope"))).toBeNull();
-    await writeFile(join(dir, "docker-compose.yml"), "services: [unclosed");
+    await Bun.write(join(dir, "docker-compose.yml"), "services: [unclosed");
     expect(await listEnvFiles(dir)).toEqual({ files: [], referenced: [] });
   });
 });
 
 describe("reading", () => {
   test("returns the content, or null when the file does not exist", async () => {
-    await writeFile(join(dir, "gopeed.env"), "TOKEN=abc\n");
+    await Bun.write(join(dir, "gopeed.env"), "TOKEN=abc\n");
     expect(await readEnvFile(dir, "gopeed.env")).toBe("TOKEN=abc\n");
     expect(await readEnvFile(dir, "missing.env")).toBeNull();
   });
@@ -157,7 +160,7 @@ describe("writing", () => {
   });
 
   test("an existing file keeps its mode", async () => {
-    await writeFile(join(dir, "shared.env"), "OLD=1\n");
+    await Bun.write(join(dir, "shared.env"), "OLD=1\n");
     await chmod(join(dir, "shared.env"), 0o640);
     await writeEnvFile(dir, "shared.env", "NEW=1\n");
     expect(await Bun.file(join(dir, "shared.env")).text()).toBe("NEW=1\n");
@@ -180,9 +183,168 @@ describe("writing", () => {
   });
 
   test("leaves no temporary file behind", async () => {
-    await writeEnvFile(dir, ".env", "A=1\n");
-    await writeEnvFile(dir, ".env", "A=2\n");
+    await writeEnvFileAsOwner(dir, ".env", "A=1\n");
+    await writeEnvFileAsOwner(dir, ".env", "A=2\n");
     expect(await readdir(dir)).toEqual([".env"]);
+  });
+
+  test("an existing file is replaced whole: a new file, with the old one's mode and owner, renamed over it", async () => {
+    const path = join(dir, "shared.env");
+    await Bun.write(path, "OLD=1\nLONGER=old content\n");
+    await chmod(path, 0o640);
+    const before = await stat(path);
+    await writeEnvFileAsOwner(dir, "shared.env", "NEW=1\n");
+    const after = await stat(path);
+    expect(await Bun.file(path).text()).toBe("NEW=1\n");
+    expect(after.ino).not.toBe(before.ino);
+    expect(after.mode & 0o777).toBe(0o640);
+    expect([after.uid, after.gid]).toEqual([before.uid, before.gid]);
+    expect(await readdir(dir)).toEqual(["shared.env"]);
+  });
+
+  test("a link, a folder, a FIFO or a file with another hard link is refused, with nothing written", async () => {
+    await link(outside, join(dir, "linked.env"));
+    await symlink(outside, join(dir, "sym.env"));
+    await mkdir(join(dir, "folder.env"));
+    const fifo = Bun.spawnSync(["mkfifo", join(dir, "fifo.env")]).exitCode === 0;
+    await expect(writeEnvFile(dir, "linked.env", "PWNED=1\n")).rejects.toThrow(/other hard links/);
+    for (const name of ["sym.env", "folder.env", ...(fifo ? ["fifo.env"] : [])]) {
+      await expect(writeEnvFile(dir, name, "PWNED=1\n")).rejects.toThrow(/is a link or not a regular file/);
+    }
+    expect(await Bun.file(outside).text()).toBe("SECRET=outside\n");
+    expect((await readdir(dir)).sort()).toEqual(["fifo.env", "folder.env", "linked.env", "sym.env"].filter(n => fifo || n !== "fifo.env"));
+  });
+
+  test("a save whose handle fails to close after the rename still returns the identity of the file it put in place", async () => {
+    const path = join(dir, "made.env");
+    // Closed for real, then reported as failed: no handle is left open for the collector.
+    const realClose = fileHandleProto.close as (this: FileHandle) => Promise<void>;
+    const close = spyOn(fileHandleProto, "close").mockImplementation(async function (this: FileHandle) {
+      await realClose.call(this);
+      throw Object.assign(new Error("EIO: close failed"), { code: "EIO" });
+    });
+    let id: string;
+    try {
+      id = await writeEnvFile(dir, "made.env", "NEW=1\n");
+    } finally {
+      close.mockRestore();
+    }
+    const now = await lstat(path, { bigint: true });
+    expect(id).toBe(`${now.dev}:${now.ino}:${now.ctimeNs}`);
+    expect(await Bun.file(path).text()).toBe("NEW=1\n");
+  });
+
+  test("a file that belongs to another user is refused: its owner is never changed by a save", async () => {
+    const path = join(dir, "theirs.env");
+    await Bun.write(path, "OLD=1\n");
+    // As if the file were another user's: this process runs as someone else (not root).
+    const owner = (await stat(path)).uid;
+    const euid = spyOn(process, "geteuid").mockReturnValue(owner + 1);
+    try {
+      await expect(writeEnvFile(dir, "theirs.env", "NEW=1\n")).rejects.toThrow(/belongs to another user; change its owner first/);
+    } finally {
+      euid.mockRestore();
+    }
+    expect(await Bun.file(path).text()).toBe("OLD=1\n");
+    expect(await readdir(dir)).toEqual(["theirs.env"]);
+  });
+
+  // Root may write any file, so a read-only one is saved as before: nothing to refuse.
+  const userTest = process.geteuid?.() === 0 ? test.skip : test;
+
+  userTest("a read-only file is refused before anything is written, as a write to it would be", async () => {
+    const path = join(dir, "locked.env");
+    await Bun.write(path, "OLD=1\n");
+    await chmod(path, 0o400);
+    const before = await stat(path);
+    const err = await writeEnvFile(dir, "locked.env", "NEW=1\n").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(EnvFileError);
+    expect(err).toMatchObject({ status: 422, message: "locked.env is read-only; it was not saved" });
+    // Not replaced by a rename either: the same file, as it was, and no temporary one beside it.
+    expect((await stat(path)).ino).toBe(before.ino);
+    expect(await Bun.file(path).text()).toBe("OLD=1\n");
+    expect(await readdir(dir)).toEqual(["locked.env"]);
+  });
+
+  test("content over the limit is refused before anything is asked of anyone, counted in bytes", async () => {
+    const worker = spyOn(envWorker, "run");
+    try {
+      // Fewer characters than the limit, but more bytes: ü is two in UTF-8.
+      const wide = "ü".repeat(MAX_ENV_FILE_BYTES / 2 + 1);
+      for (const content of ["A=".padEnd(MAX_ENV_FILE_BYTES + 1, "x"), wide]) {
+        const err = await writeEnvFileAsOwner(dir, "big.env", content).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(EnvFileError);
+        expect(err).toMatchObject({ status: 422 });
+        expect((err as Error).message).toContain(`at most ${MAX_ENV_FILE_BYTES} (1 MiB)`);
+      }
+      expect(worker).not.toHaveBeenCalled();
+      expect(await readdir(dir)).toEqual([]);
+      // At the limit exactly is saved.
+      await writeEnvFileAsOwner(dir, "big.env", "A=".padEnd(MAX_ENV_FILE_BYTES, "x"));
+      expect(Bun.file(join(dir, "big.env")).size).toBe(MAX_ENV_FILE_BYTES);
+    } finally {
+      worker.mockRestore();
+    }
+  });
+
+  test("a write bound to the owner it was read as is refused once the folder is someone else's", async () => {
+    await Bun.write(join(dir, ".env"), "NOW=1\n");
+    const owner = (await stat(dir)).uid;
+    const err = await writeEnvFileAsOwner(dir, ".env", "OLD=1\n", owner + 1).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(EnvFileError);
+    expect((err as Error).message).toContain(`read as the stack folder's owner, uid ${owner + 1}, and the folder now belongs to uid ${owner}`);
+    expect(await Bun.file(join(dir, ".env")).text()).toBe("NOW=1\n");
+    // The owner it was read as gets it.
+    await writeEnvFileAsOwner(dir, ".env", "OLD=1\n", owner);
+    expect(await Bun.file(join(dir, ".env")).text()).toBe("OLD=1\n");
+  });
+
+  test("a write that fails before its rename leaves the old file byte for byte, and no temporary file", async () => {
+    const path = join(dir, "half.env");
+    const old = Buffer.from("OLD=1\nKEEP=2\n\u00ff\n");
+    await writeFile(path, old);
+    // Failed at each step before the rename: the content's write, its sync, the rename itself.
+    const failures = [
+      () => spyOn(fileHandleProto, "write").mockRejectedValue(Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" })),
+      () => spyOn(fileHandleProto, "sync").mockRejectedValue(Object.assign(new Error("EIO: i/o error"), { code: "EIO" })),
+      () => spyOn(fsPromises, "rename").mockRejectedValue(Object.assign(new Error("EIO: i/o error, rename"), { code: "EIO" })),
+    ];
+    for (const fail of failures) {
+      const spy = fail();
+      try {
+        await expect(writeEnvFile(dir, "half.env", "NEW=a longer value\n")).rejects.toThrow(/ENOSPC|EIO/);
+      } finally {
+        spy.mockRestore();
+      }
+      expect((await Bun.file(path).bytes()).toString()).toBe(new Uint8Array(old).toString());
+      expect(await readdir(dir)).toEqual(["half.env"]);
+    }
+  });
+
+  test("a new file that cannot be written is not left behind", async () => {
+    const spy = spyOn(fileHandleProto, "write").mockRejectedValue(Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" }));
+    // The folder is this process's own, so the save runs in this process, where the spy reaches
+    // it; a worker subprocess would not be spied on, and the test would pass for no reason.
+    const worker = spyOn(envWorker, "run");
+    try {
+      await expect(writeEnvFileAsOwner(dir, "fresh.env", "A=1\n")).rejects.toThrow("ENOSPC");
+      expect(worker).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+      worker.mockRestore();
+    }
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  test("the temporary name is never an env file's, and never listed", async () => {
+    const tmp = envTempName(".env");
+    expect(tmp).toMatch(/^\.\.env\.anpan-tmp-[0-9a-f]{32}$/);
+    expect(isEnvFileName(tmp)).toBe(false);
+    expect(isEnvFileName(envTempName(`${"a".repeat(196)}.env`))).toBe(false);
+    // As a write killed before its rename leaves it: beside the file, and not offered.
+    await Bun.write(join(dir, ".env"), "A=1\n");
+    await Bun.write(join(dir, tmp), "A=2\n");
+    expect((await listEnvFiles(dir))?.files).toEqual([".env"]);
   });
 
   test("mode and owner go to the file written, even when its entry is swapped for a link", async () => {
@@ -192,17 +354,18 @@ describe("writing", () => {
     const before = await stat(outside);
     // Once the content is written, someone with write access to the folder replaces the
     // temporary file's entry with a link to a file outside it.
-    const realWrite = fileHandleProto.writeFile;
-    const write = spyOn(fileHandleProto, "writeFile").mockImplementation(async function (this: FileHandle, data, options) {
-      await realWrite.call(this, data, options);
-      const tmp = (await readdir(dir)).find(n => n.endsWith(".tmp"))!;
+    const realSync = fileHandleProto.sync;
+    const sync = spyOn(fileHandleProto, "sync").mockImplementation(async function (this: FileHandle) {
+      await realSync.call(this);
+      const tmp = (await readdir(dir)).find(n => n.includes(".anpan-tmp-"));
+      if (!tmp) return;
       await rm(join(dir, tmp));
       await symlink(outside, join(dir, tmp));
     });
     try {
       await writeEnvFile(dir, "shared.env", "NEW=1\n");
     } finally {
-      write.mockRestore();
+      sync.mockRestore();
     }
     const after = await stat(outside);
     expect(after.mode & 0o777).toBe(0o604);
@@ -223,6 +386,18 @@ describe("writing", () => {
     }
     expect(await Bun.file(join(dir, "theirs.env")).text()).toBe("OLD=1\n");
     expect(await readdir(dir)).toEqual(["theirs.env"]);
+  });
+
+  test("saves of one file at once each land whole, so it ends as one of them", async () => {
+    const path = join(dir, "busy.env");
+    await Bun.write(path, "OLD=1\n");
+    const values = Array.from({ length: 12 }, (_, i) => `V${i}=${"x".repeat((i * 37) % 200)}\n`);
+    await Promise.all(values.map(v => writeEnvFileAsOwner(dir, "busy.env", v)));
+    expect(values).toContain(await Bun.file(path).text());
+    const fresh = join(dir, "fresh.env");
+    await Promise.all(values.map(v => writeEnvFileAsOwner(dir, "fresh.env", v)));
+    expect(values).toContain(await Bun.file(fresh).text());
+    expect((await readdir(dir)).sort()).toEqual(["busy.env", "fresh.env"]);
   });
 
   test("a new file takes the stack folder's owner, and stays 0600", async () => {
@@ -254,7 +429,7 @@ describe("writing", () => {
   });
 
   test("a file already owned as a new one would be is saved without a chown", async () => {
-    await writeFile(join(dir, "mine.env"), "OLD=1\n");
+    await Bun.write(join(dir, "mine.env"), "OLD=1\n");
     const chownSpy = spyOn(fileHandleProto, "chown");
     try {
       await writeEnvFile(dir, "mine.env", "NEW=1\n");
@@ -263,6 +438,55 @@ describe("writing", () => {
       chownSpy.mockRestore();
     }
     expect(await Bun.file(join(dir, "mine.env")).text()).toBe("NEW=1\n");
+  });
+});
+
+describe("reading back", () => {
+  test("a larger file is refused after reading at most the limit and one byte more", async () => {
+    await Bun.write(join(dir, ".env"), "A=".padEnd(1_000_000, "x"));
+    const reads: number[] = [];
+    const realRead = fileHandleProto.read as (...a: unknown[]) => Promise<{ bytesRead: number }>;
+    const readSpy = spyOn(fileHandleProto, "read").mockImplementation((async function (this: FileHandle, ...args: unknown[]) {
+      reads.push(args[2] as number);
+      return realRead.apply(this, args);
+    }) as unknown as FileHandle["read"]);
+    const readFileSpy = spyOn(fileHandleProto, "readFile");
+    try {
+      await expect(readEnvFileBytes(dir, ".env", 10)).rejects.toThrow(/larger than/);
+      expect(reads.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(11);
+      expect(readFileSpy).not.toHaveBeenCalled();
+      // Across several chunks too: never more than the limit and one byte asked for.
+      reads.length = 0;
+      await expect(readEnvFileBytes(dir, ".env", 200_000)).rejects.toThrow(/larger than/);
+      expect(reads.reduce((a, b) => a + b, 0)).toBe(200_001);
+      expect(readFileSpy).not.toHaveBeenCalled();
+    } finally {
+      readSpy.mockRestore();
+      readFileSpy.mockRestore();
+    }
+    // At the limit exactly is fine, and so is nothing.
+    expect((await readEnvFileBytes(dir, ".env", 1_000_000))?.length).toBe(1_000_000);
+    await Bun.write(join(dir, "empty.env"), "");
+    expect((await readEnvFileBytes(dir, "empty.env", 0))?.length).toBe(0);
+  });
+
+  test("a file that grows after it was looked at is still never loaded past the limit", async () => {
+    await Bun.write(join(dir, ".env"), "A=1\n");
+    // As if its owner grew it right after the stat: the stat still says it is small.
+    const realStat = fileHandleProto.stat as (this: FileHandle) => Promise<Stats>;
+    const statSpy = spyOn(fileHandleProto, "stat").mockImplementation(async function (this: FileHandle) {
+      const s = await realStat.call(this);
+      await Bun.write(join(dir, ".env"), "A=".padEnd(300_000, "x"));
+      return s;
+    } as FileHandle["stat"]);
+    const readFileSpy = spyOn(fileHandleProto, "readFile");
+    try {
+      await expect(readEnvFileBytes(dir, ".env", 10)).rejects.toThrow(/larger than/);
+      expect(readFileSpy).not.toHaveBeenCalled();
+    } finally {
+      statSpy.mockRestore();
+      readFileSpy.mockRestore();
+    }
   });
 });
 
@@ -282,8 +506,8 @@ describe("routes", () => {
   const base = `/api/compose/stacks/${STACK}`;
 
   test("GET envfiles lists the stack's env files, their folder, and whether Files may open it", async () => {
-    await writeFile(join(dir, ".env"), "A=1\n");
-    await writeFile(join(dir, "gopeed.env"), "B=1\n");
+    await Bun.write(join(dir, ".env"), "A=1\n");
+    await Bun.write(join(dir, "gopeed.env"), "B=1\n");
     const res = await call("GET", `${base}/envfiles`);
     expect(res.status).toBe(200);
     expect(res.body.files).toEqual([".env", "gopeed.env"]);
@@ -293,8 +517,8 @@ describe("routes", () => {
   });
 
   test("GET envfile reads .env only; GET envfiles/:file reads the file it names", async () => {
-    await writeFile(join(dir, DEFAULT_ENV_FILE), "A=1\n");
-    await writeFile(join(dir, "gopeed.env"), "B=1\n");
+    await Bun.write(join(dir, DEFAULT_ENV_FILE), "A=1\n");
+    await Bun.write(join(dir, "gopeed.env"), "B=1\n");
     expect((await call("GET", `${base}/envfile`)).body).toEqual({ content: "A=1\n" });
     // A query on the .env route names nothing: it is not read as a file name.
     expect((await call("GET", `${base}/envfile?file=gopeed.env`)).body).toEqual({ content: "A=1\n" });
@@ -303,16 +527,38 @@ describe("routes", () => {
     expect((await call("GET", `${base}/envfiles/missing.env`)).status).toBe(404);
   });
 
+  test("GET refuses an env file that is not UTF-8, so the editor never saves it back changed", async () => {
+    // Read leniently, 0xFF would show as U+FFFD and a save would write EF BF BD in its place.
+    await Bun.write(join(dir, "latin.env"), new Uint8Array([0x41, 0x3d, 0xff, 0x0a]));
+    const res = await call("GET", `${base}/envfiles/latin.env`);
+    expect(res.status).toBe(422);
+    expect(JSON.stringify(res.body)).toContain("not UTF-8 text");
+    expect(await Bun.file(join(dir, "latin.env")).bytes()).toEqual(new Uint8Array([0x41, 0x3d, 0xff, 0x0a]));
+  });
+
   test("PUT envfile writes .env; PUT envfiles/:file the file it names, keeping its mode", async () => {
     expect((await call("PUT", `${base}/envfile`, { content: "A=2\n" })).status).toBe(200);
     expect(await Bun.file(join(dir, ".env")).text()).toBe("A=2\n");
     expect(await modeOf(join(dir, ".env"))).toBe(0o600);
 
-    await writeFile(join(dir, "oidc.env"), "OLD=1\n");
+    await Bun.write(join(dir, "oidc.env"), "OLD=1\n");
     await chmod(join(dir, "oidc.env"), 0o640);
     expect((await call("PUT", `${base}/envfiles/oidc.env`, { content: "NEW=1\n" })).status).toBe(200);
     expect(await Bun.file(join(dir, "oidc.env")).text()).toBe("NEW=1\n");
     expect(await modeOf(join(dir, "oidc.env"))).toBe(0o640);
+  });
+
+  test("PUT refuses a read-only file and content over 1 MiB with 422, and writes nothing", async () => {
+    const big = await call("PUT", `${base}/envfiles/big.env`, { content: "A=".padEnd(MAX_ENV_FILE_BYTES + 1, "x") });
+    expect(big.status).toBe(422);
+    expect(big.body.error).toContain("1 MiB");
+    expect(await readdir(dir)).toEqual([]);
+    if (process.geteuid?.() === 0) return;   // root writes a read-only file anyway
+    await Bun.write(join(dir, "locked.env"), "OLD=1\n");
+    await chmod(join(dir, "locked.env"), 0o400);
+    const locked = await call("PUT", `${base}/envfiles/locked.env`, { content: "NEW=1\n" });
+    expect(locked).toEqual({ status: 422, body: { error: "locked.env is read-only; it was not saved" } });
+    expect(await Bun.file(join(dir, "locked.env")).text()).toBe("OLD=1\n");
   });
 
   test("traversal, separators and other names are refused with 422, for reading and writing", async () => {
@@ -348,21 +594,57 @@ describe("routes", () => {
     }
   });
 
+  test("a PUT that fails never undoes a PUT that succeeded while it waited", async () => {
+    const path = join(dir, "race.env");
+    await Bun.write(path, "OLD=1\n");
+    // The successful PUT stalls in its write, holding the file, until the failing one is
+    // waiting behind it; the failing one's write then fails.
+    let writing!: () => void;
+    const started = new Promise<void>(r => { writing = r; });
+    let letWrite!: () => void;
+    const gate = new Promise<void>(r => { letWrite = r; });
+    let gated = false;
+    const realWrite = fileHandleProto.write as (...a: Parameters<FileHandle["write"]>) => ReturnType<FileHandle["write"]>;
+    const spy = spyOn(fileHandleProto, "write").mockImplementation(async function (this: FileHandle, ...args: Parameters<FileHandle["write"]>) {
+      const text = Buffer.isBuffer(args[0]) ? args[0].toString() : "";
+      if (text === "FAIL=1\n") throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+      if (text === "OK=1\n" && !gated) {
+        gated = true;
+        writing();
+        await gate;
+      }
+      return realWrite.apply(this, args);
+    } as FileHandle["write"]);
+    try {
+      const ok = call("PUT", `${base}/envfiles/race.env`, { content: "OK=1\n" });
+      await started;
+      const failing = call("PUT", `${base}/envfiles/race.env`, { content: "FAIL=1\n" });
+      await Bun.sleep(50);
+      letWrite();
+      expect((await ok).status).toBe(200);
+      expect((await failing).status).toBe(500);
+    } finally {
+      letWrite();
+      spy.mockRestore();
+    }
+    expect(await Bun.file(path).text()).toBe("OK=1\n");
+  });
+
   test("a redeploy started during a PUT waits for it, so its rollback cannot erase the write", async () => {
-    await writeFile(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
-    await writeFile(join(dir, "oidc.env"), "OLD=1\n");
+    await Bun.write(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
+    await Bun.write(join(dir, "oidc.env"), "OLD=1\n");
     // The PUT's write stalls until the redeploy has been started.
     let writing!: () => void;
     const started = new Promise<void>(r => { writing = r; });
     let letWrite!: () => void;
     const gate = new Promise<void>(r => { letWrite = r; });
-    const realWrite = fileHandleProto.writeFile;
+    const realWrite = fileHandleProto.write;
     const spies = [
-      spyOn(fileHandleProto, "writeFile").mockImplementation(async function (this: FileHandle, data, options) {
+      spyOn(fileHandleProto, "write").mockImplementation(async function (this: FileHandle, ...args: Parameters<FileHandle["write"]>) {
         writing();
         await gate;
-        await realWrite.call(this, data, options);
-      }),
+        return (realWrite as (...a: Parameters<FileHandle["write"]>) => ReturnType<FileHandle["write"]>).apply(this, args);
+      } as FileHandle["write"]),
       // Docker faked: there, and refusing the new files, so the redeploy rolls back.
       spyOn(commands, "isAvailable").mockResolvedValue(true),
       spyOn(processRunner, "capture").mockResolvedValue({ code: 1, stdout: "", stderr: "rejected" }),
@@ -381,10 +663,63 @@ describe("routes", () => {
       expect(jobs.get(id)?.job.status).toBe("failed");
       // The redeploy saw the PUT's content as the file before it, and put that back.
       expect(await Bun.file(join(dir, "oidc.env")).text()).toBe("PUT=1\n");
+      expect((await readdir(dir)).sort()).toEqual(["docker-compose.yml", "oidc.env"]);
     } finally {
       letWrite();
       for (const spy of spies) spy.mockRestore();
     }
+  });
+
+  test("a redeploy puts back the old bytes of a file it changed, and removes one it created", async () => {
+    await Bun.write(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
+    await Bun.write(join(dir, "oidc.env"), "OLD=1\n");
+    await chmod(join(dir, "oidc.env"), 0o640);
+    const spies = [
+      spyOn(commands, "isAvailable").mockResolvedValue(true),
+      spyOn(processRunner, "capture").mockResolvedValue({ code: 1, stdout: "", stderr: "rejected" }),
+    ];
+    try {
+      const deploy = await call("PUT", `${base}/file`, {
+        content: "services:\n  web:\n    image: nginx\n", envFiles: { "oidc.env": "DEPLOY=1\n", "made.env": "NEW=1\n" },
+      });
+      expect(deploy.status).toBe(202);
+      const id = (deploy.body.job as { id: string }).id;
+      for (let i = 0; i < 400 && jobs.get(id)?.job.status === "running"; i++) await Bun.sleep(5);
+      expect(jobs.get(id)?.job.status).toBe("failed");
+      expect(jobs.get(id)?.log.some(l => l.startsWith("Restored the previous compose and env files"))).toBe(true);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    expect(await Bun.file(join(dir, "oidc.env")).text()).toBe("OLD=1\n");
+    expect(await modeOf(join(dir, "oidc.env"))).toBe(0o640);
+    expect((await readdir(dir)).sort()).toEqual(["docker-compose.yml", "oidc.env"]);
+  });
+
+  test("a redeploy whose env write is refused leaves that name out of its rollback", async () => {
+    await Bun.write(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
+    // Readable, so the redeploy takes its snapshot; refused when written, before a byte goes in.
+    await link(outside, join(dir, "linked.env"));
+    const spies = [
+      spyOn(commands, "isAvailable").mockResolvedValue(true),
+      spyOn(processRunner, "capture").mockResolvedValue({ code: 1, stdout: "", stderr: "rejected" }),
+    ];
+    let log: string[];
+    try {
+      const deploy = await call("PUT", `${base}/file`, {
+        content: "services:\n  web:\n    image: nginx\n", envFiles: { "linked.env": "PWNED=1\n" },
+      });
+      const id = (deploy.body.job as { id: string }).id;
+      for (let i = 0; i < 400 && jobs.get(id)?.job.status === "running"; i++) await Bun.sleep(5);
+      expect(jobs.get(id)?.job.status).toBe("failed");
+      expect(jobs.get(id)?.job.error).toMatch(/other hard links/);
+      log = jobs.get(id)?.log ?? [];
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    // The rollback put back the compose file only; it did not try the refused env file again.
+    expect(log.some(line => line.includes("linked.env") && line.startsWith("Restored"))).toBe(false);
+    expect(log.some(line => line.startsWith("Could not put back"))).toBe(false);
+    expect(await Bun.file(outside).text()).toBe("SECRET=outside\n");
   });
 
   test("PUT into a stack with no folder is 404, and makes no folder", async () => {
@@ -395,7 +730,7 @@ describe("routes", () => {
   });
 
   test("a deploy with an env file name that is not one is refused before any job", async () => {
-    await writeFile(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
+    await Bun.write(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
     // The deploy route needs Docker; say it is there, without asking the real one.
     const available = spyOn(commands, "isAvailable").mockResolvedValue(true);
     try {
@@ -411,7 +746,7 @@ describe("routes", () => {
   });
 
   test("a deploy with env file names that differ only in case is refused before any job", async () => {
-    await writeFile(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
+    await Bun.write(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
     const available = spyOn(commands, "isAvailable").mockResolvedValue(true);
     try {
       const envFiles = { "app.env": "A=1\n", "APP.env": "A=2\n" };
@@ -428,7 +763,7 @@ describe("routes", () => {
   test("a stack named in another case than its folder is 404, for reading and writing", async () => {
     // A job holds the stack by name as given, so `ENVF-STACK` must not reach the folder
     // `envf-stack`, as it would on a case-insensitive filesystem.
-    await writeFile(join(dir, DEFAULT_ENV_FILE), "A=1\n");
+    await Bun.write(join(dir, DEFAULT_ENV_FILE), "A=1\n");
     const other = `/api/compose/stacks/${STACK.toUpperCase()}`;
     expect((await call("GET", `${other}/envfile`)).status).toBe(404);
     expect((await call("GET", `${other}/envfiles/.env`)).status).toBe(404);
@@ -440,7 +775,7 @@ describe("routes", () => {
   });
 
   test("a redeploy of a stack named in another case than its folder is 404, before any job", async () => {
-    await writeFile(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
+    await Bun.write(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
     const available = spyOn(commands, "isAvailable").mockResolvedValue(true);
     try {
       const res = await call("PUT", `/api/compose/stacks/${STACK.toUpperCase()}/file`, {
@@ -462,13 +797,13 @@ describe("routes", () => {
     const inner = join(config.composeFolder, "envf-inner-link");
     await rm(away, { recursive: true, force: true });
     await mkdir(away, { recursive: true });
-    await writeFile(join(away, DEFAULT_ENV_FILE), "SECRET=away\n");
-    await writeFile(join(away, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
+    await Bun.write(join(away, DEFAULT_ENV_FILE), "SECRET=away\n");
+    await Bun.write(join(away, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
     await rm(link, { force: true });
     await symlink(resolve(away), link);
     await rm(inner, { force: true });
     await symlink(resolve(dir), inner);
-    await writeFile(join(dir, DEFAULT_ENV_FILE), "A=1\n");
+    await Bun.write(join(dir, DEFAULT_ENV_FILE), "A=1\n");
     const available = spyOn(commands, "isAvailable").mockResolvedValue(true);
     try {
       const out = "/api/compose/stacks/envf-link";
@@ -494,4 +829,13 @@ describe("routes", () => {
       await rm(away, { recursive: true, force: true });
     }
   });
+});
+
+test("a read-back never loads more than it is to compare: a larger file is refused before it is read", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "anpan-env-readback-"));
+  await Bun.write(join(dir, ".env"), "A=1234567890\n");
+  await expect(readEnvFileBytes(dir, ".env", 5)).rejects.toThrow(/larger than/);
+  expect((await readEnvFileBytes(dir, ".env", 13))?.toString()).toBe("A=1234567890\n");
+  expect((await readEnvFileBytes(dir, ".env"))?.toString()).toBe("A=1234567890\n");
+  await rm(dir, { recursive: true, force: true });
 });

@@ -10,7 +10,7 @@
  *   const report = await commands.doctor();
  */
 
-import { EXTRA_BIN_DIRS, PLATFORM, type Platform } from "./platform";
+import { EXTRA_BIN_DIRS, PLATFORM, SYSTEM_PATH, type Platform } from "./platform";
 
 export interface ToolDef {
   /** Human-readable name shown in doctor output. */
@@ -23,6 +23,11 @@ export interface ToolDef {
   binary: Partial<Record<Platform, string>>;
   /** Short install instructions per OS. */
   installHint: Partial<Record<Platform, string>>;
+  /**
+   * Look the binary up only on this PATH, for a tool whose user does the same (see setpriv):
+   * otherwise the doctor could report one that its user then refuses to run.
+   */
+  searchPath?: string;
 }
 
 /** All external binaries the app may invoke. Keys are stable identifiers. */
@@ -177,6 +182,18 @@ const TOOLS = {
       darwin: "Built-in",
     },
   },
+  setpriv: {
+    name:        "setpriv",
+    description: "Run a command as another user, with that user's groups",
+    feature:     "file manager and stacks — archives and env files in a folder another user owns",
+    binary:      { linux: "setpriv" }, // macOS: the worker drops to the user itself
+    // The file worker runs it as root, so only from folders only root can change.
+    searchPath:  SYSTEM_PATH,
+    installHint: {
+      linux:  "Part of util-linux (apt install util-linux  /  apk add setpriv)",
+      darwin: "Not applicable — the file worker changes user itself on macOS",
+    },
+  },
   ffmpeg: {
     name:        "ffmpeg",
     description: "Audio and video transcoding",
@@ -282,6 +299,8 @@ class CommandRegistry {
   private async probe(id: ToolId): Promise<boolean> {
     const binary = this.bin(id);
     if (!binary) return false;
+    const { searchPath } = this.tools[id] as ToolDef;
+    if (searchPath !== undefined) return Bun.which(binary, { PATH: searchPath }) !== null;
     const result = await Bun.$`which ${binary}`.quiet().nothrow();
     if (result.exitCode === 0) return true;
     // sudo sanitises PATH and drops the sbin dirs; a macOS LaunchAgent gets a minimal

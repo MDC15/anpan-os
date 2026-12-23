@@ -14,7 +14,7 @@
  * mid-install left a stack with neither.
  */
 import { join, dirname, resolve, sep } from "node:path";
-import { chown, mkdir, readdir, realpath, rm, rmdir, stat } from "node:fs/promises";
+import { chown, lstat, mkdir, readdir, realpath, rm, rmdir, stat } from "node:fs/promises";
 import { parse } from "yaml";
 import { config } from "../config";
 import { bins } from "./commands";
@@ -32,8 +32,10 @@ import { PROJECT_NAME_RE } from "../constants/stack";
 import { invalidateOriginCache } from "../plugins/routeDocker";
 import { buildComposeSourceReport, adoptComposeFile, findOrphanServices } from "./compose-source";
 import { updateChecker } from "./update-checker";
-import { EnvFileError, readEnvFile, removeEnvFile, writeEnvFile } from "./env-files";
+import { EnvFileError, MAX_ENV_FILE_BYTES, type FileId } from "./env-files";
+import { removeEnvFileAsOwner, snapshotEnvFileAsOwner, writeEnvFileAsOwner, type EnvFileSnapshot } from "./file-worker/as-owner";
 import { DEFAULT_ENV_FILE, isEnvFileName } from "../constants/env-file";
+import { WorkerRefusalError, WorkerUnavailableError } from "./file-worker/client";
 
 /** Stack metadata a deploy may set: what the home tile and its links show. */
 export interface StackMeta {
@@ -117,9 +119,96 @@ async function readIfExists(path: string): Promise<string | null> {
   return (await file.exists()) ? file.text() : null;
 }
 
+/**
+ * The most of an env file a redeploy reads, as the folder's owner, to build on (`.env`) or
+ * to keep for its rollback: as much as any save may write (see MAX_ENV_FILE_BYTES), so a file
+ * saved through anpan-os can always be kept, and so replaced.
+ */
+const MAX_ENV_READ_BYTES = MAX_ENV_FILE_BYTES;
+
 /** An env file refused for its name or for being a link, as the job's error. */
 function asJobError(err: unknown): never {
   throw err instanceof EnvFileError ? new JobError(err.message) : err;
+}
+
+/**
+ * An env file a redeploy wrote, kept so its rollback can put it back: what it held before, and
+ * as whose (`before.content` null: there was none, and the deploy created it) and, for one it
+ * created, which file the deploy made (see FileId; null until its writer answered).
+ */
+interface WrittenEnvFile {
+  name: string;
+  before: EnvFileSnapshot;
+  made: FileId | null;
+}
+
+/**
+ * Write the env file `name` for a deploy. With `rollback` (a redeploy, which may have to put
+ * it back), it is recorded there before it is tried, with what it held before. With `readAs`
+ * (content built on what was read as the folder's owner), it is written only while the folder
+ * still belongs to that uid (see writeEnvFileAsOwner).
+ *
+ * The write replaces the file whole or not at all, so a write that fails may have happened
+ * (its worker killed after the rename) or not; either way the rollback puts back what the
+ * file held, which is safe to do again. Only a refusal is taken out again: an EnvFileError (a
+ * link, not a regular file, another hard link, another user's file, no permission), a worker
+ * that never started or that did nothing are all decided before anything is written, and a
+ * rollback must not then touch a file the deploy never changed.
+ */
+async function writeForDeploy(
+  dir: string, name: string, content: string, rollback: { before: EnvFileSnapshot; wrote: WrittenEnvFile[] } | null,
+  readAs?: number,
+): Promise<void> {
+  const entry: WrittenEnvFile | null = rollback && { name, before: rollback.before, made: null };
+  if (entry) rollback?.wrote.push(entry);
+  // A file the deploy creates is known by the identity the writer reports, from as soon as it
+  // answers, so a read-back that fails after it still leaves the rollback able to remove it;
+  // then by the identity the read-back saw.
+  const created = entry?.before.content === null ? entry : null;
+  const record = (id: FileId) => { if (created) created.made = id; };
+  try {
+    record(await writeEnvFileAsOwner(dir, name, content, readAs, record));
+  } catch (err) {
+    if (rollback && entry && (err instanceof EnvFileError || err instanceof WorkerUnavailableError || err instanceof WorkerRefusalError)) {
+      rollback.wrote.splice(rollback.wrote.indexOf(entry), 1);
+    }
+    asJobError(err);
+  }
+}
+
+/**
+ * What the env file `name` holds now, as the folder's owner reads it (null content: there is
+ * none), and whose the folder was, for a redeploy to put back if it fails. Read before
+ * anything is written, in memory only, so a file that cannot be read (a link, one the owner
+ * may not read, one too large) fails the deploy with nothing to undo. Never read with root's
+ * rights: the text goes back to the owner's worker if the deploy is rolled back, and only
+ * while the folder is still theirs.
+ */
+async function keepForRollback(dir: string, name: string): Promise<EnvFileSnapshot> {
+  try {
+    return await snapshotEnvFileAsOwner(dir, name, MAX_ENV_READ_BYTES);
+  } catch (err) {
+    if (err instanceof EnvFileError || err instanceof WorkerUnavailableError) asJobError(err);
+    throw new JobError(`${name} could not be read to keep for a rollback, so this deploy changed nothing: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+  }
+}
+
+/**
+ * The stack's `.env` as a redeploy starts from it when it sends none: read as the folder's
+ * owner (see readEnvFileAsOwner), never with root's rights. What the owner may not read, or
+ * a link, is not root's to read for them, and the text goes on to the owner's worker as the
+ * new content; so either is null, and the deploy leaves `.env` as it is unless it is sent
+ * one. A worker that cannot start fails the job, as the writes would. What it read is also
+ * what a rollback puts back.
+ */
+async function readBaseEnv(ctx: JobContext, dir: string): Promise<EnvFileSnapshot | null> {
+  try {
+    return await snapshotEnvFileAsOwner(dir, DEFAULT_ENV_FILE, MAX_ENV_READ_BYTES);
+  } catch (err) {
+    if (err instanceof WorkerUnavailableError) throw err;
+    ctx.log(`${DEFAULT_ENV_FILE} was not read: ${err instanceof Error ? err.message : String(err)}. It is left as it is unless this deploy sends one`);
+    return null;
+  }
 }
 
 /**
@@ -279,20 +368,32 @@ export function ownerFor(env: string, shell: Record<string, string | undefined> 
 }
 
 /**
- * Create the host folders the stack binds under the app data root, owned by $PUID:$PGID.
- *
- * Docker would create a missing bind source itself, but as root, and an image that drops
- * to $PUID then cannot write to its own config folder. Only folders under the data root are
- * created, and only when the path stays there through every symlink on the way; anywhere
- * else on the host is the user's business. A bind with `create_host_path: false` is left
- * alone, as Compose would leave it.
- *
- * Every folder created is pushed onto `created`, deepest first, as it is made, so a failed
- * install can remove them again even when this throws part way.
+ * The owner {@link ownerFor} would find from anpan-os's own environment alone: when it sets
+ * both `PUID` and `PGID` to plain numbers, Compose takes them over any `.env`, so they hold
+ * whatever the file says. Null otherwise.
  */
-async function prepareDataFolders(
-  ctx: JobContext, resolved: unknown, owner: { puid: number; pgid: number }, created: string[],
-): Promise<void> {
+export function ownerFromShell(shell: Record<string, string | undefined> = process.env): { puid: number; pgid: number } | null {
+  const read = (key: string) => {
+    const raw = shell[key]?.trim();
+    return raw !== undefined && /^\d+$/.test(raw) ? Number(raw) : null;
+  };
+  const puid = read("PUID");
+  const pgid = read("PGID");
+  return puid === null || pgid === null ? null : { puid, pgid };
+}
+
+/**
+ * The host folders the stack binds under the app data root that a deploy would create: those
+ * missing now, and only where the path stays under the data root through every symlink on
+ * the way; anywhere else on the host is the user's business. A bind with
+ * `create_host_path: false` is left alone, as Compose would leave it.
+ *
+ * A missing source with a dot in its last part (`config.d`, `app.conf`) is most likely a file
+ * mount, so it is never created, whoever the owner: it comes back in `dotted` instead, as
+ * Docker would still make it a folder as root, which a deploy whose owner is not known refuses
+ * (see unownedFoldersError).
+ */
+async function dataFoldersToCreate(ctx: JobContext, resolved: unknown): Promise<{ folders: string[]; dotted: string[] }> {
   const root = config.appDataRoot;
   const services = (resolved as { services?: Record<string, { volumes?: unknown[] }> } | null)?.services ?? {};
   const sources = new Set<string>();
@@ -304,18 +405,66 @@ async function prepareDataFolders(
       sources.add(vol.source);
     }
   }
-  const asRoot = process.getuid?.() === 0;
+  const folders: string[] = [];
+  const dotted: string[] = [];
   for (const source of sources) {
     if (await exists(source)) continue;
-    // A source with a dot in its last part is most likely a file mount; Docker would make
-    // it a folder, so leave it for the user to create.
-    if (/\.[A-Za-z0-9]+$/.test(source)) continue;
     try {
       resolveWithin(source, root);
     } catch {
       ctx.log(`Skipped ${source}: it leads outside ${root} through a symlink`);
       continue;
     }
+    // A source with a dot in its last part is most likely a file mount; Docker would make
+    // it a folder, so leave it for the user to create.
+    if (/\.[A-Za-z0-9]+$/.test(source)) dotted.push(source);
+    else folders.push(source);
+  }
+  return { folders, dotted };
+}
+
+/**
+ * The job error for a redeploy that would have Docker create `sources` as root: whose they
+ * should be is not known (the stack's `.env` was left unread, so its `PUID`/`PGID` are not
+ * known, and anpan-os's own environment does not set both). None is made as root and given to
+ * a guessed account, which could open a new data folder to the wrong user; nor is Compose left
+ * to make them as root, which no later redeploy would fix, as it never touches a folder that
+ * exists.
+ *
+ * `dotted` (see dataFoldersToCreate) are named too, as Docker would make them folders as root
+ * just the same, with a note that anpan-os never creates them, whoever the owner: they are
+ * for the user to create, as the file or folder each is meant to be.
+ */
+function unownedFoldersError(folders: readonly string[], dotted: readonly string[]): JobError {
+  const sources = [...folders, ...dotted];
+  const one = sources.length === 1;
+  const note = dotted.length === 0 ? "" : `. anpan-os does not create ${dotted.join(", ")} for any owner, as a name with a dot `
+    + `may be meant as a file: create ${dotted.length === 1 ? "it" : "them"} yourself`;
+  return new JobError(
+    `Did not start the stack: ${sources.join(", ")} ${one ? "does" : "do"} not exist yet, and who should own `
+    + `${one ? "it" : "them"} is not known: PUID/PGID come from .env, which could not be read as the stack folder's owner, `
+    + "and anpan-os's own environment does not set both. Docker would create "
+    + `${one ? "it" : "them"} as root. Set PUID and PGID for anpan-os, or make the stack's .env a regular file (not a link) `
+    + `the stack folder's owner can read, then redeploy${note}`,
+  );
+}
+
+/**
+ * Create `sources` (see dataFoldersToCreate), owned by $PUID:$PGID.
+ *
+ * Docker would create a missing bind source itself, but as root, and an image that drops
+ * to $PUID then cannot write to its own config folder.
+ *
+ * Every folder created is pushed onto `created`, deepest first, as it is made, so a failed
+ * install can remove them again even when this throws part way.
+ */
+async function prepareDataFolders(
+  ctx: JobContext, sources: readonly string[], owner: { puid: number; pgid: number }, created: string[],
+): Promise<void> {
+  const root = config.appDataRoot;
+  const asRoot = process.getuid?.() === 0;
+  for (const source of sources) {
+    if (await exists(source)) continue;
     // The folders this creates: from the source up to the first one that already exists,
     // never above the data root. Only those change owner.
     const missing: string[] = [];
@@ -354,16 +503,15 @@ interface InstallProgress {
  * (relative paths and `env_file:` resolve there).
  *
  * When something fails:
- * - A redeploy that fails writing or checking its files restores the previous ones. One that
- *   fails later keeps its new files, which passed the checks and are what the user is trying
- *   to make work.
+ * - A redeploy that fails writing or checking its files, or that would have Docker create a
+ *   data folder whose owner is not known, restores the previous ones. One that fails later
+ *   keeps its new files, which passed the checks and are what the user is trying to make work.
  * - An install undoes everything it did, so pressing Install again works. Otherwise the
  *   folder and row it made would answer "already exists" for a stack that never started.
  */
 export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", req: DeployRequest): Promise<void> {
   const dir = stackDir(req.name);
   const composePath = join(dir, COMPOSE_FILE);
-  const envPath = join(dir, ".env");
 
   if (mode === "install") {
     // Again, now that this job holds the name: another install may have finished since the
@@ -372,15 +520,22 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
     if (refused) throw new JobError(refused.error);
   }
 
+  // What a redeploy may change, as it is now, kept in memory to put back if it fails. The
+  // base .env, sent or not, as the folder's owner reads it: one that is not sent is built on
+  // (and left alone when the owner cannot read it: null); one that is sent must be readable to
+  // be kept for the rollback.
   const previous = mode === "redeploy"
-    ? { compose: await readIfExists(composePath), env: await readIfExists(envPath) }
+    ? {
+      compose: await readIfExists(composePath),
+      env: req.env === undefined ? await readBaseEnv(ctx, dir) : await keepForRollback(dir, DEFAULT_ENV_FILE),
+    }
     : null;
-  // The extra env files as they are, to put back if the new ones are refused. Read before
+  // The extra env files as they are, to put back those the deploy writes. Read before
   // anything is written, so a name that is a link is refused with nothing to undo.
   const extras = Object.entries(req.envFiles ?? {});
-  const previousExtras = new Map<string, string | null>();
+  const previousExtras = new Map<string, EnvFileSnapshot>();
   if (mode === "redeploy") {
-    for (const [name] of extras) previousExtras.set(name, await readEnvFile(dir, name).catch(asJobError));
+    for (const [name] of extras) previousExtras.set(name, await keepForRollback(dir, name));
   }
   const done: InstallProgress = { folder: false, dataDirs: [], row: { wrote: false, before: null }, up: false };
   // The host folders this deploy mounts, held until it ends: a restore of another app must
@@ -395,32 +550,51 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
       await mkdir(dir);
       done.folder = true;
     }
-    const baseEnv = req.env ?? previous?.env ?? "";
+    const oldEnv = previous?.env?.content ?? null;
+    const baseEnv = req.env ?? oldEnv ?? "";
     const { env, added } = withPlatformDefaults(baseEnv, req.compose, req.name);
+    // A `.env` the owner cannot read, and none sent: there is nothing to build on, so it stays
+    // as it is rather than being written from defaults alone.
+    const keepEnv = req.env === undefined && previous !== null && previous.env === null;
 
     let resolved: unknown;
-    // What this deploy wrote, so a failure puts back exactly that.
-    let wroteEnv = false;
-    const wroteExtras: string[] = [];
+    // The bind folders under the data root to create, and whose they are to be (null: not known).
+    let dataFolders: string[] = [];
+    let owner: { puid: number; pgid: number } | null = null;
+    // The env files this deploy wrote, or tried to, so a failure puts back exactly those.
+    const wrote: WrittenEnvFile[] = [];
     try {
       // Inside the restore boundary: a redeploy whose .env write fails after the compose
       // write must not leave the new, unchecked compose file beside the old .env.
       await Bun.write(composePath, req.compose);
-      // An install with nothing to put in .env writes none; a redeploy that had one updates
-      // it, when its content changed. Unchanged, it is left alone: a .env that is a link
-      // keeps working as before, since only a write is refused through one.
-      if ((env || (previous && previous.env !== null)) && env !== previous?.env) {
-        await writeEnvFile(dir, DEFAULT_ENV_FILE, env).catch(asJobError);
-        wroteEnv = true;
+      // An install with nothing to put in .env writes none. A redeploy writes .env, sent or
+      // built on the file it read, only when that changes it: what the file held before the
+      // deploy (the text kept for the rollback) is compared, and an unchanged file is left
+      // alone, as are its inode, its ACL and any single-file mount of it, with nothing to put
+      // back. A .env that is a link and unchanged keeps working, as only a write is refused
+      // through one. That text is the owner's worker's word, so a worker its owner tampered
+      // with could have a change skipped; the owner can change their own file at any time
+      // anyway, so that is out of scope (see docs/per-user-worker.md).
+      const sent = previous !== null && req.env !== undefined;
+      const unchanged = previous?.env?.content === env;
+      if (!unchanged && (sent || (!keepEnv && (env || oldEnv !== null)))) {
+        // A redeploy gets here only with .env kept (sent: read for the rollback; not sent: read
+        // to build on, as keepEnv is false). Checked rather than assumed, as there would be no
+        // putting it back.
+        if (previous && !previous.env) throw new JobError(".env was not kept for a rollback, so this deploy does not write it");
+        // Not sent, the content is built on the text read as the folder's owner: it goes only
+        // to that same owner, as a rollback's does. Sent content is the caller's own.
+        const readAs = sent ? undefined : previous?.env?.ownerUid;
+        await writeForDeploy(dir, DEFAULT_ENV_FILE, env, previous?.env ? { before: previous.env, wrote } : null, readAs);
+        if (added.length > 0) ctx.log(`Added to .env: ${added.join(", ")}`);
       }
-      if (added.length > 0) ctx.log(`Added to .env: ${added.join(", ")}`);
       // Before the check: Compose reads every env_file: while resolving the configuration,
-      // and refuses a missing one that is required.
+      // and refuses a missing one that is required. Each one sent is written unless it holds
+      // that text already, as .env is (the same comparison, the same worker's word).
       for (const [name, content] of extras) {
-        if (previousExtras.get(name) === content) continue;
-        // Recorded once written: a refused write changed nothing there to put back.
-        await writeEnvFile(dir, name, content).catch(asJobError);
-        wroteExtras.push(name);
+        const before = previousExtras.get(name);
+        if (before?.content === content) continue;
+        await writeForDeploy(dir, name, content, previous && before ? { before, wrote } : null);
         ctx.log(`Wrote ${name}`);
       }
 
@@ -432,16 +606,25 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
       if (conflicts.length > 0) throw new JobError(`Port conflict: ${describeConflicts(conflicts)}`);
 
       releasePaths = await holdBindPaths(req.name, mode, resolved);
-    } catch (err) {
-      if (previous) {
-        const envBefore = new Map(previousExtras);
-        if (wroteEnv) envBefore.set(DEFAULT_ENV_FILE, previous.env);
-        await restoreFiles(ctx, dir, previous.compose, [...(wroteEnv ? [DEFAULT_ENV_FILE] : []), ...wroteExtras], envBefore);
+
+      // With `.env` kept unread there is no knowing whose its PUID/PGID make the new folders,
+      // so none is guessed unless anpan-os's own environment sets both, which Compose takes
+      // over `.env` too. Nor is Compose left to make them as root: the deploy stops here,
+      // inside the restore boundary, so its files are put back (see unownedFoldersError).
+      // A missing source with a dot in its name is never created, but Docker would make it a
+      // folder as root all the same: with no owner known, it stops the deploy too.
+      const missing = await dataFoldersToCreate(ctx, resolved);
+      dataFolders = missing.folders;
+      owner = keepEnv ? ownerFromShell() : ownerFor(env);
+      if (owner === null && (missing.folders.length > 0 || missing.dotted.length > 0)) {
+        throw unownedFoldersError(missing.folders, missing.dotted);
       }
+    } catch (err) {
+      if (previous) await restoreFiles(ctx, dir, previous.compose, wrote);
       throw err;
     }
 
-    await prepareDataFolders(ctx, resolved, ownerFor(env), done.dataDirs);
+    if (owner !== null) await prepareDataFolders(ctx, dataFolders, owner, done.dataDirs);
 
     // The row is written before `up`, with managed set, so the stack is anpan-os's from the
     // moment its containers exist, whatever the home page's poll sees first. The row as it
@@ -464,21 +647,24 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
 
 /**
  * Put a redeploy's files back as they were before it wrote them: `compose` (null: there was
- * none to put back), and the env files in `wrote`, each to its content in `before` (null:
- * the deploy created it).
+ * none to put back), and the env files in `wrote`, from what each held before, kept in memory
+ * (see keepForRollback). A file the deploy replaced gets its old content back, written as
+ * any save is (as the folder's owner, whole or not at all), but only while the folder still
+ * belongs to the owner it was read as: the old content is not sent to anyone else. A file it
+ * created is removed,
+ * as the folder's owner, only while it is still the file the deploy made; another file that
+ * took the name since is left, and reported.
  *
  * Every file is attempted whatever happened to the others, as one that cannot be put back
  * must not leave the rest as the refused deploy wrote them. Files the deploy created go
- * first: removing them cannot leave a half-restored file, and once gone Compose no longer
- * reads them. The failures are logged together at the end; the deploy's own error is what
- * the job fails with.
+ * first: once gone, Compose no longer reads them. The failures are logged together at the
+ * end; the deploy's own error is what the job fails with.
  */
 async function restoreFiles(
   ctx: JobContext,
   dir: string,
   compose: string | null,
-  wrote: string[],
-  before: ReadonlyMap<string, string | null>,
+  wrote: readonly WrittenEnvFile[],
 ): Promise<void> {
   const failures: string[] = [];
   const attempt = async (what: string, fn: () => Promise<unknown>) => {
@@ -488,21 +674,31 @@ async function restoreFiles(
       failures.push(`${what}: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
-  const created = wrote.filter(name => (before.get(name) ?? null) === null);
-  const replaced = wrote.filter(name => (before.get(name) ?? null) !== null);
 
-  for (const name of created) await attempt(name, () => removeEnvFile(dir, name));
+  for (const file of wrote.filter(w => w.before.content === null)) {
+    await attempt(file.name, async () => {
+      if (file.made !== null) return removeEnvFileAsOwner(dir, file.name, file.made);
+      // Its write failed before its writer answered, so which file it made is not known.
+      // Nothing there is as it was; anything there is not known to be the deploy's, and is left.
+      const there = await lstat(join(dir, file.name)).then(() => true, (err: unknown) => (err as NodeJS.ErrnoException).code !== "ENOENT");
+      if (there) throw new Error(`${file.name} did not exist before this deploy, whose write of it failed; the file there now may not be the one it made, so it was left`);
+    });
+  }
   if (compose !== null) await attempt(COMPOSE_FILE, () => Bun.write(join(dir, COMPOSE_FILE), compose));
-  for (const name of replaced) await attempt(name, () => writeEnvFile(dir, name, before.get(name)!));
+  // Each only to the owner it was read as: a folder given to someone else since does not get
+  // the old content sent to them (see writeEnvFileAsOwner), and is named below instead.
+  for (const { name, before: { content, ownerUid } } of wrote) {
+    if (content !== null) await attempt(name, () => writeEnvFileAsOwner(dir, name, content, ownerUid));
+  }
 
   if (failures.length > 0) {
     ctx.log(`Could not put back every file as it was; check these by hand:`);
     for (const failure of failures) ctx.log(`  ${failure}`);
     return;
   }
-  const extras = wrote.filter(name => name !== DEFAULT_ENV_FILE);
+  const extras = wrote.filter(w => w.name !== DEFAULT_ENV_FILE);
   ctx.log(extras.length > 0
-    ? `Restored the previous compose and env files (${wrote.join(", ")})`
+    ? `Restored the previous compose and env files (${wrote.map(w => w.name).join(", ")})`
     : "Restored the previous compose and .env files");
 }
 
