@@ -217,7 +217,10 @@ describe("writing", () => {
 
   test("a save whose handle fails to close after the rename still returns the identity of the file it put in place", async () => {
     const path = join(dir, "made.env");
-    const close = spyOn(fileHandleProto, "close").mockImplementation(async () => {
+    // Closed for real, then reported as failed: no handle is left open for the collector.
+    const realClose = fileHandleProto.close as (this: FileHandle) => Promise<void>;
+    const close = spyOn(fileHandleProto, "close").mockImplementation(async function (this: FileHandle) {
+      await realClose.call(this);
       throw Object.assign(new Error("EIO: close failed"), { code: "EIO" });
     });
     let id: string;
