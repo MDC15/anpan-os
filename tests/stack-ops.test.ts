@@ -465,7 +465,7 @@ describe("redeploy", () => {
       expect(job.status).toBe("failed");
       // Named, with the way out; no folder made with a guessed owner, nor left to Docker to make as root.
       expect(job.error).toContain(data);
-      expect(job.error).toContain("Set PUID and PGID for anpan-os, or make the stack's .env readable");
+      expect(job.error).toContain("Set PUID and PGID for anpan-os, or make the stack's .env a regular file (not a link)");
       expect(await exists(data)).toBe(false);
       expect(log.some(l => l.startsWith("Created"))).toBe(false);
       expect(ran.some(c => c.includes(" up"))).toBe(false);

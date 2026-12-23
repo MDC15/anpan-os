@@ -252,7 +252,8 @@ its own workspace; the workspace is now made only after the walk and the opens.
   sent one, fails when a bind folder it would create under the data root is missing and
   anpan-os's own environment does not set both `PUID` and `PGID`; its files are put back. The
   error names the folders and the remedy: set `PUID`/`PGID` for anpan-os, or make the stack's
-  `.env` readable by the folder's owner, then redeploy. Before, Docker created them as root,
+  `.env` a regular file (not a link: a link is refused however readable its target is) that
+  the folder's owner can read, then redeploy. Before, Docker created them as root,
   which no later redeploy fixed.
 - The env file editor refuses to open a file that is not valid UTF-8 (422), as a redeploy
   refuses to change one: shown with U+FFFD in place of each invalid byte, it would be saved

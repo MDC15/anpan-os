@@ -426,8 +426,8 @@ function unownedFoldersError(sources: readonly string[]): JobError {
     `Did not start the stack: ${sources.join(", ")} ${sources.length === 1 ? "does" : "do"} not exist yet, and who should own `
     + `${sources.length === 1 ? "it" : "them"} is not known: PUID/PGID come from .env, which could not be read as the stack folder's owner, `
     + "and anpan-os's own environment does not set both. Docker would create "
-    + `${sources.length === 1 ? "it" : "them"} as root. Set PUID and PGID for anpan-os, or make the stack's .env readable by the `
-    + "stack folder's owner, then redeploy",
+    + `${sources.length === 1 ? "it" : "them"} as root. Set PUID and PGID for anpan-os, or make the stack's .env a regular file (not a link) `
+    + "the stack folder's owner can read, then redeploy",
   );
 }
 
