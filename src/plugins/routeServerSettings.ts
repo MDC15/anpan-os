@@ -1,6 +1,7 @@
 import { Elysia, t, status } from "elysia";
 import { jwt } from "@elysiajs/jwt";
 import { originGuard } from "./originGuard";
+import { imageUploadParse } from "./uploadGuard";
 import { bearerCredential } from "../lib/api-key-auth";
 import {
   AuthSettings, OIDC_CLIENT_ID_MAX, OIDC_ISSUER_MAX, OIDC_LABEL_MAX, OIDC_SECRET_MAX,
@@ -113,12 +114,16 @@ const KIND_NAME: Record<BrandingImageKind, string> = { logo: "logo", background:
  *   PUT /appearance/wallpaper → upload the wallpaper (multipart `file`; PNG, JPEG or WebP, ≤ 5 MB)
  *   DELETE /appearance/wallpaper
  * That is read, by signed-in browsers only, at GET /api/appearance (plugins/routeAppearance).
+ *
+ * The three image uploads (logo, background, wallpaper) are judged from their headers before
+ * the body is parsed: origin, API key, session, a stated Content-Length and the size limit
+ * (plugins/uploadGuard). The size check in each handler stays, to the byte.
  */
 export function serverSettingsPlugin(jwtSecret: string) {
   /** One image's upload handler: refuse by size and by its own bytes, then store it. */
   const uploadImage = (kind: BrandingImageKind) =>
     async ({ session, body }: { session: { user: { username: string } }; body: { file: File } }) => {
-      // The size is known before the bytes are read, so an oversized file is not read at all.
+      // The upload guard has already refused a body far above the limit unread; this is the exact check.
       if (body.file.size > BRANDING_IMAGE_MAX_BYTES[kind]) {
         return status(413, { error: `The ${KIND_NAME[kind]} is larger than ${BRANDING_IMAGE_MAX_BYTES[kind] / (1024 * 1024)} MB` });
       }
@@ -136,7 +141,14 @@ export function serverSettingsPlugin(jwtSecret: string) {
       console.log(`[branding] ${session.user.username} removed the login screen's ${KIND_NAME[kind]}`);
       return await brandingView();
     };
-  const imageBody = { body: t.Object({ file: t.File() }) };
+  /**
+   * The body and the early refusal of an image upload of at most `max` bytes: the size and the
+   * session are judged from the headers, before the body is read (see plugins/uploadGuard).
+   */
+  const imageRoute = (max: number, noun: string) => ({
+    body: t.Object({ file: t.File() }),
+    parse: imageUploadParse(max, noun),
+  });
 
   return new Elysia({ prefix: "/api/settings" })
     .use(originGuard())
@@ -230,9 +242,9 @@ export function serverSettingsPlugin(jwtSecret: string) {
       body: t.Object({ opacity: t.Number(), blur: t.Optional(t.Boolean()) }),
     })
 
-    .put("/branding/logo", uploadImage("logo"), imageBody)
+    .put("/branding/logo", uploadImage("logo"), imageRoute(BRANDING_IMAGE_MAX_BYTES.logo, KIND_NAME.logo))
     .delete("/branding/logo", removeImage("logo"))
-    .put("/branding/background", uploadImage("background"), imageBody)
+    .put("/branding/background", uploadImage("background"), imageRoute(BRANDING_IMAGE_MAX_BYTES.background, KIND_NAME.background))
     .delete("/branding/background", removeImage("background"))
 
     // ── Main app: the wallpaper behind Home, Files and the App Store ───────────
@@ -258,7 +270,7 @@ export function serverSettingsPlugin(jwtSecret: string) {
     })
 
     .put("/appearance/wallpaper", async ({ session, body }) => {
-      // The size is known before the bytes are read, so an oversized file is not read at all.
+      // The upload guard has already refused a body far above the limit unread; this is the exact check.
       if (body.file.size > WALLPAPER_MAX_BYTES) {
         return status(413, { error: `The wallpaper is larger than ${WALLPAPER_MAX_BYTES / (1024 * 1024)} MB` });
       }
@@ -269,7 +281,7 @@ export function serverSettingsPlugin(jwtSecret: string) {
       await Appearance.setWallpaper(bytes);
       console.log(`[appearance] ${session.user.username} set the app's wallpaper`);
       return await appearanceView();
-    }, imageBody)
+    }, imageRoute(WALLPAPER_MAX_BYTES, "wallpaper"))
     .delete("/appearance/wallpaper", async ({ session }) => {
       await Appearance.removeWallpaper();
       console.log(`[appearance] ${session.user.username} removed the app's wallpaper`);

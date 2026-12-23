@@ -1,4 +1,4 @@
-import { rm } from "node:fs/promises";
+import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { db } from "../db/index";
@@ -20,10 +20,19 @@ import { KeyedLock } from "./keyed-lock";
  * verified browser session (plugins/routeAppearance), and an API key can never read it.
  *
  * The record is one JSON value in app_settings, read once and cached until the next save. The
- * picture is one file under RUNTIME_CONFIG_DIR/appearance with a fixed name, so no
- * user-supplied name ever reaches a path. The data model stays open to a picture per page
- * later: the switches are already keyed by page, and a per-page picture would be another file
- * name beside this one and a map next to `wallpaper`.
+ * picture is one file under RUNTIME_CONFIG_DIR/appearance, named by the picture's version
+ * (`wallpaper-<pictureVersion>`), so no user-supplied name ever reaches a path.
+ *
+ * The version in the name is what keeps record and bytes honest. A new picture is written
+ * under its own new name, the record is committed to it, and only then is the old file
+ * deleted: a failed save leaves the old picture untouched, and a reader that holds the record
+ * of version N reads the file of version N or none at all, never the bytes of another. A
+ * record whose file is missing (a restored backup carries the record, not the file) is simply
+ * no picture, and files of any other version are ignored and swept.
+ *
+ * The data model stays open to a picture per page later: the switches are already keyed by
+ * page, and a per-page picture would be another file name beside this one and a map next to
+ * `wallpaper`.
  */
 
 export interface StoredAppearance {
@@ -114,9 +123,17 @@ function appearanceDir(): string {
   return join(envConfig.RUNTIME_CONFIG_DIR, "appearance");
 }
 
-/** The file holding the wallpaper. */
-export function wallpaperPath(): string {
-  return join(appearanceDir(), "wallpaper");
+/** Every name a picture file has had or can have, and the temporary files its writes leave. */
+const PICTURE_FILES = /^(wallpaper(-\d+)?|\.wallpaper(-\d+)?\..+\.tmp)$/;
+
+/** The file name of the picture of `version`. */
+export function wallpaperFileName(version: number): string {
+  return `wallpaper-${version}`;
+}
+
+/** The file holding the wallpaper of `version` (by default, the saved record's). */
+export function wallpaperPath(version: number = Appearance.get().pictureVersion): string {
+  return join(appearanceDir(), wallpaperFileName(version));
 }
 
 /** The URL the wallpaper is shown by, versioned so a change is a new address. */
@@ -131,6 +148,32 @@ export function checkWallpaper(bytes: Uint8Array): { ok: true; type: BrandingIma
 
 /** Changes to the record and its file happen one at a time, so the two never disagree. */
 const lock = new KeyedLock();
+
+/**
+ * Delete the files of every picture but `keep`'s (all of them when null). A file that cannot
+ * be deleted is logged and left: the record is already committed, and an unreferenced file is
+ * ignored by readers, so it must not fail the change that made it stale.
+ */
+async function sweepPictures(keep: number | null): Promise<void> {
+  const dir = appearanceDir();
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+    console.warn(`[appearance] cannot list ${dir}: ${err instanceof Error ? err.message : err}`);
+    return;
+  }
+  const kept = keep === null ? null : wallpaperFileName(keep);
+  for (const name of names) {
+    if (name === kept || !PICTURE_FILES.test(name)) continue;
+    try {
+      await rm(join(dir, name), { force: true });
+    } catch (err) {
+      console.warn(`[appearance] cannot delete ${name}: ${err instanceof Error ? err.message : err}`);
+    }
+  }
+}
 
 /**
  * The saved appearance, cached, and the operations that change it. Static, like Branding:
@@ -177,35 +220,56 @@ export class Appearance {
   }
 
   /**
-   * Store a picture already accepted by {@link checkWallpaper}. The file is written, atomically,
-   * before the record points at it: until then the old one is served whole.
+   * Store a picture already accepted by {@link checkWallpaper}. It is written, atomically,
+   * under the name of the version it will have; then the record is committed to it; and only
+   * then is the previous picture's file deleted. Until the commit the old record and the old
+   * file are what everyone sees, whole; if the commit fails the new file is removed again.
    */
   static setWallpaper(bytes: Uint8Array): Promise<StoredAppearance> {
     return lock.run(KEY, async () => {
-      await writePrivateFile(appearanceDir(), "wallpaper", bytes);
       const current = this.get();
       const version = this.nextVersion(current);
-      this.save({ ...current, wallpaper: true, version, pictureVersion: version });
+      await writePrivateFile(appearanceDir(), wallpaperFileName(version), bytes);
+      try {
+        this.save({ ...current, wallpaper: true, version, pictureVersion: version });
+      } catch (err) {
+        await rm(wallpaperPath(version), { force: true });
+        throw err;
+      }
+      await sweepPictures(version);
       return this.get();
     });
   }
 
-  /** Remove the picture: the record stops advertising it first, then the file goes. */
+  /** Remove the picture: the record stops advertising it first, then the files go. */
   static removeWallpaper(): Promise<StoredAppearance> {
     return lock.run(KEY, async () => {
       const current = this.get();
       this.save({ ...current, wallpaper: false, version: this.nextVersion(current) });
-      await rm(wallpaperPath(), { force: true });
+      await sweepPictures(null);
       return this.get();
     });
   }
 
   /**
-   * What a signed-in browser may see. The picture is advertised only while its file exists: a
-   * restored backup carries the record but not the file, and must not point the page at a 404.
+   * Delete every picture file the record does not name: what a restored backup leaves (the
+   * record changed, the files did not), a failed delete after a replacement, a write cut off
+   * by a crash. Run at start-up, where a restore ends; harmless at any time.
+   */
+  static sweep(): Promise<void> {
+    return lock.run(KEY, async () => {
+      const current = this.get();
+      await sweepPictures(current.wallpaper ? current.pictureVersion : null);
+    });
+  }
+
+  /**
+   * What a signed-in browser may see. The picture is advertised only while the file of its
+   * version exists: a restored backup carries the record but not the file (or the file of an
+   * unrelated version), and must not point the page at a 404.
    */
   static async view(a: StoredAppearance = this.get()): Promise<AppearanceView> {
-    const hasPicture = a.wallpaper && await Bun.file(wallpaperPath()).exists();
+    const hasPicture = a.wallpaper && await Bun.file(wallpaperPath(a.pictureVersion)).exists();
     return {
       wallpaperUrl: hasPicture ? wallpaperUrl(a.pictureVersion) : null,
       pages: { ...a.pages },

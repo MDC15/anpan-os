@@ -1,6 +1,6 @@
 import { Elysia, status } from "elysia";
 import { config } from "../config";
-import { crossSiteRefusal } from "../lib/origin-check";
+import { crossSiteReadRefusal, crossSiteRefusal } from "../lib/origin-check";
 
 /**
  * Refuses state-changing requests sent by another site's page — see crossSiteRefusal.
@@ -20,6 +20,19 @@ export function originGuard() {
       // Thrown, not returned: a transform hook's declared result is void, so a returned
       // response works only by accident and a later Elysia could silently drop it --
       // disabling this check without a sound. Throwing a status is the documented abort.
+      if (refusal) throw status(403, { error: refusal });
+    });
+}
+
+/**
+ * Refuses a READ that another site's page sent, for routes whose answer is private (the app's
+ * wallpaper): see crossSiteReadRefusal. Same hook, same scope and same warning as
+ * {@link originGuard}: never install it globally.
+ */
+export function readOriginGuard() {
+  return new Elysia({ name: "read-origin-guard" })
+    .onTransform({ as: "scoped" }, ({ request }) => {
+      const refusal = crossSiteReadRefusal(request);
       if (refusal) throw status(403, { error: refusal });
     });
 }

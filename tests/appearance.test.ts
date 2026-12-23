@@ -1,16 +1,19 @@
-import { test, expect, describe, beforeAll, afterAll, afterEach } from "bun:test";
+import { test, expect, describe, beforeAll, afterAll, afterEach, spyOn } from "bun:test";
 import { eq } from "drizzle-orm";
-import { readdir, stat } from "node:fs/promises";
-import { dirname } from "node:path";
+import { readFileSync, readdirSync } from "node:fs";
+import { readdir, stat, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { createApp } from "../src/app";
 import { db } from "../src/db/index";
 import { apiKeys, appSettings, users } from "../src/db/schema";
 import { UserStore } from "../src/stores/user-store";
-import { Appearance, checkWallpaper, defaultAppearance, parseAppearance, wallpaperPath } from "../src/lib/appearance";
+import { Appearance, checkWallpaper, defaultAppearance, parseAppearance, wallpaperFileName, wallpaperPath } from "../src/lib/appearance";
 import { API_KEY_SCOPES, keyMayAccess } from "../src/lib/api-key-scope";
 import { toolsFor } from "../src/lib/mcp-tools";
 import { WALLPAPER_MAX_BYTES } from "../src/constants/appearance";
-import { TEST_JWT, extractCookie, loginAs } from "./helpers";
+import { BRANDING_IMAGE_MAX_BYTES } from "../src/constants/branding";
+import { MULTIPART_OVERHEAD } from "../src/plugins/uploadGuard";
+import { TEST_JWT, extractCookie, formInit, loginAs } from "./helpers";
 
 /**
  * The signed-in app's wallpaper: the read that only a browser session may make, the admin
@@ -49,10 +52,10 @@ let cookie = "";
 const admin = (path: string, init: RequestInit = {}) =>
   request(`/api/settings/appearance${path}`, { ...init, headers: { cookie, ...(init.headers ?? {}) } });
 
-function upload(bytes: Uint8Array<ArrayBuffer>, name = "w.png", type = "image/png", headers: Record<string, string> = { cookie }) {
+async function upload(bytes: Uint8Array<ArrayBuffer>, name = "w.png", type = "image/png", headers: Record<string, string> = { cookie }) {
   const form = new FormData();
   form.append("file", new File([bytes], name, { type }));
-  return request("/api/settings/appearance/wallpaper", { method: "PUT", headers, body: form });
+  return request("/api/settings/appearance/wallpaper", { method: "PUT", ...await formInit(form, headers) });
 }
 
 const LOOK = { pages: { home: true, files: true, store: true }, veil: 45, panelOpacity: 80, panelBlur: true };
@@ -309,8 +312,303 @@ describe("uploads", () => {
   });
 });
 
+/** The routes that take one image, with the limit and the name each refusal uses. */
+const UPLOAD_ROUTES = [
+  { path: "/api/settings/branding/logo", max: BRANDING_IMAGE_MAX_BYTES.logo, noun: "logo" },
+  { path: "/api/settings/branding/background", max: BRANDING_IMAGE_MAX_BYTES.background, noun: "background image" },
+  { path: "/api/settings/appearance/wallpaper", max: WALLPAPER_MAX_BYTES, noun: "wallpaper" },
+] as const;
+
+/** A PUT whose body is a stream of `chunks` chunks that counts how many times it was pulled. */
+function streamedPut(path: string, headers: Record<string, string>, chunks = 4) {
+  const read = { pulls: 0 };
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      read.pulls++;
+      if (read.pulls > chunks) controller.close();
+      else controller.enqueue(new Uint8Array(1024));
+    },
+  }, { highWaterMark: 0 });   // pulled only when somebody reads it
+  const response = request(path, { method: "PUT", headers, body, duplex: "half" } as RequestInit);
+  return { response, read };
+}
+
+const FORM_TYPE = "multipart/form-data; boundary=anpan";
+
+describe("an upload is judged by its headers, before its body is read", () => {
+  describe.each(UPLOAD_ROUTES)("$path", ({ path, max, noun }) => {
+    const limit = max + MULTIPART_OVERHEAD;
+
+    test("a Content-Length above the limit is a 413 and the body is never read, with a session", async () => {
+      const { response, read } = streamedPut(path, { cookie, "content-type": FORM_TYPE, "content-length": String(limit + 1) });
+      const res = await response;
+      expect(res.status).toBe(413);
+      expect((await res.json() as { error: string }).error).toBe(`The ${noun} is larger than ${max / (1024 * 1024)} MB`);
+      expect(read.pulls).toBe(0);
+    });
+
+    test("without a session it is a 401, however large, and the body is never read", async () => {
+      const sent: Record<string, string>[] = [
+        { "content-type": FORM_TYPE, "content-length": String(limit + 1) },
+        { cookie: "anpan_session=not-a-token", "content-type": FORM_TYPE, "content-length": "5000000000" },
+      ];
+      for (const headers of sent) {
+        const { response, read } = streamedPut(path, headers);
+        expect((await response).status).toBe(401);
+        expect(read.pulls).toBe(0);
+      }
+    });
+
+    test("an API key and a cross-site page are refused (403) before the body is read, too", async () => {
+      const refused: Record<string, string>[] = [{ authorization: "Bearer anpan_whatever" }, { origin: "https://evil.example" }];
+      for (const extra of refused) {
+        const { response, read } = streamedPut(path, { cookie, ...extra, "content-type": FORM_TYPE, "content-length": String(limit + 1) });
+        expect((await response).status).toBe(403);
+        expect(read.pulls).toBe(0);
+      }
+    });
+
+    test("a body that does not state its size is a 411: chunked, or no Content-Length, and it is never read", async () => {
+      const unsized: Record<string, string>[] = [{ "transfer-encoding": "chunked" }, {}, { "transfer-encoding": "chunked", "content-length": "10" }];
+      for (const extra of unsized) {
+        const { response, read } = streamedPut(path, { cookie, "content-type": FORM_TYPE, ...extra });
+        const res = await response;
+        expect(res.status).toBe(411);
+        expect((await res.json() as { error: string }).error).toContain("Content-Length");
+        expect(read.pulls).toBe(0);
+      }
+    });
+
+    test("a Content-Length that is not a number is a 400", async () => {
+      for (const length of ["abc", "-5", "1e9", "", "12 34"]) {
+        const { response, read } = streamedPut(path, { cookie, "content-type": FORM_TYPE, "content-length": length });
+        expect((await response).status).toBe(400);
+        expect(read.pulls).toBe(0);
+      }
+    });
+
+    test("the multipart overhead is allowed: a Content-Length at the limit goes on to be read, one byte more does not", async () => {
+      const at = streamedPut(path, { cookie, "content-type": FORM_TYPE, "content-length": String(limit) });
+      // Past the guard, the body (a few KB of zeros, not multipart) is read and found malformed: anything but 411/413.
+      expect([411, 413]).not.toContain((await at.response).status);
+      expect(at.read.pulls).toBeGreaterThan(0);
+      const over = streamedPut(path, { cookie, "content-type": FORM_TYPE, "content-length": String(limit + 1) });
+      expect((await over.response).status).toBe(413);
+    });
+  });
+
+  test("nothing was stored by any refused upload", async () => {
+    expect(readdirSync(dirname(wallpaperPath())).filter(n => n.startsWith("wallpaper")).length).toBe(0);
+    expect((await read()).wallpaperUrl).toBeNull();
+  });
+});
+
+describe("on a real listener", () => {
+  const server = createApp(TEST_JWT).listen({ port: 0, hostname: "127.0.0.1" });
+  const port = server.server?.port ?? 0;
+  if (port === 0) throw new Error("the test listener did not start");
+  afterAll(async () => { await server.stop(true); });
+
+  /** What the server first says to `head`, sent as the whole request and with no body after it. */
+  async function firstWords(head: string, then = ""): Promise<string> {
+    let received = "";
+    const done = Promise.withResolvers<string>();
+    const timer = setTimeout(() => done.resolve(`TIMEOUT after: ${received}`), 3000);
+    const socket = await Bun.connect({
+      hostname: "127.0.0.1", port,
+      socket: {
+        data(_socket, data) { received += new TextDecoder().decode(data); if (received.includes("\r\n")) done.resolve(received); },
+        close() { done.resolve(received); },
+        error(_socket, error) { done.reject(error); },
+      },
+    });
+    socket.write(head + then);
+    const words = await done.promise;
+    clearTimeout(timer);
+    socket.end();
+    return words;
+  }
+
+  const head = (extra: string[]) => [
+    "PUT /api/settings/appearance/wallpaper HTTP/1.1", "Host: 127.0.0.1", `Cookie: ${cookie}`, `Content-Type: ${FORM_TYPE}`, ...extra, "", "",
+  ].join("\r\n");
+
+  test("a body announced as 100 MB is refused (413) on its headers alone: the server does not wait for it", async () => {
+    expect(await firstWords(head(["Content-Length: 104857600"]))).toStartWith("HTTP/1.1 413");
+  });
+
+  test("so is one announced by a visitor with no session (401)", async () => {
+    const anonymous = head(["Content-Length: 104857600"]).replace(`Cookie: ${cookie}\r\n`, "");
+    expect(await firstWords(anonymous)).toStartWith("HTTP/1.1 401");
+  });
+
+  test("a chunked body is refused (411) as soon as its first chunk arrives, without waiting for the rest", async () => {
+    expect(await firstWords(head(["Transfer-Encoding: chunked"]), "5\r\nhello\r\n")).toStartWith("HTTP/1.1 411");
+  });
+
+  test("a real client's streamed upload is chunked, so it is refused; its form upload carries a length and works", async () => {
+    const url = `http://127.0.0.1:${port}/api/settings/appearance/wallpaper`;
+    const chunked = await fetch(url, {
+      method: "PUT", headers: { cookie, "content-type": FORM_TYPE },
+      body: new ReadableStream({ start(c) { c.enqueue(new Uint8Array(100)); c.close(); } }), duplex: "half",
+    } as RequestInit);
+    expect(chunked.status).toBe(411);
+
+    const form = new FormData();
+    form.append("file", new File([PNG], "w.png", { type: "image/png" }));
+    const ok = await fetch(url, { method: "PUT", headers: { cookie }, body: form });
+    expect(ok.status).toBe(200);
+    expect(((await ok.json()) as View).wallpaperUrl).toMatch(/^\/api\/appearance\/wallpaper\?v=\d+$/);
+  });
+});
+
+/** The names of the picture files (and their leftovers) in the appearance folder. */
+const pictureFiles = () => {
+  try { return readdirSync(dirname(wallpaperPath())).filter(n => /wallpaper/.test(n)).sort(); } catch { return []; }
+};
+
+/** Make the saved record say what a restored backup would, without touching any file. */
+async function restoreRecord(record: Record<string, unknown>) {
+  const value = JSON.stringify({ ...defaultAppearance(), ...record });
+  await db.insert(appSettings).values({ key: "appearance", value }).onConflictDoUpdate({ target: appSettings.key, set: { value } });
+  Appearance.invalidate();
+}
+
+describe("the picture's file carries its version", () => {
+  test("it is named by the version of the record, and only that file is kept", async () => {
+    expect((await upload(PNG)).status).toBe(200);
+    const first = Appearance.get().pictureVersion;
+    expect(pictureFiles()).toEqual([wallpaperFileName(first)]);
+    expect(wallpaperPath()).toBe(wallpaperPath(first));
+    expect((await upload(JPEG, "w.jpg", "image/jpeg")).status).toBe(200);
+    const second = Appearance.get().pictureVersion;
+    expect(second).toBeGreaterThan(first);
+    expect(pictureFiles()).toEqual([wallpaperFileName(second)]);
+    expect((await stat(wallpaperPath(second))).mode & 0o777).toBe(0o600);
+  });
+
+  test("the new file is written beside the old one and the old one goes only after the record is committed", async () => {
+    expect((await upload(PNG)).status).toBe(200);
+    const old = Appearance.get().pictureVersion;
+    const internals = Appearance as unknown as { save(next: unknown): void };
+    const real = internals.save.bind(Appearance);
+    const seen: { files: string[]; old: Uint8Array } = { files: [], old: new Uint8Array() };
+    const save = spyOn(internals, "save").mockImplementationOnce((next: unknown) => {
+      // The moment of commit: both pictures exist, and the old one still holds the old bytes.
+      seen.files = pictureFiles();
+      seen.old = new Uint8Array(readFileSync(wallpaperPath(old)));
+      real(next);
+    });
+    try {
+      expect((await upload(JPEG, "w.jpg", "image/jpeg")).status).toBe(200);
+    } finally { save.mockRestore(); }
+    expect(seen.files).toHaveLength(2);
+    expect(seen.files).toContain(wallpaperFileName(old));
+    expect(seen.old).toEqual(PNG);
+    expect(pictureFiles()).toEqual([wallpaperFileName(Appearance.get().pictureVersion)]);
+  });
+
+  test("a failed save leaves the old picture, its address and its bytes untouched, and no new file behind", async () => {
+    expect((await upload(PNG)).status).toBe(200);
+    const before = await read();
+    const files = pictureFiles();
+    const save = spyOn(Appearance as unknown as { save(next: unknown): void }, "save").mockImplementationOnce(() => { throw new Error("disk is full"); });
+    const quiet = console.error;
+    console.error = () => {};
+    try {
+      expect((await upload(JPEG, "w.jpg", "image/jpeg")).status).toBe(500);
+    } finally { console.error = quiet; save.mockRestore(); }
+    expect(await read()).toEqual(before);
+    expect(pictureFiles()).toEqual(files);
+    const res = await get(before.wallpaperUrl!);
+    expect(new Uint8Array(await res.arrayBuffer())).toEqual(PNG);
+    // And the lock was released: the next change goes through.
+    expect((await upload(JPEG, "w.jpg", "image/jpeg")).status).toBe(200);
+  });
+
+  test("uploads that arrive together are applied one at a time: one record, one file, and they agree", async () => {
+    const pictures = [PNG, JPEG, WEBP].map(bytes => padded(bytes, 64));
+    const [a, b, c] = await Promise.all([
+      upload(pictures[0]!), upload(pictures[1]!, "w.jpg", "image/jpeg"), upload(pictures[2]!, "w.webp", "image/webp"),
+    ]);
+    expect([a.status, b.status, c.status]).toEqual([200, 200, 200]);
+    const version = Appearance.get().pictureVersion;
+    expect(pictureFiles()).toEqual([wallpaperFileName(version)]);
+    const served = new Uint8Array(await (await get((await read()).wallpaperUrl!)).arrayBuffer());
+    expect(served).toEqual(new Uint8Array(readFileSync(wallpaperPath(version))));
+    expect(pictures.some(p => Bun.deepEquals(p, served))).toBe(true);
+  });
+
+  test("two pictures never share a version, even when stored in the same millisecond: an address names one picture", async () => {
+    const saved = await Promise.all([PNG, JPEG, WEBP].map(bytes => Appearance.setWallpaper(padded(bytes, 64))));
+    const versions = saved.map(a => a.pictureVersion);
+    expect(new Set(versions).size).toBe(3);
+    expect(versions).toEqual([...versions].sort((a, b) => a - b));
+    expect(pictureFiles()).toEqual([wallpaperFileName(Appearance.get().pictureVersion)]);
+  });
+
+  test("removing takes every picture file, whatever their versions", async () => {
+    expect((await upload(PNG)).status).toBe(200);
+    await writeFile(wallpaperPath(7), PNG);
+    expect((await admin("/wallpaper", { method: "DELETE" })).status).toBe(200);
+    expect(pictureFiles()).toEqual([]);
+  });
+});
+
+describe("a restored backup", () => {
+  test("a record for a version whose file is not there is no picture at all, though another version's file is", async () => {
+    // The target already holds a picture of its own (version 111); the backup says version 222.
+    await writeFile(wallpaperPath(111), JPEG);
+    await restoreRecord({ wallpaper: true, pictureVersion: 222, version: 222 });
+    const view = await read();
+    expect(view.wallpaperUrl).toBeNull();
+    expect((await get("/api/appearance/wallpaper")).status).toBe(404);
+    expect((await get("/api/appearance/wallpaper?v=222")).status).toBe(404);
+    expect((await get("/api/appearance/wallpaper?v=111")).status).toBe(404);
+    // The settings the backup carried are still honoured.
+    expect(view.pages).toEqual({ home: true, files: true, store: true });
+  });
+
+  test("the files the record does not name are swept at start-up; the one it names stays", async () => {
+    expect((await upload(PNG)).status).toBe(200);
+    const kept = wallpaperFileName(Appearance.get().pictureVersion);
+    const dir = dirname(wallpaperPath());
+    for (const stray of ["wallpaper", "wallpaper-111", ".wallpaper-5.abc.tmp"]) await writeFile(join(dir, stray), JPEG);
+    await writeFile(join(dir, "notes.txt"), "not ours");
+    await Appearance.sweep();
+    expect(pictureFiles()).toEqual([kept]);
+    expect(readdirSync(dir)).toContain("notes.txt");
+    expect(new Uint8Array(await (await get((await read()).wallpaperUrl!)).arrayBuffer())).toEqual(PNG);
+    await Bun.file(join(dir, "notes.txt")).delete();
+  });
+
+  test("a record with no picture sweeps every file; a folder that is not there is not an error", async () => {
+    await writeFile(wallpaperPath(111), JPEG);
+    await restoreRecord({ wallpaper: false });
+    await Appearance.sweep();
+    expect(pictureFiles()).toEqual([]);
+    await Appearance.sweep();
+  });
+
+  test("the next upload replaces the stranger's file and the picture is the new one", async () => {
+    await writeFile(wallpaperPath(111), JPEG);
+    await restoreRecord({ wallpaper: true, pictureVersion: 222, version: 222 });
+    expect((await upload(PNG)).status).toBe(200);
+    expect(pictureFiles()).toEqual([wallpaperFileName(Appearance.get().pictureVersion)]);
+    expect(new Uint8Array(await (await get((await read()).wallpaperUrl!)).arrayBuffer())).toEqual(PNG);
+  });
+
+  test("when the file of the restored version is there it is the picture: a restore of the same picture", async () => {
+    expect((await upload(PNG)).status).toBe(200);
+    const record = { ...Appearance.get() };
+    Appearance.invalidate();
+    await restoreRecord(record);
+    expect((await read()).wallpaperUrl).toBe(`/api/appearance/wallpaper?v=${record.pictureVersion}`);
+  });
+});
+
 describe("serving the picture", () => {
-  test("the sniffed type, nosniff, a lockdown CSP, and private caching for the current version", async () => {
+  test("the sniffed type, nosniff and a lockdown CSP", async () => {
     // Labelled PNG, really JPEG: served as what the bytes are.
     expect((await upload(JPEG, "b.png", "image/png")).status).toBe(200);
     const url = (await read()).wallpaperUrl!;
@@ -320,18 +618,104 @@ describe("serving the picture", () => {
     expect(res.headers.get("content-type")).toBe("image/jpeg");
     expect(res.headers.get("x-content-type-options")).toBe("nosniff");
     expect(res.headers.get("content-security-policy")).toBe("default-src 'none'");
-    expect(res.headers.get("cache-control")).toBe("private, max-age=31536000, immutable");
     expect(res.headers.get("content-length")).toBe(String(JPEG.length));
   });
 
-  test("a missing or out-of-date version gets the file but is never cached for good", async () => {
-    expect((await upload(PNG)).status).toBe(200);
-    for (const url of ["/api/appearance/wallpaper", "/api/appearance/wallpaper?v=1", "/api/appearance/wallpaper?v="]) {
-      const res = await get(url);
-      expect(res.status).toBe(200);
+  describe("caching never outlives the session", () => {
+    test("private and revalidated on every use, with an ETag naming the version: nothing is kept fresh", async () => {
+      expect((await upload(PNG)).status).toBe(200);
+      const res = await get((await read()).wallpaperUrl!);
       expect(res.headers.get("cache-control")).toBe("private, no-cache");
-      expect(res.headers.get("cache-control")).not.toContain("immutable");
-    }
+      expect(res.headers.get("cache-control")).not.toMatch(/immutable|max-age/);
+      expect(res.headers.get("vary")).toBe("Cookie");
+      expect(res.headers.get("etag")).toBe(`"wallpaper-${Appearance.get().pictureVersion}"`);
+    });
+
+    test("a signed-in revalidation is a 304 with no body, and a stale one gets the picture", async () => {
+      expect((await upload(PNG)).status).toBe(200);
+      const url = (await read()).wallpaperUrl!;
+      const etag = (await get(url)).headers.get("etag")!;
+      for (const header of [etag, `W/${etag}`, `"other", ${etag}`, "*"]) {
+        const res = await get(url, { cookie, "if-none-match": header });
+        expect(res.status).toBe(304);
+        expect(await res.text()).toBe("");
+        expect(res.headers.get("etag")).toBe(etag);
+        expect(res.headers.get("cache-control")).toBe("private, no-cache");
+        expect(res.headers.get("vary")).toBe("Cookie");
+      }
+      const stale = await get(url, { cookie, "if-none-match": '"wallpaper-1"' });
+      expect(stale.status).toBe(200);
+      expect(new Uint8Array(await stale.arrayBuffer())).toEqual(PNG);
+      // A new picture is a new ETag: the old one no longer matches.
+      expect((await upload(JPEG, "w.jpg", "image/jpeg")).status).toBe(200);
+      expect((await get((await read()).wallpaperUrl!, { cookie, "if-none-match": etag })).status).toBe(200);
+    });
+
+    test("signed out, the browser's own cached copy cannot be used: no session is a 401, 304 or not", async () => {
+      expect((await upload(PNG)).status).toBe(200);
+      const url = (await read()).wallpaperUrl!;
+      const etag = (await get(url)).headers.get("etag")!;
+      const signedOut: Record<string, string>[] = [{ "if-none-match": etag }, { "if-none-match": "*" }, { cookie: "anpan_session=", "if-none-match": etag }, { cookie: "anpan_session=not-a-token", "if-none-match": etag }];
+      for (const headers of signedOut) {
+        const res = await get(url, headers);
+        expect(res.status).toBe(401);
+        expect(res.headers.get("etag")).toBeNull();
+      }
+    });
+
+    test("after signing out, the very session that fetched the picture is refused, ETag in hand", async () => {
+      const own = await loginAs();   // a session of its own, so ending it ends nobody else's
+      expect((await upload(PNG)).status).toBe(200);
+      const url = (await read()).wallpaperUrl!;
+      const first = await get(url, { cookie: own });
+      expect(first.status).toBe(200);
+      const etag = first.headers.get("etag")!;
+      expect((await get(url, { cookie: own, "if-none-match": etag })).status).toBe(304);
+      expect((await request("/api/auth/logout", { method: "POST", headers: { cookie: own } })).status).toBe(200);
+      expect((await get(url, { cookie: own, "if-none-match": etag })).status).toBe(401);
+      expect((await get(url, { cookie: own })).status).toBe(401);
+    });
+
+    test("an out-of-date or missing ?v= still gets the current picture, with the current ETag", async () => {
+      expect((await upload(PNG)).status).toBe(200);
+      const etag = (await get((await read()).wallpaperUrl!)).headers.get("etag");
+      for (const url of ["/api/appearance/wallpaper", "/api/appearance/wallpaper?v=1", "/api/appearance/wallpaper?v="]) {
+        const res = await get(url);
+        expect(res.status).toBe(200);
+        expect(res.headers.get("cache-control")).toBe("private, no-cache");
+        expect(res.headers.get("etag")).toBe(etag);
+      }
+    });
+  });
+
+  describe("another site's page may not embed it", () => {
+    test("a cross-site read is refused (403), even with a good session and an ETag", async () => {
+      expect((await upload(PNG)).status).toBe(200);
+      const url = (await read()).wallpaperUrl!;
+      for (const path of ["/api/appearance", url]) {
+        for (const value of ["cross-site", "Cross-Site"]) {
+          const res = await get(path, { cookie, "sec-fetch-site": value });
+          expect(res.status).toBe(403);
+          expect(res.headers.get("etag")).toBeNull();
+        }
+      }
+      expect((await get(url, { cookie, "sec-fetch-site": "cross-site", "if-none-match": "*" })).status).toBe(403);
+    });
+
+    test("same-origin, same-site and a typed address pass, and so does a request that says nothing (curl, a script)", async () => {
+      expect((await upload(PNG)).status).toBe(200);
+      const url = (await read()).wallpaperUrl!;
+      for (const path of ["/api/appearance", url]) {
+        for (const value of ["same-origin", "same-site", "none"]) {
+          expect((await get(path, { cookie, "sec-fetch-site": value })).status).toBe(200);
+        }
+        expect((await get(path, { cookie })).status).toBe(200);
+      }
+    });
+
+    test("refused before the session is looked at: no 401 to tell a signed-out visitor apart", async () => {
+      expect((await get("/api/appearance/wallpaper", { "sec-fetch-site": "cross-site" })).status).toBe(403);
+    });
   });
 
   test("404 JSON when there is none", async () => {

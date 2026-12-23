@@ -3,6 +3,7 @@ import { config } from "./config";
 import { MigrationManager } from "./db/migration-manager";
 import { SettingsStore } from "./stores/settings-store";
 import { AppRepoStore }  from "./stores/app-repo-store";
+import { Appearance } from "./lib/appearance";
 import { createApp } from "./app";
 import { appPlugin } from "./plugins/routeApp";
 import { parseCli, printHelp } from "./cli-parser";
@@ -62,6 +63,8 @@ switch (cli.type) {
 await config.load();
 await MigrationManager.init({ autoMigrate: true });
 await AppRepoStore.seedDefaults();
+// A restored backup brings the wallpaper's record but not its file: drop files the record does not name.
+await Appearance.sweep();
 
 const jwtSecret =
   (config.auth.jwt_secret?.trim().length ?? 0) > 0

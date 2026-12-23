@@ -450,9 +450,17 @@ Remove an image and the anpan icon or the plain background comes back. The title
 
 - **Wallpaper**: PNG, JPEG or WebP, up to 5 MB (the browser shrinks it to at most 1920 px on its longer side first). SVG is not accepted.
 - **Veil**, 0 to 80 %: a layer over the picture in the page's own colour (dark in the dark theme, pale in the light one), so text that sits straight on the picture stays readable.
-- **Panel opacity**, 0 to 100 %, and **blur**: the cards, tiles and bars on the page let the picture show through by this much, with the picture behind them blurred if you like. 100 % is the solid panel the app has without a wallpaper. Menus, dialogs, drawers, notifications and the Music Player always stay solid. The page warns when the opacity is low enough that small text could be hard to read over a very bright or very dark picture, in either theme.
+- **Panel opacity**, 0 to 100 %, and **blur**: the cards, tiles and bars on the page let the picture show through by this much, with the picture behind them blurred if you like. 100 % is the solid panel the app has without a wallpaper. Menus, dialogs, drawers, notifications and the Music Player always stay solid. The page warns when the opacity is low enough that small text could be hard to read over a very bright or very dark picture, in either theme; it judges the faintest grey the pages use for real text (the App Store's taglines among them), not only the main text, so with the veil turned down it asks for more opacity than the default 80 %.
 
-The preview beside the settings shows a sketch of the app in the light or dark theme with whatever is on the page, saved or not. Unlike the login screen's background, the wallpaper is **private**: it is served only to a signed-in browser (never without a session, and never to an API key, whatever its scope), and it is not offered to MCP or the OpenAPI document. The picture is kept in `appearance/` under the runtime directory. It is not part of a system backup (the settings are): after a restore, upload it again.
+The preview beside the settings shows a sketch of the Home page in the light or dark theme with whatever is on the page, saved or not (so it follows Home's switch).
+
+**Private.** Unlike the login screen's background, the wallpaper is served only to a signed-in browser: never without a session, never to an API key whatever its scope, and never to another site's page (a request the browser marks `Sec-Fetch-Site: cross-site` is refused). It is not offered to MCP or the OpenAPI document.
+
+**Caching.** The picture is sent `private, no-cache` with an ETag, so the browser asks the server every time it uses it, and the server answers 401 without a session and 304 ("unchanged") only with one. A browser that signed out may still hold the bytes on disk, but cannot show them without asking, and the answer is no.
+
+**Where it is kept.** In `appearance/` under the runtime directory, as `wallpaper-<version>`: each new picture is a new file, the settings are saved to point at it, and only then is the old file deleted, so a failed save leaves the old picture exactly as it was. A file the settings do not name is ignored, and removed at the next change or start-up. It is not part of a system backup (the settings are). After a **restore** the settings may name a picture whose file is not there: that is treated as no wallpaper (nothing is advertised, nothing 404s in the page), and the next upload sets it again.
+
+**Uploads** are judged from their headers before the body is read: the size limit (the file's, plus a little for the multipart framing), the session and the origin are checked first, and an upload that does not state its size (a chunked body, no `Content-Length`) is refused with 411. Browsers and `curl -F` send a length; a reverse proxy that streams the body chunked to anpan-os must buffer it instead (nginx does by default). The login screen's logo and background uploads work the same way.
 
 ---
 

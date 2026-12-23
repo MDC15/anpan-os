@@ -11,7 +11,7 @@ import { Branding, brandingImagePath, checkImage, checkTitle, machineNameOf, par
 import { API_KEY_SCOPES, keyMayAccess } from "../src/lib/api-key-scope";
 import { toolsFor } from "../src/lib/mcp-tools";
 import { BACKGROUND_MAX_BYTES, BRANDING_TITLE_MAX, LOGO_MAX_BYTES } from "../src/constants/branding";
-import { TEST_JWT, extractCookie, loginAs } from "./helpers";
+import { TEST_JWT, extractCookie, formInit, loginAs } from "./helpers";
 
 /**
  * The login screen's branding: the public read the sign-in page uses, the admin routes that
@@ -42,10 +42,10 @@ let cookie = "";
 const admin = (path: string, init: RequestInit = {}) =>
   request(`/api/settings/branding${path}`, { ...init, headers: { cookie, ...(init.headers ?? {}) } });
 
-function upload(kind: Kind, bytes: Uint8Array<ArrayBuffer>, name = `${kind}.png`, type = "image/png", headers: Record<string, string> = { cookie }) {
+async function upload(kind: Kind, bytes: Uint8Array<ArrayBuffer>, name = `${kind}.png`, type = "image/png", headers: Record<string, string> = { cookie }) {
   const form = new FormData();
   form.append("file", new File([bytes], name, { type }));
-  return request(`/api/settings/branding/${kind}`, { method: "PUT", headers, body: form });
+  return request(`/api/settings/branding/${kind}`, { method: "PUT", ...await formInit(form, headers) });
 }
 
 const setTitle = (title: unknown) =>
