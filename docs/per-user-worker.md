@@ -189,7 +189,9 @@ its own workspace; the workspace is now made only after the walk and the opens.
   place is already theirs.
 - **The owner rule.** An existing file that belongs to another uid than the writer's is
   refused: "belongs to another user; change its owner first". A save never changes who owns
-  a file. A file its owner made read-only (0400) is refused too, before the temporary file is
+  a file. When the save would go to a worker, the server checks this itself first, from the
+  file's metadata, so the new content of a file the owner may not have (a root-only `.env` in
+  their folder) is never sent to the owner's process at all. A file its owner made read-only (0400) is refused too, before the temporary file is
   made ("is read-only; it was not saved"): the rename needs only the folder's rights, so the
   writer asks `access(W_OK)` of the file itself, as the worker (real uid the owner). Root, the
   server in a root folder, may write any file and saves it as before.

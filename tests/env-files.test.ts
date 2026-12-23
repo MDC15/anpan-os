@@ -215,6 +215,22 @@ describe("writing", () => {
     expect((await readdir(dir)).sort()).toEqual(["fifo.env", "folder.env", "linked.env", "sym.env"].filter(n => fifo || n !== "fifo.env"));
   });
 
+  test("a save whose handle fails to close after the rename still returns the identity of the file it put in place", async () => {
+    const path = join(dir, "made.env");
+    const close = spyOn(fileHandleProto, "close").mockImplementation(async () => {
+      throw Object.assign(new Error("EIO: close failed"), { code: "EIO" });
+    });
+    let id: string;
+    try {
+      id = await writeEnvFile(dir, "made.env", "NEW=1\n");
+    } finally {
+      close.mockRestore();
+    }
+    const now = await lstat(path, { bigint: true });
+    expect(id).toBe(`${now.dev}:${now.ino}:${now.ctimeNs}`);
+    expect(await Bun.file(path).text()).toBe("NEW=1\n");
+  });
+
   test("a file that belongs to another user is refused: its owner is never changed by a save", async () => {
     const path = join(dir, "theirs.env");
     await Bun.write(path, "OLD=1\n");

@@ -208,6 +208,8 @@ interface LockedEnvFile {
   heldPath: string;
   /** The uid of the folder's owner, as the folder held: whom `run` works as (root: this process). */
   ownerUid: number;
+  /** Whether `run` hands requests to a worker running as the owner (else this process does them). */
+  byWorker: boolean;
   /** Do `request` as the folder's owner: in a worker, or here for a folder of root's. */
   run(request: EnvRequest): Promise<WorkerReply>;
 }
@@ -263,7 +265,7 @@ async function withEnvFile<T>(given: string, name: string, body: (file: LockedEn
         here = trusted;
       }
       return body({
-        name, dir, heldPath: here, ownerUid: held.stat.uid,
+        name, dir, heldPath: here, ownerUid: held.stat.uid, byWorker: Boolean(who),
         run: async request => {
           if (who) return (await envWorker.run(who, request, { timeoutMs: ENV_WRITE_TIMEOUT_MS })) ?? NOTHING;
           return envHere(request, here);
@@ -318,6 +320,18 @@ export function writeEnvFileAsOwner(
         + "what it held is not handed to another user, so it was not written",
         422,
       );
+    }
+    // The content goes to a process the folder's owner runs. A file at the name that is not
+    // theirs (a root-only .env in their folder, say) would be refused by the writer, but only
+    // after it had the new content: so it is refused here first, from its metadata alone.
+    if (file.byWorker) {
+      const at = await lstat(join(file.heldPath, name)).catch((err: unknown) => {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw err;
+      });
+      if (at && at.uid !== file.ownerUid) {
+        throw new EnvFileError(`${name} belongs to another user; change its owner first. It was not saved`, 422);
+      }
     }
     const { id } = await file.run({ op: "write-env", dir: file.dir, name, content });
     if (id !== null) onWritten?.(id);

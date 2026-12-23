@@ -282,8 +282,11 @@ export async function writeEnvFile(dir: string, name: string, content: string): 
     // The handle is still the file just renamed into place, whatever has taken either name
     // since: its identity is read from it, never by name.
     id = idOf(await handle.stat({ bigint: true }));
-    await handle.close();
+    // The file is whole and in place (synced before the rename): a close that fails must not
+    // lose the identity a rollback needs to remove it again.
+    const done = handle;
     handle = undefined;
+    await done.close().catch(() => {});
   } catch (err) {
     await handle?.close().catch(() => {});
     // rm acts on the entry, so a link swapped in for the temporary file is removed, not its target.

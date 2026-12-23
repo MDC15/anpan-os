@@ -685,6 +685,8 @@ describe.skipIf(process.geteuid?.() !== 0)("as root, the worker is the folder's 
     await expect(writeEnvFileAsOwner(dest, ".env", "A=1\n")).rejects.toThrow(/belongs to another user/);
     expect(await Bun.file(path).text()).toBe("ROOT_SECRET=1\n");
     expect(JSON.stringify(sent)).not.toContain("ROOT_SECRET");
+    // Nor the new content: refused from the file's metadata before anything goes to the worker.
+    expect(sent.filter(r => r.op === "write-env")).toEqual([]);
     expect(readdirSync(dest)).toEqual([".env"]);
   });
 
