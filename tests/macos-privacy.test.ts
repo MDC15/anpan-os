@@ -68,8 +68,16 @@ describe("hint text", () => {
     const msg = denialMessage("/Users/me/Documents/new", "locked", "/opt/anpan", "service", "/Users/me/Documents");
     expect(msg).toContain("/Users/me/Documents/new");
     expect(msg).toContain("its folder /Users/me/Documents is locked");
-    expect(msg).toContain('chflags nouchg "/Users/me/Documents"');
+    expect(msg).toContain("chflags nouchg '/Users/me/Documents'");
     expect(msg).not.toContain("/Users/me/Documents/new is locked");
+  });
+
+  test("the unlock command is a shell-safe literal, whatever the folder is called", () => {
+    const risky = "/Users/me/Documents/$HOME/`id`/$(whoami)/it's";
+    const msg = denialMessage(risky, "locked", "/opt/anpan", "service", risky);
+    // Single-quoted, the embedded single quote closed, escaped and reopened; nothing expands.
+    expect(msg).toContain("chflags nouchg '/Users/me/Documents/$HOME/`id`/$(whoami)/it'\\''s'");
+    expect(msg).not.toContain('chflags nouchg "');
   });
 
   test("a system-protected item is said to be, and no grant is suggested", () => {
@@ -363,6 +371,27 @@ describe("GET /api/files/list", () => {
 });
 
 describe("POST /api/files/mkdir", () => {
+  test("a refusal under a Files root that does not exist yet never looks above that root", async () => {
+    const narrow = join(root, "narrow-not-made");
+    const target = join(narrow, "a", "b");
+    simulate("darwin", target, ["mkdir"]);
+    // The root the Files page is limited to is the one that does not exist; everything above it
+    // (the tests' folder) does, and is "locked": none of that may be looked at or named.
+    const rootSpy = spyOn(config, "filesRoot", "get").mockReturnValue(narrow);
+    restores.push(() => rootSpy.mockRestore());
+    const asked: string[] = [];
+    const realTcc = probes.tcc, realFlags = probes.flags;
+    probes.tcc = async () => { throw errno("EPERM"); };
+    probes.flags = async path => { asked.push(path); return `drwxr-xr-x  2 me  staff  uchg  64 Sep  9 13:52 ${path}`; };
+    restores.push(() => { probes.tcc = realTcc; probes.flags = realFlags; });
+    const { error, status } = await files().mkdir.post({ path: target }, { headers: { cookie } });
+    expect(status).toBe(403);
+    expect(asked.filter(p => !p.startsWith(narrow))).toEqual([]);
+    const msg = errMsg(error?.value);
+    expect(msg).not.toContain(`its folder ${root}`);
+    expect(msg).not.toMatch(/is locked/);
+  });
+
   test("a locked folder is said to be locked when a new folder is refused in it: the lock is on the parent that exists", async () => {
     const parent = join(root, "Documents");
     const target = join(parent, "new2");
@@ -374,7 +403,7 @@ describe("POST /api/files/mkdir", () => {
     const msg = errMsg(error?.value);
     // The folder that exists and carries the flag is the one named as locked, not the one not made.
     expect(msg).toContain(`its folder ${parent} is locked`);
-    expect(msg).toContain(`chflags nouchg "${parent}"`);
+    expect(msg).toContain(`chflags nouchg '${parent}'`);
     expect(msg).not.toContain(`${target} is locked`);
     expect(msg).not.toContain("To fix it");
   });

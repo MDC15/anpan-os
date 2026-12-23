@@ -161,6 +161,15 @@ function withoutDataVolume(path: string): string {
   return path.replace(/^\/System\/Volumes\/Data(?=\/|$)/, "") || "/";
 }
 
+/**
+ * `text` as one literal shell word: in single quotes, which expand nothing ($HOME, backticks,
+ * $(...)), with each single quote inside closed, escaped and reopened. A command shown to be
+ * pasted must do what it says for any folder name.
+ */
+export function shellQuote(text: string): string {
+  return `'${text.replace(/'/g, `'\\''`)}'`;
+}
+
 /** What the grant is, in one paragraph: broad, and why a service can have no narrower one. */
 const GRANT_SCOPE =
   "Full Disk Access is a broad permission: it lets anpan-os (running as root, and used by everyone who can sign in " +
@@ -187,11 +196,12 @@ export function denialMessage(
   item: string = path,
 ): string {
   const subject = item === path ? "the item" : `its folder ${item}`;
+  const target = shellQuote(item);
   switch (cause) {
     case "locked":
       return `macOS refused anpan-os access to ${path} ("Operation not permitted"): ${subject} is locked (the immutable flag, `
         + `Finder's Locked option). Unlock ${item === path ? "it" : "the folder"} (Finder → Get Info → untick Locked, or `
-        + `\`chflags nouchg "${item}"\` in a terminal) and try again. Full Disk Access does not help with this.`;
+        + `\`chflags nouchg ${target}\` in a terminal) and try again. Full Disk Access does not help with this.`;
     case "system":
       return `macOS refused anpan-os access to ${path} ("Operation not permitted"): ${subject} is protected by macOS itself `
         + "(System Integrity Protection), which not even root can change, and nothing can be granted to open it.";

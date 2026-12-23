@@ -261,10 +261,14 @@ function serverError() { return Response.json({ error: "Internal server error" }
  * creation fails before its target exists, and the lock or protection that refused it is on the
  * folder it was made in.
  */
-async function existingAncestor(path: string): Promise<string> {
+async function existingAncestor(path: string): Promise<string | null> {
+  const root = resolve(config.filesRoot);
   for (let p = path; ; p = dirname(p)) {
+    // Never above the Files root: a root that is not there yet (a creation under it is let
+    // through) would otherwise have the folder above it inspected and named to the caller.
+    if (!(root === "/" || p === root || p.startsWith(`${root}/`))) return null;
     if (await lstat(p).then(() => true, () => false)) return p;
-    if (dirname(p) === p) return p;
+    if (dirname(p) === p) return null;
   }
 }
 
@@ -273,10 +277,12 @@ async function privacyBlocked(err: unknown, path: string, op: Operation): Promis
   // Asked at the time, what can be known of why: the same error comes from a locked or
   // system-protected item, which no grant opens, so the message says what the evidence supports.
   // A write is judged by what exists: the file being changed, or, for one being made, its folder.
+  // Nothing inside the Files root to look at: then nothing is looked at, and the answer is the
+  // general one.
   const inspected = op === "write" ? await existingAncestor(path) : path;
-  const [grant, flags] = await Promise.all([fullDiskAccessStatus(), probes.flags(inspected)]);
+  const [grant, flags] = await Promise.all([fullDiskAccessStatus(), inspected ? probes.flags(inspected) : ""]);
   const cause = classifyDenial(path, parseFlags(flags), grant, op);
-  return Response.json({ error: denialMessage(path, cause, process.execPath, host.launchKind, inspected) }, { status: 403 });
+  return Response.json({ error: denialMessage(path, cause, process.execPath, host.launchKind, inspected ?? path) }, { status: 403 });
 }
 
 /** Longest single-line tag value accepted; far past any real title or name. */
