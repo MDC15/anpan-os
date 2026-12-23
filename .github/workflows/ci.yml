@@ -78,8 +78,16 @@ jobs:
   # breaks a release build fails here first. Bun's AOT compiler builds only for the machine
   # it runs on, so each target needs its own; the smoke test then starts the binary, which a
   # cross-compiled build could not do.
+  #
+  # The builds start after the tests so that only one Apple Silicon (macos-latest) job asks
+  # for a runner at a time. With both queued together, one of the two kept being handed no
+  # machine and was cancelled after 15 minutes with no step run, on every branch, while the
+  # other passed. `!cancelled()` keeps the builds running when a test fails: a failing test
+  # and a broken build are different news, and both are worth reporting.
   build:
     name: Build ${{ matrix.target }}
+    needs: test
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false

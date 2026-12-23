@@ -16,10 +16,6 @@ class EnvConfig {
     return EnvConfig.instance;
   }
 
-  get APP_NAME(): string {
-    return Bun.env.APP_NAME ?? "anpan-os";
-  }
-
   /** Set at build time via define. Use process.env to catch build-time defines. */
   get RUN_MODE(): string {
     return process.env.RUN_MODE ?? "";
