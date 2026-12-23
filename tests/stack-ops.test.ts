@@ -7,7 +7,7 @@
  */
 import { test, expect, describe, afterEach, afterAll, beforeEach, spyOn } from "bun:test";
 import { join } from "node:path";
-import { rm, stat, readdir } from "node:fs/promises";
+import { rename, rm, stat, readdir } from "node:fs/promises";
 import { JobManager, processRunner, type JobContext, type JobSummary } from "../src/lib/jobs";
 import { runDeploy, checkInstall, checkRedeploy, runUpdate, runUpdateAll, runMigrate, runRepair, stackDir, ownerFor, ownerFromShell, type DeployRequest } from "../src/lib/stack-ops";
 import * as fsPromises from "node:fs/promises";
@@ -599,8 +599,11 @@ describe("redeploy", () => {
     });
 
     test("a file swapped in for it afterwards is left, and named", async () => {
+      // Moved out of the folder, not deleted: kept alive, its inode cannot be given to the
+      // file that takes its name, so the two can never share an identity.
+      const keptAway = join(stackDir(name), "..", `${name}-gopeed-kept-away.tmp`);
       failReadBack(async path => {
-        await rm(path);
+        await rename(path, keptAway);
         await Bun.write(path, "THEIRS=1\n");
       });
       const { job, log } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: COMPOSE, env: "NEW=1\n", envFiles: { "gopeed.env": "TOKEN=1\n" } }));
@@ -608,6 +611,7 @@ describe("redeploy", () => {
       expect(await Bun.file(join(stackDir(name), "gopeed.env")).text()).toBe("THEIRS=1\n");
       expect(await Bun.file(join(stackDir(name), ".env")).text()).toBe("OLD=1\n");
       expect(log.some(l => l.includes("gopeed.env:") && l.includes("no longer the file this deploy made"))).toBe(true);
+      await rm(keptAway, { force: true });
     });
   });
 
