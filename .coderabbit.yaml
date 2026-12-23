@@ -95,3 +95,6 @@ reviews:
           rollback removes a created one may be removed; a killed write can leave a hidden
           temporary file. Env files are saved by rename, so ACLs and extended attributes on them
           are not kept, by choice.
+        - An admin changing who owns a stack folder (or a Files destination) while a job runs on
+          it: work already under way finishes under the owner it started with, and a later step
+          of that job may refuse. Ownership changes are an admin action, done between jobs.
