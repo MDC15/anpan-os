@@ -2,10 +2,11 @@ import { test, expect, describe, beforeEach, afterEach, spyOn } from "bun:test";
 import { chmodSync, chownSync, existsSync, realpathSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { DEFAULT_ARCHIVE_LIMITS, listZip } from "../src/lib/archives";
+import { DEFAULT_ARCHIVE_LIMITS, listZip, workspaceOptions } from "../src/lib/archives";
 import { EnvFileError } from "../src/lib/env-files";
 import { JobError } from "../src/lib/jobs";
 import { currentIdentity, identityProblem, lookupIdentity } from "../src/lib/file-worker/identity";
+import * as client from "../src/lib/file-worker/client";
 import { WorkerRefusalError, WorkerUnavailableError, fileWorkerPolicy, launchCommand, runInWorker, workerCommand, workerTimings } from "../src/lib/file-worker/client";
 import {
   compressAsOwner, envWorker, extractAsOwner, holdFolder, readEnvFileAsOwner, removeEnvFileAsOwner, trustedPathTo, writeEnvFileAsOwner,
@@ -361,6 +362,31 @@ describe("env files through the worker", () => {
     await removeEnvFileAsOwner(dest, "third.env", third);
   });
 
+  test("a root folder this process cannot hold through /proc is worked in only through a path nobody else can change", async () => {
+    // As root sees it on a system without /proc/self/fd (macOS), in a folder of root's: this
+    // process does the work, by name. dest's folders above are this user's, not root's.
+    workspaceOptions.viaProc = false;
+    const euid = spyOn(process, "geteuid").mockReturnValue(0);
+    const who = spyOn(client, "workerIdentityFor").mockResolvedValue(null);
+    try {
+      await expect(writeEnvFileAsOwner(dest, ".env", "A=1\n")).rejects.toThrow(/other users can change it or a folder above it/);
+      await expect(readEnvFileAsOwner(dest, ".env", 1024)).rejects.toThrow(/other users can change it/);
+    } finally {
+      workspaceOptions.viaProc = true;
+      euid.mockRestore();
+      who.mockRestore();
+    }
+    expect(readdirSync(dest)).toEqual([]);
+    // Not root: unchanged, the kernel holds this process to its own rights.
+    workspaceOptions.viaProc = false;
+    try {
+      await writeEnvFileAsOwner(dest, ".env", "A=1\n");
+    } finally {
+      workspaceOptions.viaProc = true;
+    }
+    expect(await Bun.file(join(dest, ".env")).text()).toBe("A=1\n");
+  });
+
   test("a worker cancelled before the change starts leaves the file alone", async () => {
     const { argv, cwd } = workerCommand();
     const proc = Bun.spawn(argv, { cwd, env: { PATH: process.env.PATH ?? "" }, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
@@ -407,12 +433,21 @@ describe("reading an env file as its folder's owner", () => {
     envWorker.run = async (who, request, host) => { sent.push(request); return realRun(who, request, host); };
     await readEnvFileAsOwner(dest, ".env", 1024);
     expect(sent).toEqual([{ op: "read-env", dir: dest, name: ".env", maxBytes: 1024 }]);
-    // A worker its user tampered with, sending more than it was asked for.
-    envWorker.run = async () => ({ path: null, content: "x".repeat(2000) });
+    // A worker its user tampered with, sending more than it could have read: past three bytes
+    // for each byte asked for (see below).
+    envWorker.run = async () => ({ path: null, content: "x".repeat(3 * 1024 + 1) });
     await expect(readEnvFileAsOwner(dest, ".env", 1024)).rejects.toThrow(/more of \.env than was asked/);
-    // Counted in bytes, not characters: 1024 of these are 3072 bytes.
-    envWorker.run = async () => ({ path: null, content: "€".repeat(1024) });
+    // Counted in bytes, not characters: 1100 of these are 3300 bytes.
+    envWorker.run = async () => ({ path: null, content: "€".repeat(1100) });
     await expect(readEnvFileAsOwner(dest, ".env", 1024)).rejects.toThrow(/more of \.env than was asked/);
+  });
+
+  test("a file within the limit that is not valid UTF-8 is not taken for a worker sending too much", async () => {
+    // Every byte that is not UTF-8 comes back as U+FFFD, three bytes: 1000 bytes read, 3000 sent.
+    await Bun.write(join(dest, ".env"), new Uint8Array(1000).fill(0xff));
+    const text = await readEnvFileAsOwner(dest, ".env", 1024);
+    expect(text).toBe("\uFFFD".repeat(1000));
+    expect(Buffer.byteLength(text ?? "", "utf8")).toBe(3000);
   });
 
   workerTest("a stack folder given as a relative path reaches the worker as the absolute one this process holds", async () => {

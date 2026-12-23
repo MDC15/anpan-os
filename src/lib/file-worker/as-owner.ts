@@ -19,7 +19,7 @@ import { lstat, open, realpath, stat, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { compressToZip, extractArchive, workspaceOptions, type ArchiveLimits, type ArchiveReporter } from "../archives";
 import {
-  assertEnvFileName, readEnvFileBytes, readEnvFileWithId, removeEnvFile, writeEnvFile, type FileId,
+  EnvFileError, assertEnvFileName, readEnvFileBytes, readEnvFileWithId, removeEnvFile, writeEnvFile, type FileId,
 } from "../env-files";
 import { JobError } from "../jobs";
 import { KeyedLock } from "../keyed-lock";
@@ -230,6 +230,12 @@ async function envHere(request: EnvRequest, dir: string): Promise<WorkerReply> {
  * throughout, so a write and the read that checks it are not split by another change made
  * through anpan-os. KeyedLock is not reentrant; `body` uses only what it is given, never the
  * public functions below.
+ *
+ * A folder of root's is worked in by this process. Where it cannot be held through /proc
+ * (macOS), and this process is root, it goes through only a path nobody but root can change
+ * (see trustedPathTo), as an archive job does: O_NOFOLLOW guards only the last name, and a
+ * link swapped in for a folder above would otherwise lead root's reads and writes elsewhere.
+ * Otherwise it is refused.
  */
 async function withEnvFile<T>(given: string, name: string, body: (file: LockedEnvFile) => Promise<T>): Promise<T> {
   // Refused here too, so a bad name never costs a worker.
@@ -242,7 +248,18 @@ async function withEnvFile<T>(given: string, name: string, body: (file: LockedEn
     // Keyed by the folder held rather than its spelling, so two names for one folder share the lock.
     return await envFileLock.run(`${held.stat.dev}:${held.stat.ino}/${name}`, async () => {
       const who = await workerIdentityFor(held.stat);
-      const here = held.path;
+      let here = held.path;
+      if (!who && !held.pinned && process.geteuid?.() === 0) {
+        const trusted = await trustedPathTo(dir, held.stat);
+        if (!trusted) {
+          throw new EnvFileError(
+            "This stack folder belongs to root, and other users can change it or a folder above it; "
+            + "anpan-os does not read or write its env files on this system. Give the folder to a user, or fix its permissions",
+            422,
+          );
+        }
+        here = trusted;
+      }
       return body({
         name, dir, heldPath: here,
         run: async request => {
@@ -292,9 +309,12 @@ export function writeEnvFileAsOwner(dir: string, name: string, content: string):
 export function readEnvFileAsOwner(dir: string, name: string, maxBytes: number): Promise<string | null> {
   return withEnvFile(dir, name, async file => {
     const { content } = await file.run({ op: "read-env", dir: file.dir, name, maxBytes });
-    // A worker's word is checked: what it sends back is never more than was asked for, counted
-    // as the bytes it stands for (a character may take up to four).
-    if (content !== null && Buffer.byteLength(content, "utf8") > maxBytes) throw new Error(`The file worker sent more of ${name} than was asked for`);
+    // A worker's word is checked: what it sends back is bounded by what was asked for. The
+    // worker bounds the bytes it reads to `maxBytes`, then decodes them; each byte that is not
+    // valid UTF-8 becomes U+FFFD, three bytes as UTF-8. So a file within the limit can come
+    // back as up to three times as many, and only more than that is refused here: a looser
+    // bound than the read's own, but still one on what a worker may send.
+    if (content !== null && Buffer.byteLength(content, "utf8") > 3 * maxBytes) throw new Error(`The file worker sent more of ${name} than was asked for`);
     return content;
   });
 }
