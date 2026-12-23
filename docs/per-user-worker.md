@@ -219,8 +219,12 @@ its own workspace; the workspace is now made only after the walk and the opens.
   still belongs to the uid it was read as (taken from the folder held for the read, and
   checked on the folder held for the write, before any content is sent): a folder given to
   another user meanwhile does not get the old text sent to their worker, and the file is
-  named under "check these by hand" instead. A redeploy that sends `.env`, or any other env
-  file (`envFiles`), always writes it (it is still read first, to keep for the rollback). Writes refused before anything was written (an `EnvFileError`, a
+  named under "check these by hand" instead. A `.env` a redeploy is not sent but builds on (the
+  platform defaults added to it) goes by the same rule: written only while the folder still
+  belongs to the uid it was read as, else the deploy fails before any of it is sent, and is
+  rolled back. A redeploy writes an env file (`.env`, sent or built on, and `envFiles`) only
+  when the text differs from what the owner's read found before the deploy; an unchanged one
+  is left as it is (same inode, ACL and file mounts), with nothing to roll back for it. Writes refused before anything was written (an `EnvFileError`, a
   worker that never started, `WorkerUnavailableError`, or did nothing, `WorkerRefusalError`)
   are left out of the rollback.
 
@@ -242,8 +246,14 @@ its own workspace; the workspace is now made only after the walk and the opens.
     keeps the old mount. Env files read through `env_file:` or a folder mount are not affected.
 - An env save over a read-only file, or of more than 1 MiB, is refused with a 422 and
   nothing written. Before, root wrote any file, and the size was not limited.
-- A redeploy writes every env file it is sent, even one that already holds the same text (a
-  new file renamed into place each time, see above).
+- A redeploy replaces only the env files whose text changes: one sent with the text it already
+  holds is not written, so it keeps its inode and ACL (as before #64).
+- A redeploy whose `.env` the folder's owner cannot read (or that is a link), and that is not
+  sent one, fails when a bind folder it would create under the data root is missing and
+  anpan-os's own environment does not set both `PUID` and `PGID`; its files are put back. The
+  error names the folders and the remedy: set `PUID`/`PGID` for anpan-os, or make the stack's
+  `.env` readable by the folder's owner, then redeploy. Before, Docker created them as root,
+  which no later redeploy fixed.
 - The env file editor refuses to open a file that is not valid UTF-8 (422), as a redeploy
   refuses to change one: shown with U+FFFD in place of each invalid byte, it would be saved
   back with other bytes. Before, it opened and saved it that way.
@@ -260,15 +270,17 @@ its own workspace; the workspace is now made only after the walk and the opens.
 - A redeploy sent without `env` now reads the base `.env` as the folder's owner (`read-env`,
   no link followed, at most 1 MiB), and derives the platform defaults from that. A `.env` the
   owner cannot read, or a link, is left as it is (logged) unless the redeploy sends one. Its
-  `PUID`/`PGID` are then not known, so **missing bind folders under the data root are not
-  created** (each is named in the log; Compose makes them as root, as it would without
-  anpan-os), unless anpan-os's own environment sets both `PUID` and `PGID`, which Compose
-  takes over `.env` anyway. Guessing `[apps]` from config.toml could give a new data folder to
-  the wrong account. A redeploy that **sends** `env` always writes it, checked by the
-  server's own read-back: "the file already holds this" is the owner's worker's word, and is
-  not taken for a write (the owner's read of it is only kept for the rollback). The extra env
-  files a redeploy sends are read the same way, as the owner, to keep for the rollback, and are
-  always written and checked too, unchanged or not.
+  `PUID`/`PGID` are then not known, so **a missing bind folder under the data root stops the
+  deploy** before Compose starts (it is rolled back, and the error names the folders), unless
+  anpan-os's own environment sets both `PUID` and `PGID`, which Compose takes over `.env`
+  anyway. Guessing `[apps]` from config.toml could give a new data folder to the wrong
+  account, and leaving it to Compose would make it root's for good: a later redeploy never
+  touches a folder that exists. Bind folders that exist are not affected. A redeploy that
+  **sends** `env`, and the extra env files it sends, are read the same way, as the owner, to
+  keep for the rollback; each is written, and checked by the server's own read-back, only when
+  its text differs from that read. "The file already holds this" is so the owner's worker's
+  word: a worker its owner tampered with could have a change skipped. That is the owner
+  working against their own files (see below), which they can do at any time anyway.
 - On a redeploy sent without `env`, the owner of new bind folders comes from the worker's read
   of `.env` (when no platform default has to be added, nothing is written or read back). A
   folder owner who tampers with their worker could so choose that owner without changing the
@@ -280,7 +292,8 @@ its own workspace; the workspace is now made only after the walk and the opens.
     by hand"), not retried or recovered further.
   - The folder's owner tampering with their own worker or files: they can change their files
     at any time anyway. A tampered `read-env` answer only changes what a rollback of their own
-    file puts back, and what a redeploy without `.env` builds on.
+    file puts back, what a redeploy without `.env` builds on, and whether a redeploy finds an
+    env file unchanged and skips writing it.
   - Another writer racing a write in the owner's folder: a file changed between the
     redeploy's read and the rename is overwritten (and a rollback puts back what was read);
     a created file swapped for another between the identity check and the removal is removed

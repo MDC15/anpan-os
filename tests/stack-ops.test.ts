@@ -448,7 +448,7 @@ describe("redeploy", () => {
     }
   });
 
-  test("a .env left unread names no owner: missing bind folders are not created with a guessed one", async () => {
+  test("a .env left unread names no owner: a missing bind folder stops the deploy, and its files come back", async () => {
     const target = join(stackDir(name), "..", "ops-redeploy-ids.env");
     await Bun.write(target, "PUID=4242\nPGID=4242\n");
     await rm(join(stackDir(name), ".env"));
@@ -459,19 +459,31 @@ describe("redeploy", () => {
     const saved = { PUID: process.env.PUID, PGID: process.env.PGID };
     delete process.env.PUID;
     delete process.env.PGID;
+    const plain = "services:\n  web:\n    image: nginx\n";
     try {
-      const { job, log } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: "services:\n  web:\n    image: nginx\n" }));
-      expect(job.status).toBe("done");
-      // The linked .env is kept as it is, and whose its PUID/PGID are is not known.
+      const { job, log } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: plain, envFiles: { "gopeed.env": "TOKEN=1\n" } }));
+      expect(job.status).toBe("failed");
+      // Named, with the way out; no folder made with a guessed owner, nor left to Docker to make as root.
+      expect(job.error).toContain(data);
+      expect(job.error).toContain("Set PUID and PGID for anpan-os, or make the stack's .env readable");
       expect(await exists(data)).toBe(false);
-      expect(log.some(l => l.startsWith(`Did not create ${data}`) && l.includes("PUID/PGID"))).toBe(true);
       expect(log.some(l => l.startsWith("Created"))).toBe(false);
+      expect(ran.some(c => c.includes(" up"))).toBe(false);
+      // Through the redeploy's rollback: the compose file and env files are as they were.
+      expect(await Bun.file(join(stackDir(name), "docker-compose.yml")).text()).toBe("services:\n  old:\n    image: old\n");
+      expect(await exists(join(stackDir(name), "gopeed.env"))).toBe(false);
+      expect(await Bun.file(target).text()).toBe("PUID=4242\nPGID=4242\n");
+      expect(log.some(l => l.startsWith("Restored the previous"))).toBe(true);
       // Where anpan-os's own environment sets both, Compose takes them over .env: those are used.
       process.env.PUID = "4242";
       process.env.PGID = "4243";
-      const again = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: "services:\n  web:\n    image: nginx\n" }));
+      const again = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: plain }));
       expect(again.job.status).toBe("done");
       expect(await exists(data)).toBe(true);
+      // A bind folder that exists needs no owner: without them again, the deploy goes ahead.
+      delete process.env.PUID;
+      delete process.env.PGID;
+      expect((await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: plain }))).job.status).toBe("done");
     } finally {
       for (const [key, value] of Object.entries(saved)) {
         if (value === undefined) delete process.env[key];
@@ -480,6 +492,28 @@ describe("redeploy", () => {
       await rm(target, { force: true });
       await rm(join(config.appDataRoot, name), { recursive: true, force: true });
     }
+  });
+
+  test("an env file sent unchanged is left alone, inode and all; a changed one is replaced", async () => {
+    const at = (file: string) => join(stackDir(name), file);
+    await Bun.write(at("oidc.env"), "OLD=1\n");
+    await Bun.write(at("gopeed.env"), "OLD=1\n");
+    const inode = async (file: string) => (await stat(at(file))).ino;
+    const before = { env: await inode(".env"), oidc: await inode("oidc.env"), gopeed: await inode("gopeed.env") };
+    const plain = "services:\n  web:\n    image: nginx\n";
+    const envFiles = { "oidc.env": "OLD=1\n", "gopeed.env": "NEW=1\n" };
+    const { job, log } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: plain, env: "OLD=1\n", envFiles }));
+    expect(job.status).toBe("done");
+    expect(await inode(".env")).toBe(before.env);
+    expect(await inode("oidc.env")).toBe(before.oidc);
+    expect(log).not.toContain("Wrote oidc.env");
+    expect(await inode("gopeed.env")).not.toBe(before.gopeed);
+    expect(await Bun.file(at("gopeed.env")).text()).toBe("NEW=1\n");
+    expect(log).toContain("Wrote gopeed.env");
+    // A .env that changes is replaced.
+    expect((await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: plain, env: "NEW=1\n" }))).job.status).toBe("done");
+    expect(await inode(".env")).not.toBe(before.env);
+    expect(await Bun.file(at(".env")).text()).toBe("NEW=1\n");
   });
 
   test("a rollback removes a file the deploy created only while it is still that file", async () => {
@@ -565,38 +599,14 @@ describe("redeploy", () => {
       expect(log).not.toContain("Could not put back every file as it was; check these by hand:");
     });
 
-    workerTest("a .env that is sent is written and checked, whatever the owner's worker says the file holds", async () => {
+    workerTest("an env file sent unchanged costs only the read kept for the rollback: nothing is written", async () => {
+      await Bun.write(join(stackDir(name), "gopeed.env"), "OLD=1\n");
       const plain = "services:\n  web:\n    image: nginx\n";
-      // A worker its user tampered with: asked to read .env, it answers with exactly what the
-      // deploy sends, as if the file held it already.
-      envWorker.run = async (who, request, host) => {
-        sent.push(request);
-        if (request.op === "read-env") return { path: null, recovery: null, content: "NEW=1\n" };
-        return realRun(who, request, host);
-      };
-      const { job } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: plain, env: "NEW=1\n" }));
+      const { job } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: plain, env: "OLD=1\n", envFiles: { "gopeed.env": "OLD=1\n" } }));
       expect(job.status).toBe("done");
-      expect(await Bun.file(join(stackDir(name), ".env")).text()).toBe("NEW=1\n");
-      // Read only to keep for a rollback, never to decide whether to write it.
-      expect(sent.map(r => r.op)).toEqual(["read-env", "write-env"]);
-    });
-
-    workerTest("an env file that is sent is written and checked, whatever the owner's worker says it holds", async () => {
-      const path = join(stackDir(name), "gopeed.env");
-      await Bun.write(path, "OLD=1\n");
-      // A worker its user tampered with: asked to read gopeed.env, it answers with exactly what
-      // the deploy sends, as if the file held it already.
-      envWorker.run = async (who, request, host) => {
-        sent.push(request);
-        if (request.op === "read-env" && request.name === "gopeed.env") return { path: null, content: "NEW=1\n" };
-        return realRun(who, request, host);
-      };
-      const plain = "services:\n  web:\n    image: nginx\n";
-      const { job, log } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: plain, envFiles: { "gopeed.env": "NEW=1\n" } }));
-      expect(job.status).toBe("done");
-      expect(await Bun.file(path).text()).toBe("NEW=1\n");
-      expect(sent.some(r => r.op === "write-env" && r.name === "gopeed.env")).toBe(true);
-      expect(log).toContain("Wrote gopeed.env");
+      // The owner's read is what the content is compared with; the owner tampering with it is
+      // out of scope (they can change their own file at any time anyway).
+      expect(sent.map(r => r.op)).toEqual(["read-env", "read-env"]);
     });
 
     workerTest("a rollback does not send the old content to whoever owns the folder now", async () => {
@@ -627,6 +637,35 @@ describe("redeploy", () => {
       expect(log.some(l => l.includes(".env:") && l.includes("not handed to another user"))).toBe(true);
       // The rest is put back.
       expect(await Bun.file(join(stackDir(name), "docker-compose.yml")).text()).toBe("services:\n  old:\n    image: old\n");
+    });
+
+    workerTest("a .env built on the one read goes only to the owner it was read as", async () => {
+      const probe = await fsPromises.open(join(stackDir(name), ".env"), "r");
+      const proto = Object.getPrototypeOf(probe) as FileHandle;
+      await probe.close();
+      // Once .env has been read, the stack folder is given to another user.
+      let given = false;
+      const realStat = proto.stat as (this: FileHandle, ...args: unknown[]) => Promise<Stats>;
+      spies.push(spyOn(proto, "stat").mockImplementation(async function (this: FileHandle, ...args: unknown[]) {
+        const s = await realStat.apply(this, args);
+        return given && s.isDirectory() ? Object.assign(s, { uid: s.uid + 1 }) : s;
+      } as FileHandle["stat"]));
+      envWorker.run = async (who, request, host) => {
+        sent.push(request);
+        const reply = await realRun(who, request, host);
+        if (request.op === "read-env" && request.name === ".env") given = true;
+        return reply;
+      };
+      // $TZ in the compose file: a platform default is added to what was read, so .env is written.
+      const { job, log } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: COMPOSE }));
+      expect(job.status).toBe("failed");
+      expect(job.error).toContain("not handed to another user");
+      // Refused before anything carrying the old content was sent.
+      expect(sent.some(r => r.op === "write-env")).toBe(false);
+      expect(await Bun.file(join(stackDir(name), ".env")).text()).toBe("OLD=1\n");
+      // The deploy's rollback ran: the compose file is as it was.
+      expect(await Bun.file(join(stackDir(name), "docker-compose.yml")).text()).toBe("services:\n  old:\n    image: old\n");
+      expect(log.some(l => l.startsWith("Restored the previous"))).toBe(true);
     });
 
     workerTest("a .env the owner can read is built on as before: the platform defaults are added to it", async () => {

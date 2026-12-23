@@ -290,10 +290,11 @@ async function withEnvFile<T>(given: string, name: string, body: (file: LockedEn
  *
  * Content over {@link MAX_ENV_FILE_BYTES} is refused before anything is asked of anyone.
  *
- * With `readAs` (a rollback putting back what {@link snapshotEnvFileAsOwner} read), the write
- * goes ahead only while the folder still belongs to that uid: the content was read as them,
- * and is not handed to whoever owns the folder now. Checked on the folder held, which is also
- * what picks the worker, before anything carrying the content is sent; refused, nothing is.
+ * With `readAs` (content that is, or is built on, what {@link snapshotEnvFileAsOwner} read: a
+ * rollback putting it back, a redeploy adding platform defaults to it), the write goes ahead
+ * only while the folder still belongs to that uid: the content was read as them, and is not
+ * handed to whoever owns the folder now. Checked on the folder held, which is also what picks
+ * the worker, before anything carrying the content is sent; refused, nothing is.
  */
 export function writeEnvFileAsOwner(dir: string, name: string, content: string, readAs?: number): Promise<FileId> {
   const size = Buffer.byteLength(content, "utf8");
@@ -306,7 +307,7 @@ export function writeEnvFileAsOwner(dir: string, name: string, content: string, 
     if (readAs !== undefined && file.ownerUid !== readAs) {
       throw new EnvFileError(
         `${name} was read as the stack folder's owner, uid ${readAs}, and the folder now belongs to uid ${file.ownerUid}; `
-        + "what it held is not handed to another user, so it was not put back",
+        + "what it held is not handed to another user, so it was not written",
         422,
       );
     }
