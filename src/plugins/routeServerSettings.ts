@@ -17,6 +17,10 @@ import {
   BRANDING_IMAGE_MAX_BYTES, BRANDING_TITLE_MAX, DEFAULT_BRANDING_TITLE, type BrandingImageKind, CARD_OPACITY_MAX, CARD_OPACITY_MIN, isCardOpacity,
 } from "../constants/branding";
 import { Branding, checkImage, checkTitle } from "../lib/branding";
+import {
+  PANEL_OPACITY_MAX, PANEL_OPACITY_MIN, VEIL_MAX, VEIL_MIN, WALLPAPER_MAX_BYTES, isPanelOpacity, isVeil,
+} from "../constants/appearance";
+import { Appearance, checkWallpaper } from "../lib/appearance";
 
 const cookieSchema = t.Cookie({ anpan_session: t.Optional(t.String()) });
 
@@ -76,6 +80,14 @@ async function brandingView() {
   };
 }
 
+/**
+ * The signed-in app's appearance as the settings page sees it: the same view a signed-in
+ * browser reads at GET /api/appearance (one record for every field, version included).
+ */
+function appearanceView() {
+  return Appearance.view(Appearance.get());
+}
+
 /** What each kind is called in the log. */
 const KIND_NAME: Record<BrandingImageKind, string> = { logo: "logo", background: "background image" };
 
@@ -96,6 +108,11 @@ const KIND_NAME: Record<BrandingImageKind, string> = { logo: "logo", background:
  *   PUT /branding/background  → upload the background (same types, ≤ 5 MB)
  *   DELETE /branding/background
  * What these set is read, without signing in, at GET /api/branding (plugins/routeBranding).
+ *   GET /appearance           → the signed-in app's wallpaper settings; see lib/appearance
+ *   PUT /appearance           → the page switches, the veil, the panels' opacity and blur
+ *   PUT /appearance/wallpaper → upload the wallpaper (multipart `file`; PNG, JPEG or WebP, ≤ 5 MB)
+ *   DELETE /appearance/wallpaper
+ * That is read, by signed-in browsers only, at GET /api/appearance (plugins/routeAppearance).
  */
 export function serverSettingsPlugin(jwtSecret: string) {
   /** One image's upload handler: refuse by size and by its own bytes, then store it. */
@@ -216,5 +233,46 @@ export function serverSettingsPlugin(jwtSecret: string) {
     .put("/branding/logo", uploadImage("logo"), imageBody)
     .delete("/branding/logo", removeImage("logo"))
     .put("/branding/background", uploadImage("background"), imageBody)
-    .delete("/branding/background", removeImage("background"));
+    .delete("/branding/background", removeImage("background"))
+
+    // ── Main app: the wallpaper behind Home, Files and the App Store ───────────
+    .get("/appearance", () => appearanceView())
+
+    .put("/appearance", async ({ session, body }) => {
+      if (!isVeil(body.veil)) {
+        return status(422, { error: `The veil is a whole percentage from ${VEIL_MIN} to ${VEIL_MAX}` });
+      }
+      if (!isPanelOpacity(body.panelOpacity)) {
+        return status(422, { error: `The panels' opacity is a whole percentage from ${PANEL_OPACITY_MIN} to ${PANEL_OPACITY_MAX}` });
+      }
+      await Appearance.setLook({ pages: body.pages, veil: body.veil, panelOpacity: body.panelOpacity, panelBlur: body.panelBlur });
+      console.log(`[appearance] ${session.user.username} set the app's wallpaper look: veil ${body.veil}%, panels ${body.panelOpacity}%${body.panelBlur ? ", blurred" : ""}`);
+      return await appearanceView();
+    }, {
+      body: t.Object({
+        pages: t.Object({ home: t.Boolean(), files: t.Boolean(), store: t.Boolean() }),
+        veil: t.Number(),
+        panelOpacity: t.Number(),
+        panelBlur: t.Boolean(),
+      }),
+    })
+
+    .put("/appearance/wallpaper", async ({ session, body }) => {
+      // The size is known before the bytes are read, so an oversized file is not read at all.
+      if (body.file.size > WALLPAPER_MAX_BYTES) {
+        return status(413, { error: `The wallpaper is larger than ${WALLPAPER_MAX_BYTES / (1024 * 1024)} MB` });
+      }
+      const bytes = new Uint8Array(await body.file.arrayBuffer());
+      // The declared type and file name are the client's say-so; only the bytes decide.
+      const checked = checkWallpaper(bytes);
+      if (!checked.ok) return status(checked.refusal.status, { error: checked.refusal.error });
+      await Appearance.setWallpaper(bytes);
+      console.log(`[appearance] ${session.user.username} set the app's wallpaper`);
+      return await appearanceView();
+    }, imageBody)
+    .delete("/appearance/wallpaper", async ({ session }) => {
+      await Appearance.removeWallpaper();
+      console.log(`[appearance] ${session.user.username} removed the app's wallpaper`);
+      return await appearanceView();
+    });
 }

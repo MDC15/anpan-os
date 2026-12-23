@@ -86,6 +86,12 @@ const MATRIX: Row[] = [
   ["GET",    "/api/settings/auth",                       false, false, false],
   ["PUT",    "/api/settings/auth",                       false, false, false],
   ["GET",    "/api/settings",                            false, false, false],
+  ["GET",    "/api/settings/appearance",                 false, false, false],
+  ["PUT",    "/api/settings/appearance/wallpaper",       false, false, false],
+  ["GET",    "/api/appearance",                          false, false, false],
+  ["GET",    "/api/appearance/wallpaper?v=3",            false, false, false],
+  ["HEAD",   "/api/appearance/wallpaper",                false, false, false],
+  ["GET",    "/api/appearancex",                         false, false, true ],
 
   // A prefix nobody has classified yet is full-only.
   ["GET",    "/api/widgets",                             false, false, true ],

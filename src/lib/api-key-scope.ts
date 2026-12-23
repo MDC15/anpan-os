@@ -61,6 +61,12 @@ export const API_KEY_RULES: readonly ApiKeyRule[] = [
             "open the way in for someone else. Its plugin refuses keys itself as well.",
   },
   {
+    prefix: "/api/appearance", methods: "*", minScope: null,
+    reason: "The app's personal wallpaper is for the person at the browser. Nothing an agent " +
+            "does needs a picture, so no key reads it, whatever its scope; the plugin " +
+            "refuses keys itself as well.",
+  },
+  {
     prefix: "/api/backups", methods: "*", minScope: null,
     reason: "A system backup holds the password hash and the secret sessions are signed " +
             "with, and restoring one brings back old keys and sessions. A key that could " +

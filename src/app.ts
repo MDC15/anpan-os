@@ -24,6 +24,7 @@ import { twoFactorPlugin }  from "./plugins/routeTwoFactor";
 import { oidcPlugin }       from "./plugins/routeOidc";
 import { serverSettingsPlugin } from "./plugins/routeServerSettings";
 import { brandingPlugin }   from "./plugins/routeBranding";
+import { appearancePlugin } from "./plugins/routeAppearance";
 import { INSTANCE_ID }      from "./lib/instance";
 import { openapiPlugin }    from "./plugins/openapi";
 
@@ -109,6 +110,9 @@ export function createApp(jwtSecret: string) {
     // The login screen's title, logo and background, readable before anyone signs in: the one
     // public plugin that is not under /api/auth. See plugins/routeBranding.ts.
     .use(brandingPlugin)
+    // The signed-in app's wallpaper: the opposite of the branding above, readable by a browser
+    // session only. See plugins/routeAppearance.ts.
+    .use(appearancePlugin(jwtSecret))
     .use(apiPlugin(jwtSecret))
     .use(dockerPlugin(jwtSecret))
     .use(composePlugin(jwtSecret))
