@@ -13,6 +13,7 @@ import { DEFAULT_ARCHIVE_LIMITS, archiveKind, compressToZip, extractArchive } fr
 import { parseFile } from "music-metadata";
 import NodeID3 from "node-id3";
 import { ART_MAX_BYTES, ART_TYPES, invalidChange, readEditableTags, removeArt, sniffArtType, writeArt, writeTagChanges } from "../lib/id3-tags";
+import { classifyDenial, denialMessage, fullDiskAccessStatus, host, isPrivacyDenial, parseFlags, probes, type Operation } from "../lib/macos-privacy";
 import { StreamAggregator, drainStream } from "../lib/sse";
 import { abandonUpload, checkChunkQuery, receiveChunk, sweepStaleUploads } from "../lib/chunked-upload";
 import type { SSEMsg } from "../lib/sse";
@@ -250,6 +251,40 @@ function notFound()    { return Response.json({ error: "Not found" },          {
 function tooLarge()    { return Response.json({ error: "File too large" },     { status: 413 }); }
 function serverError() { return Response.json({ error: "Internal server error" }, { status: 500 }); }
 
+/**
+ * The 403 for a path macOS's privacy protection refused, or null when `err` is anything
+ * else. Without it the user saw "Not found" or "Internal server error" for a folder that
+ * is right there and listable over SSH; the message names the cause and the fix.
+ */
+/**
+ * The nearest folder or file that exists on the way to `path`, `path` itself if it does. A refused
+ * creation fails before its target exists, and the lock or protection that refused it is on the
+ * folder it was made in.
+ */
+async function existingAncestor(path: string): Promise<string | null> {
+  const root = resolve(config.filesRoot);
+  for (let p = path; ; p = dirname(p)) {
+    // Never above the Files root: a root that is not there yet (a creation under it is let
+    // through) would otherwise have the folder above it inspected and named to the caller.
+    if (!(root === "/" || p === root || p.startsWith(`${root}/`))) return null;
+    if (await lstat(p).then(() => true, () => false)) return p;
+    if (dirname(p) === p) return null;
+  }
+}
+
+async function privacyBlocked(err: unknown, path: string, op: Operation): Promise<Response | null> {
+  if (!isPrivacyDenial(err)) return null;
+  // Asked at the time, what can be known of why: the same error comes from a locked or
+  // system-protected item, which no grant opens, so the message says what the evidence supports.
+  // A write is judged by what exists: the file being changed, or, for one being made, its folder.
+  // Nothing inside the Files root to look at: then nothing is looked at, and the answer is the
+  // general one.
+  const inspected = op === "write" ? await existingAncestor(path) : path;
+  const [grant, flags] = await Promise.all([fullDiskAccessStatus(), inspected ? probes.flags(inspected) : ""]);
+  const cause = classifyDenial(path, parseFlags(flags), grant, op);
+  return Response.json({ error: denialMessage(path, cause, process.execPath, host.launchKind, inspected ?? path) }, { status: 403 });
+}
+
 /** Longest single-line tag value accepted; far past any real title or name. */
 const TAG_TEXT_MAX = 1024;
 /** Longest comment or lyrics accepted. */
@@ -375,8 +410,8 @@ export function filesPlugin(jwtSecret: string) {
       try { resolved = guardPath(query.path); } catch { return forbidden(); }
       try {
         return await listDir(resolved);
-      } catch {
-        return notFound();
+      } catch (err) {
+        return (await privacyBlocked(err, resolved, "read")) ?? notFound();
       }
     }, { query: t.Object({ path: t.String() }) })
 
@@ -398,8 +433,8 @@ export function filesPlugin(jwtSecret: string) {
         // Text file — enforce a 2 MB read limit
         if (file.size > 2_097_152) return tooLarge();
         return { content: await file.text(), binary: false };
-      } catch {
-        return serverError();
+      } catch (err) {
+        return (await privacyBlocked(err, resolved, "read")) ?? serverError();
       }
     }, { query: t.Object({ path: t.String() }) })
 
@@ -410,8 +445,8 @@ export function filesPlugin(jwtSecret: string) {
       try {
         await Bun.write(resolved, body.content);
         return { ok: true };
-      } catch {
-        return serverError();
+      } catch (err) {
+        return (await privacyBlocked(err, resolved, "write")) ?? serverError();
       }
     }, { body: t.Object({ path: t.String(), content: t.String() }) })
 
@@ -422,8 +457,8 @@ export function filesPlugin(jwtSecret: string) {
       try {
         await mkdir(resolved, { recursive: true });
         return { ok: true };
-      } catch {
-        return serverError();
+      } catch (err) {
+        return (await privacyBlocked(err, resolved, "write")) ?? serverError();
       }
     }, { body: t.Object({ path: t.String() }) })
 
