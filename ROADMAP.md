@@ -1,5 +1,34 @@
 # Roadmap
 
+## v0.18.0 — 2026-12-23
+
+A music player, themes, a login screen and wallpaper of your own, a reworked Files page, and file work done as the folder's owner instead of root.
+
+### New features
+- **Music Player.** It keeps playing while you use the rest of anpan-os: a mini-player bar on every page and a full page at `/music` with the queue and playlists. Open music files or `.m3u`/`.m3u8` playlists from Files, or use Play Next, Add to Queue, Add to Playlist… and Play folder. Media keys and lock-screen controls work, with shuffle and repeat. Playlists are saved per user on the server, and the queue survives a reload
+- **ID3 tag editor.** "Edit ID3 tags…" in Files edits an MP3's title, artist, album, track and disc numbers, genre, composer, lyrics and more, and replaces or removes its cover art. Nothing is written until Save, and only the fields you changed
+- **System, Light and Dark themes.** A switch in the top bar. System follows your computer's setting as it changes, and the choice is kept per browser. Secondary text is much easier to read in both themes
+- **A login screen of your own.** Server settings → Appearance → Login screen sets the title (also used in the browser tab), a logo and a background picture, with the sign-in card's opacity and blur, and shows a live preview of unsaved changes. Handy for telling two servers apart
+- **A wallpaper behind the app.** Appearance → Main app puts one picture behind Home, Files and the App Store, with a switch per page, a veil and see-through panels. The page warns when your choices may make small text hard to read
+- **Edit every env file of a stack.** The stack editor's env tab is now Env Files: `.env` and every other `*.env` the stack reads through `env_file:`, plus + New file. Saving deploys them together with the compose file. The API and the MCP tools can read and write them too
+- **Zip and extract in Files.** Compress to zip, Extract here and Extract to… for `.zip`, `.tar`, `.tar.gz` and `.tgz`, as background jobs with a progress dialog. Nothing is ever overwritten: a name that is taken becomes `name (2)`, and every archive is checked before anything is written
+- **The Files side panel moves to the left,** with Bookmarks above Drives (open, rename, remove, or bookmark the current folder) and Samba in a Sharing card that shows whether it is running. The Samba manager has Shares and Configs tabs. Home goes to your configured start path
+- **A breadcrumb address bar in Files.** Click a folder in the path to open it. Click the empty part of the bar, the pencil, or press Ctrl+L to type a path. Long paths fold into a « menu. The side panel and the file list scroll on their own, and the column header stays in view
+- **File work as the folder's owner.** Extracting or compressing into a folder another user owns, and saving env files in a stack folder a user owns, now run as that user instead of root. A symlink or rename trick in that folder can only reach what its owner already could. Everything else in Files still runs as root. On Linux this needs `setpriv`, which `anpan-os --doctor` checks
+- **HTTP/2, if you want it.** `[server] http2 = true` serves HTTP/2 alongside HTTP/1.1 when TLS is set up. Off by default
+- **macOS Full Disk Access.** When macOS privacy blocks a folder, Files says so and how to grant Full Disk Access, and System Doctor shows whether anpan-os has it
+
+### Bug fixes
+- **Smaller, faster binaries.** Release binaries are built with Bun 1.5 ahead of time, each on its own platform, and every one is started once before it is published. On Linux the server starts about six times faster and uses about a quarter less memory at rest
+- **Env file saves are all or nothing.** A save writes a new file and renames it into place, so a crash leaves the old file or the new one, never half of each. Owner and mode are kept. ACLs and extended attributes on env files are not, and a container that mounts an env file directly (not through `env_file:`) needs to be recreated to see a change
+- **Env files that cannot be saved safely say why.** Saving a read-only env file, one over 1 MiB or one owned by another user, and opening one that is not UTF-8 text, are refused with the reason instead of quietly changing the file
+- **A redeploy leaves unchanged env files alone,** and no longer lets Docker create missing data folders as root when it cannot tell who should own them: it stops and says what to set
+- **Rejected Files settings are undone and reported** instead of staying on screen as if saved
+- **Escape closes only the top dialog,** not every dialog stacked under it
+- **Samba reports refusals.** A refused change with no message is no longer shown as a success, and a failed status check no longer shows as "not patched"
+
+---
+
 ## v0.17.1 — 2026-12-15
 
 anpan-os has its own icon.
