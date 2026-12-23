@@ -202,12 +202,13 @@ const BACKUP_TAG = "anpan-env-backup/2";
 const BACKUP_TAG_V1 = "anpan-env-backup/1";
 
 /**
- * A sidecar's kind once putting its old bytes back has begun: the same width as `present`
- * and `absent`, so the word is overwritten in place with one small write. From then on the
- * file may hold a mixture of old and new that no state of an ordinary write explains, so
- * the sidecar is finished by putting the old bytes back, not by judging the file.
+ * A sidecar's kind once putting its old bytes back has begun: the first letter capitalised
+ * (`Present`, `Absent`). One byte, so the note is a single write that is done or not done,
+ * never a half-written word. From then on the file may hold a mixture of old and new that no
+ * state of an ordinary write explains, so the sidecar is finished by putting the old bytes
+ * back, not by judging the file.
  */
-const RESTORING_KIND = { present: "restore", absent: "remove" } as const;
+const RESTORING_KIND = { present: "Present", absent: "Absent" } as const;
 
 /** A sidecar this call made, still open, so it is removed only while it is still the same file. */
 interface Backup {
@@ -324,9 +325,10 @@ function parseBackup(bytes: Buffer): BackupContent | null {
  */
 async function markRestoring(handle: FileHandle, backup: BackupContent): Promise<void> {
   if (backup.restoring || backup.next === null) return;
-  const word = Buffer.from(RESTORING_KIND[backup.old === null ? "absent" : "present"], "latin1");
+  const letter = Buffer.from(RESTORING_KIND[backup.old === null ? "absent" : "present"].slice(0, 1), "latin1");
   try {
-    await handle.write(word, 0, word.length, BACKUP_TAG.length + 1);
+    const { bytesWritten } = await handle.write(letter, 0, 1, BACKUP_TAG.length + 1);
+    if (bytesWritten !== 1) throw new Error("the sidecar took no byte");
     await handle.sync();
   } catch (err) {
     // Putting the file right matters more than the note: go on, and say what is at risk.
@@ -414,7 +416,11 @@ export async function recoverEnvFile(dir: string, name: string, options: Recover
   );
   let handle: FileHandle;
   try {
-    handle = await open(path, constants.O_RDWR | SAFE_OPEN);
+    handle = await open(path, constants.O_RDWR | SAFE_OPEN).catch(async (err: unknown) => {
+      // A sidecar that is read-only to its owner is still read, and removed; only the note is lost.
+      if (errnoOf(err) !== "EACCES") throw err;
+      return open(path, constants.O_RDONLY | SAFE_OPEN);
+    });
   } catch (err) {
     const code = errnoOf(err);
     if (code === "ENOENT") return "none";

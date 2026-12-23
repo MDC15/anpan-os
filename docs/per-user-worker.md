@@ -193,12 +193,14 @@ Removed, because it existed only since root did the writing everywhere:
     (the write, the read-back or the comparison failed) and (b) a deploy's rollback. `discard:
     true` removes the sidecar without touching the file.
   - **Either way, putting the old bytes back is noted first.** Before a restoration touches the
-    file, the sidecar's kind word is overwritten in place (`present` → `restore`, `absent` →
-    `remove`: the same width, one small write, fsynced) and from then on the sidecar is
-    finished by putting the old bytes back, whatever the file holds. A restoration killed
-    part way leaves a mixture no ordinary write explains; without the note a later settle
-    would read it as a hand edit, keep it and drop the only copy of the old bytes. The note is
-    best effort: if it cannot be written the restoration goes on, with a warning.
+    file, the first letter of the sidecar's kind word is capitalised in place (`present` →
+    `Present`, `absent` → `Absent`: one byte, so one write that is done or not, never a
+    half-written word; fsynced) and from then on the sidecar is finished by putting the old
+    bytes back, whatever the file holds. A restoration killed part way leaves a mixture no
+    ordinary write explains; without the note a later settle would read it as a hand edit,
+    keep it and drop the only copy of the old bytes. The note is best effort: if it cannot be
+    written (a sidecar that is read-only to its owner is still read and removed) the
+    restoration goes on, with a warning.
   - **First-version sidecars** (`anpan-env-backup/1 present <len>` and the old bytes, or
     `absent 0`; only ever on unreleased builds of this branch) hold no "to be written" content,
     so they are never judged by the file: their old bytes are put back, then the sidecar goes.

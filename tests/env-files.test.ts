@@ -269,7 +269,7 @@ describe("writing", () => {
     // The sidecar's own write works; the env file's does not.
     const realWrite = fileHandleProto.write as (...a: Parameters<FileHandle["write"]>) => ReturnType<FileHandle["write"]>;
     const spy = spyOn(fileHandleProto, "write").mockImplementation(async function (this: FileHandle, ...args: Parameters<FileHandle["write"]>) {
-      if (Buffer.isBuffer(args[0]) && /^(anpan-env-backup\/|remove$)/.test(args[0].toString("latin1"))) return realWrite.apply(this, args);
+      if (Buffer.isBuffer(args[0]) && /^(anpan-env-backup\/|A$)/.test(args[0].toString("latin1"))) return realWrite.apply(this, args);
       throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
     } as FileHandle["write"]);
     // The folder is this process's own, so the save runs in this process, where the spy reaches
@@ -555,16 +555,34 @@ describe("the sidecar a write keeps beside the file", () => {
     }
     // The old bytes over the tail of the new ones: no state of an ordinary write.
     expect(await Bun.file(path).text()).not.toBe("OLD=1\n");
-    expect(await Bun.file(backupOf("resume.env")).text()).toStartWith("anpan-env-backup/2 restore 6 ");
+    expect(await Bun.file(backupOf("resume.env")).text()).toStartWith("anpan-env-backup/2 Present 6 ");
     // Not a hand edit: the next settle finishes it.
     expect(await recoverEnvFile(dir, "resume.env")).toBe("restored");
     expect(await Bun.file(path).text()).toBe("OLD=1\n");
     expect(await readdir(dir)).toEqual(["resume.env"]);
   });
 
+  test("a sidecar its owner cannot write is still read and removed: only the note is lost", async () => {
+    // Root writes through any mode; the fallback is for everyone else.
+    if (process.getuid?.() === 0) return;
+    const path = join(dir, "ro.env");
+    await Bun.write(path, "OLD=1\n");
+    await writeEnvFile(dir, "ro.env", "NEW=1\n");
+    await chmod(backupOf("ro.env"), 0o400);
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await recoverEnvFile(dir, "ro.env", { force: true })).toBe("restored");
+      expect(warn).toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+    expect(await Bun.file(path).text()).toBe("OLD=1\n");
+    expect(await readdir(dir)).toEqual(["ro.env"]);
+  });
+
   test("a created file whose removal was begun is removed by the next settle, whatever it holds", async () => {
     await writeEnvFile(dir, "gone.env", "NEW=1\n");
-    await Bun.write(backupOf("gone.env"), "anpan-env-backup/2 remove 0 6\nNEW=1\n");
+    await Bun.write(backupOf("gone.env"), "anpan-env-backup/2 Absent 0 6\nNEW=1\n");
     await Bun.write(join(dir, "gone.env"), "NEW");
     expect(await recoverEnvFile(dir, "gone.env")).toBe("removed");
     expect(await readdir(dir)).toEqual([]);
