@@ -94,7 +94,7 @@ async function perform(request: WorkerRequest, reporter: WorkerReporter): Promis
     case "recover-env":
       reporter.throwIfCancelled();
       // What it found and did goes back: a restoration that found no sidecar is not one.
-      return { path: null, recovery: await recoverEnvFile(request.dir, request.name, { discard: request.discard, force: request.force }) };
+      return { path: null, recovery: await recoverEnvFile(request.dir, request.name, { discard: request.discard, force: request.force, next: request.next }) };
     case "read-env": {
       reporter.throwIfCancelled();
       const bytes = await readEnvFileBytes(request.dir, request.name, request.maxBytes);

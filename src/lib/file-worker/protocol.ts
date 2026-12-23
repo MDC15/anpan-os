@@ -11,6 +11,7 @@
  * input: each message is shape-checked and length-capped, and none of it decides anything
  * beyond the job's log, its commit and its reported outcome.
  */
+import { isAbsolute } from "node:path";
 import type { ArchiveLimits } from "../archives";
 import type { Recovery } from "../env-files";
 
@@ -24,7 +25,11 @@ export interface Identity {
   name: string | null;
 }
 
-/** One operation a worker does. Paths are absolute, as the server resolved them. */
+/**
+ * One operation a worker does. Paths are absolute, as the server resolved them: a worker starts
+ * in `/`, so a relative one would name another place. An env file request whose folder is not
+ * absolute is not one (see isRequest).
+ */
 export type WorkerRequest =
   | { op: "extract"; archive: string; destDir: string; limits: ArchiveLimits; root: string }
   | { op: "compress"; sources: string[]; destDir: string; limits: ArchiveLimits; root: string }
@@ -37,9 +42,10 @@ export type WorkerRequest =
   | { op: "read-env"; dir: string; name: string; maxBytes: number }
   /**
    * Settle an env file's sidecar by the file's state; with `force` put the old content back
-   * whatever the file holds, with `discard` only drop the sidecar (see recoverEnvFile).
+   * whatever the file holds, with `discard` only drop the sidecar (see recoverEnvFile). `next`,
+   * the SHA-256 (hex) of what a failed write was writing, binds a forced recovery to that write.
    */
-  | { op: "recover-env"; dir: string; name: string; discard: boolean; force: boolean };
+  | { op: "recover-env"; dir: string; name: string; discard: boolean; force: boolean; next?: string };
 
 /** The first line the server sends. */
 export interface WorkerHello {
@@ -117,6 +123,12 @@ function isLimits(value: unknown): value is ArchiveLimits {
 
 const isString = (value: unknown): value is string => typeof value === "string";
 
+/** An absolute path: the folder of an env file request (see WorkerRequest). */
+const isAbsolutePath = (value: unknown): value is string => isString(value) && isAbsolute(value);
+
+/** A SHA-256 digest as hex: what binds a forced recovery to its write. */
+const isDigest = (value: unknown): value is string => isString(value) && /^[0-9a-f]{64}$/.test(value);
+
 function isRequest(value: unknown): value is WorkerRequest {
   if (!isRecord(value)) return false;
   switch (value.op) {
@@ -126,11 +138,12 @@ function isRequest(value: unknown): value is WorkerRequest {
       return Array.isArray(value.sources) && value.sources.every(isString)
         && isString(value.destDir) && isLimits(value.limits) && isString(value.root);
     case "write-env":
-      return isString(value.dir) && isString(value.name) && isString(value.content);
+      return isAbsolutePath(value.dir) && isString(value.name) && isString(value.content);
     case "recover-env":
-      return isString(value.dir) && isString(value.name) && typeof value.discard === "boolean" && typeof value.force === "boolean";
+      return isAbsolutePath(value.dir) && isString(value.name) && typeof value.discard === "boolean" && typeof value.force === "boolean"
+        && (value.next === undefined || isDigest(value.next));
     case "read-env":
-      return isString(value.dir) && isString(value.name) && isId(value.maxBytes);
+      return isAbsolutePath(value.dir) && isString(value.name) && isId(value.maxBytes);
     default:
       return false;
   }
