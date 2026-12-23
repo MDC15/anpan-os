@@ -9,7 +9,8 @@ import { test, expect, describe, beforeAll, beforeEach, afterAll, spyOn } from "
 import { join, resolve } from "node:path";
 import { mkdtempSync, type Stats } from "node:fs";
 import { tmpdir } from "node:os";
-import { chown, link, lstat, mkdir, open, readdir, rm, stat, symlink, chmod, type FileHandle } from "node:fs/promises";
+import { chown, link, lstat, mkdir, open, readdir, rename, rm, stat, symlink, chmod, type FileHandle } from "node:fs/promises";
+import * as fsPromises from "node:fs/promises";
 import { createApp } from "../src/app";
 import { TEST_JWT, loginAs } from "./helpers";
 import { DEFAULT_ENV_FILE, envFileRefs, isEnvFileName, sortEnvFiles } from "../src/constants/env-file";
@@ -398,6 +399,15 @@ describe("telling what a sidecar's write left (classifyEnvBackup)", () => {
   });
 });
 
+/** As if removing a sidecar failed, whatever the cause; every other removal is done. */
+function failRemovingSidecars() {
+  const real = fsPromises.rm;
+  return spyOn(fsPromises, "rm").mockImplementation((async (...args: Parameters<typeof real>) => {
+    if (String(args[0]).endsWith(".anpan-backup")) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+    return real(...args);
+  }) as typeof real);
+}
+
 describe("the sidecar a write keeps beside the file", () => {
   const backupOf = (name: string) => join(dir, envBackupName(name));
 
@@ -413,12 +423,19 @@ describe("the sidecar a write keeps beside the file", () => {
     expect(await envNamesWithBackup(dir)).toEqual([]);
   });
 
-  test("holds a header with both lengths, the old bytes, then the new", async () => {
+  /** A file's identity as the sidecar spells it: device and inode, 20 digits each. */
+  const idOf = async (path: string) => {
+    const info = await stat(path, { bigint: true });
+    return `${info.dev.toString().padStart(20, "0")}:${info.ino.toString().padStart(20, "0")}`;
+  };
+
+  test("holds a header with both lengths and the file's identity, the old bytes, then the new", async () => {
     await Bun.write(join(dir, "fmt.env"), "OLD=1\n");
     await writeEnvFile(dir, "fmt.env", "NEW=22\n");
-    expect(await Bun.file(backupOf("fmt.env")).text()).toBe("anpan-env-backup/2 present 6 7\nOLD=1\nNEW=22\n");
+    expect(await Bun.file(backupOf("fmt.env")).text()).toBe(`anpan-env-backup/2 present 6 7 ${await idOf(join(dir, "fmt.env"))}\nOLD=1\nNEW=22\n`);
+    // A file it creates is known only once it exists, and the sidecar is told then.
     await writeEnvFile(dir, "made.env", "X=1\n");
-    expect(await Bun.file(backupOf("made.env")).text()).toBe("anpan-env-backup/2 absent 0 4\nX=1\n");
+    expect(await Bun.file(backupOf("made.env")).text()).toBe(`anpan-env-backup/2 absent 0 4 ${await idOf(join(dir, "made.env"))}\nX=1\n`);
   });
 
   test("one left by a save that finished is only removed: the file is not undone", async () => {
@@ -562,22 +579,104 @@ describe("the sidecar a write keeps beside the file", () => {
     expect(await readdir(dir)).toEqual(["resume.env"]);
   });
 
-  test("a sidecar its owner cannot write is still read and removed: only the note is lost", async () => {
-    // Root writes through any mode; the fallback is for everyone else.
+  test("a sidecar its owner cannot write is still read and removed when nothing is to be put back; a restoration it cannot note is refused", async () => {
+    // Root writes through any mode; this is for everyone else.
     if (process.getuid?.() === 0) return;
     const path = join(dir, "ro.env");
+    const half = spliced("OLD=1\nKEEP=2\n", "NEW=1\nLONGER=value\n", 9).toString();
+    /** A save of ro.env whose sidecar its owner may only read. */
+    const readOnlySave = async () => {
+      await Bun.write(path, "OLD=1\nKEEP=2\n");
+      await writeEnvFile(dir, "ro.env", "NEW=1\nLONGER=value\n");
+      await chmod(backupOf("ro.env"), 0o400);
+    };
+
+    // The old bytes cannot be noted as being put back, so they are not put back: a restoration
+    // stopped part way would leave a mixture that reads as a hand edit, and take the only copy.
+    await readOnlySave();
+    await Bun.write(path, half);
+    const sidecar = await Bun.file(backupOf("ro.env")).text();
+    await expect(recoverEnvFile(dir, "ro.env")).rejects.toThrow(/cannot be written.*left as they are.*chmod u\+w/s);
+    await expect(recoverEnvFile(dir, "ro.env", { force: true })).rejects.toBeInstanceOf(EnvFileError);
+    expect(await Bun.file(path).text()).toBe(half);
+    expect(await Bun.file(backupOf("ro.env")).text()).toBe(sidecar);
+    // Made writable, it goes on.
+    await chmod(backupOf("ro.env"), 0o600);
+    expect(await recoverEnvFile(dir, "ro.env")).toBe("restored");
+    expect(await Bun.file(path).text()).toBe("OLD=1\nKEEP=2\n");
+
+    // Where nothing is to be put back, a sidecar it can only read is still read and removed.
+    await readOnlySave();                                               // the save finished
+    expect(await recoverEnvFile(dir, "ro.env")).toBe("finished");
+    await readOnlySave();
+    expect(await recoverEnvFile(dir, "ro.env", { discard: true })).toBe("discarded");
+    await readOnlySave();
+    await Bun.write(path, "OLD=1\nKEEP=2\n");                          // the file is as it was already
+    expect(await recoverEnvFile(dir, "ro.env", { force: true })).toBe("restored");
+    expect(await Bun.file(path).text()).toBe("OLD=1\nKEEP=2\n");
+    expect(await readdir(dir)).toEqual(["ro.env"]);
+  });
+
+  test("a restoration that is done is noted as done: a sidecar that stays does not put the old bytes over a later edit", async () => {
+    const path = join(dir, "kept.env");
     await Bun.write(path, "OLD=1\n");
-    await writeEnvFile(dir, "ro.env", "NEW=1\n");
-    await chmod(backupOf("ro.env"), 0o400);
+    await writeEnvFile(dir, "kept.env", "NEW=a much longer value\n");
+    // The restoration completes; removing the sidecar then fails.
+    const spy = failRemovingSidecars();
+    try {
+      await expect(recoverEnvFile(dir, "kept.env", { force: true })).rejects.toThrow("EIO");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await Bun.file(path).text()).toBe("OLD=1\n");
+    // No longer "being put back": the kind word is lowercase again.
+    expect(await Bun.file(backupOf("kept.env")).text()).toStartWith("anpan-env-backup/2 present 6 ");
+    // The file is edited by hand. The next settle judges the file, and keeps the edit.
+    await Bun.write(path, "HAND=edited\n");
     const warn = spyOn(console, "warn").mockImplementation(() => {});
     try {
-      expect(await recoverEnvFile(dir, "ro.env", { force: true })).toBe("restored");
-      expect(warn).toHaveBeenCalled();
+      expect(await recoverEnvFile(dir, "kept.env")).toBe("changed");
     } finally {
       warn.mockRestore();
     }
-    expect(await Bun.file(path).text()).toBe("OLD=1\n");
-    expect(await readdir(dir)).toEqual(["ro.env"]);
+    expect(await Bun.file(path).text()).toBe("HAND=edited\n");
+    expect(await readdir(dir)).toEqual(["kept.env"]);
+
+    // The same for a file the save created, and that the restoration removed.
+    await writeEnvFile(dir, "born.env", "NEW=1\nTWO=2\n");
+    const again = failRemovingSidecars();
+    try {
+      await expect(recoverEnvFile(dir, "born.env", { force: true })).rejects.toThrow("EIO");
+    } finally {
+      again.mockRestore();
+    }
+    expect(await readdir(dir)).not.toContain("born.env");
+    await Bun.write(join(dir, "born.env"), "HAND=made\n");
+    const warn2 = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await recoverEnvFile(dir, "born.env")).toBe("changed");
+    } finally {
+      warn2.mockRestore();
+    }
+    expect(await Bun.file(join(dir, "born.env")).text()).toBe("HAND=made\n");
+  });
+
+  test("a restoration that fails part way is not noted as done", async () => {
+    const path = join(dir, "again.env");
+    await Bun.write(path, "OLD=1\n");
+    await writeEnvFile(dir, "again.env", "NEW=a much longer value\n");
+    const realTruncate = fileHandleProto.truncate;
+    const spy = spyOn(fileHandleProto, "truncate").mockImplementation(async function (this: FileHandle, len?: number) {
+      if (len === 6) throw Object.assign(new Error("EIO: killed"), { code: "EIO" });
+      return realTruncate.call(this, len);
+    });
+    try {
+      await expect(recoverEnvFile(dir, "again.env", { force: true })).rejects.toThrow("EIO");
+    } finally {
+      spy.mockRestore();
+    }
+    // Not done, so still marked (not cleared on the way out).
+    expect(await Bun.file(backupOf("again.env")).text()).toStartWith("anpan-env-backup/2 Present 6 ");
   });
 
   test("a created file whose removal was begun is removed by the next settle, whatever it holds", async () => {
@@ -601,6 +700,111 @@ describe("the sidecar a write keeps beside the file", () => {
     expect(await readdir(dir)).toEqual([]);
   });
 
+  describe("only the file the save changed is put back", () => {
+    const OLD = "OLD=1\nKEEP=2\nAND=a longer tail\n";
+    const NEXT = "NEW=1\nHALF=written\n";
+
+    /** Another file takes the name, as an editor does when it saves by renaming a new file over it. */
+    async function replaceWith(name: string, content: string | Buffer) {
+      await Bun.write(join(dir, "replacement.tmp"), content);
+      await rename(join(dir, "replacement.tmp"), join(dir, name));
+    }
+
+    test("a file that took the name since is left alone by a settle, even when it looks like what the save left", async () => {
+      await Bun.write(join(dir, "swap.env"), OLD);
+      await writeEnvFile(dir, "swap.env", NEXT);
+      // Exactly what an interrupted save leaves, but in another file.
+      const lookalike = spliced(OLD, NEXT, 9);
+      await replaceWith("swap.env", lookalike);
+      const warn = spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        expect(await recoverEnvFile(dir, "swap.env")).toBe("changed");
+        expect(warn).toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+      expect(await Bun.file(join(dir, "swap.env")).text()).toBe(lookalike.toString());
+      expect(await readdir(dir)).toEqual(["swap.env"]);
+    });
+
+    test("a forced recovery refuses it, and keeps the sidecar; a settle then drops it", async () => {
+      await Bun.write(join(dir, "swap.env"), OLD);
+      await writeEnvFile(dir, "swap.env", NEXT);
+      await replaceWith("swap.env", "STRANGER=secret\n");
+      await expect(recoverEnvFile(dir, "swap.env", { force: true })).rejects.toThrow(/not the file the save changed/);
+      expect(await Bun.file(join(dir, "swap.env")).text()).toBe("STRANGER=secret\n");
+      expect(await readdir(dir)).toContain(envBackupName("swap.env"));
+      const warn = spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        expect(await recoverEnvFile(dir, "swap.env")).toBe("changed");
+      } finally {
+        warn.mockRestore();
+      }
+      expect(await Bun.file(join(dir, "swap.env")).text()).toBe("STRANGER=secret\n");
+      expect(await readdir(dir)).toEqual(["swap.env"]);
+    });
+
+    test("a restoration begun on the file is not finished on another that took its name", async () => {
+      await Bun.write(join(dir, "swap.env"), OLD);
+      await writeEnvFile(dir, "swap.env", NEXT);
+      // As a restoration stopped part way leaves its sidecar: the kind word capitalised.
+      const handle = await open(backupOf("swap.env"), "r+");
+      await handle.write("P", "anpan-env-backup/2 ".length, "latin1");
+      await handle.close();
+      expect(await Bun.file(backupOf("swap.env")).text()).toStartWith("anpan-env-backup/2 Present ");
+      await replaceWith("swap.env", "STRANGER=secret\n");
+      const warn = spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        expect(await recoverEnvFile(dir, "swap.env")).toBe("changed");
+      } finally {
+        warn.mockRestore();
+      }
+      expect(await Bun.file(join(dir, "swap.env")).text()).toBe("STRANGER=secret\n");
+      expect(await readdir(dir)).toEqual(["swap.env"]);
+    });
+
+    test("a file the save created is known once it exists, and one that took its name is not removed", async () => {
+      await writeEnvFile(dir, "made.env", "NEW=1\nTWO=2\n");
+      const header = (await Bun.file(backupOf("made.env")).text()).split("\n")[0]!;
+      expect(header).toMatch(/^anpan-env-backup\/2 absent 0 12 \d{20}:\d{20}$/);
+      expect(header).not.toContain("00000000000000000000:");
+      // Empty: what a creation stopped at the start leaves, so a settle would remove it.
+      await replaceWith("made.env", "");
+      const warn = spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        await expect(recoverEnvFile(dir, "made.env", { force: true })).rejects.toThrow(/not the file the save changed/);
+        expect(await recoverEnvFile(dir, "made.env")).toBe("changed");
+      } finally {
+        warn.mockRestore();
+      }
+      expect(await readdir(dir)).toEqual(["made.env"]);
+    });
+
+    test("a name that is empty now, or holds no file, is still put back: only another file is refused", async () => {
+      await Bun.write(join(dir, "gone.env"), OLD);
+      await writeEnvFile(dir, "gone.env", NEXT);
+      await rm(join(dir, "gone.env"));
+      expect(await recoverEnvFile(dir, "gone.env", { force: true })).toBe("restored");
+      expect(await Bun.file(join(dir, "gone.env")).text()).toBe(OLD);
+    });
+
+    test("a sidecar without the file's identity (the first builds of this version), or with it unknown, is judged by the file as before", async () => {
+      await Bun.write(join(dir, "plain.env"), spliced(OLD, NEXT, 9));
+      await Bun.write(backupOf("plain.env"), `anpan-env-backup/2 present ${OLD.length} ${NEXT.length}\n${OLD}${NEXT}`);
+      expect(await recoverEnvFile(dir, "plain.env")).toBe("restored");
+      expect(await Bun.file(join(dir, "plain.env")).text()).toBe(OLD);
+      const unknown = "0".repeat(20) + ":" + "0".repeat(20);
+      await Bun.write(join(dir, "plain.env"), spliced(OLD, NEXT, 9));
+      await Bun.write(backupOf("plain.env"), `anpan-env-backup/2 present ${OLD.length} ${NEXT.length} ${unknown}\n${OLD}${NEXT}`);
+      expect(await recoverEnvFile(dir, "plain.env")).toBe("restored");
+      expect(await Bun.file(join(dir, "plain.env")).text()).toBe(OLD);
+      // A field that is not an identity is not a sidecar.
+      await Bun.write(backupOf("plain.env"), `anpan-env-backup/2 present ${OLD.length} ${NEXT.length} nonsense\n${OLD}${NEXT}`);
+      expect(await recoverEnvFile(dir, "plain.env", { force: true })).toBe("discarded");
+      expect(await Bun.file(join(dir, "plain.env")).text()).toBe(OLD);
+    });
+  });
+
   test("a write finds a stale sidecar and settles it first: it never builds on a half-written file", async () => {
     const path = join(dir, "stale.env");
     await Bun.write(path, "OLD=1\n");
@@ -609,7 +813,7 @@ describe("the sidecar a write keeps beside the file", () => {
     await writeEnvFile(dir, "stale.env", "NEXT=1\n");
     expect(await Bun.file(path).text()).toBe("NEXT=1\n");
     // Its sidecar was made from the content put back, not from the half-written file.
-    expect(await Bun.file(backupOf("stale.env")).text()).toBe("anpan-env-backup/2 present 6 7\nOLD=1\nNEXT=1\n");
+    expect(await Bun.file(backupOf("stale.env")).text()).toBe(`anpan-env-backup/2 present 6 7 ${await idOf(path)}\nOLD=1\nNEXT=1\n`);
   });
 
   test("anything at its name that a write did not make is refused, never followed, and nothing written", async () => {
