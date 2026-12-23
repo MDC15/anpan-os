@@ -83,3 +83,15 @@ reviews:
         - A download already streaming while its tags are saved: the same file is rewritten
           under the reader, which may get a short file and fetch it again. Documented in the
           helper; a snapshot per download is not worth a rare overlap.
+        - Chains of several failures: a problem that needs two or more things to go wrong in a
+          row (a crash, then a failed sync or removal, then an edit that happens to look like
+          something else). One ordinary failure that loses or corrupts data is still in scope.
+        - A folder's owner working against their own files: the file worker runs as the folder's
+          owner, so an owner who tampers with it, or with their own files, can only do to their
+          stack what they could do by editing it directly. Still report anything that lets a
+          non-root user make root read, write or remove outside what they could already reach.
+        - Another writer racing a write in a folder it can write to: a file changed between the
+          read and the rename of an env-file save is overwritten; a file swapped in before a
+          rollback removes a created one may be removed; a killed write can leave a hidden
+          temporary file. Env files are saved by rename, so ACLs and extended attributes on them
+          are not kept, by choice.
