@@ -473,7 +473,7 @@ describe("env files through the worker", () => {
     });
   });
 
-  test("a worker that says it wrote what it did not fails the save, checked by reading the file back", async () => {
+  workerTest("a worker that says it wrote what it did not fails the save, checked by reading the file back", async () => {
     const path = join(dest, ".env");
     await Bun.write(path, "OLD=1\n");
     // A worker its user tampered with: it answers "done" and writes nothing.
@@ -799,7 +799,8 @@ describe.skipIf(process.geteuid?.() !== 0)("as root, the worker is the folder's 
     mkdirSync(rootOnly, { mode: 0o755 });
     const who: Identity = await lookupIdentity(NOBODY, NOBODY);
     await expect(runInWorker(who, { op: "write-env", dir: rootOnly, name: ".env", content: "A=1\n" }))
-      .rejects.toThrow(/permission denied/);
+      // The refusal: the writer cannot even make its backup beside the file in a folder it may not write.
+      .rejects.toThrow(/cannot be written|may not create|permission denied/);
     expect(existsSync(join(rootOnly, ".env"))).toBe(false);
   });
 });
