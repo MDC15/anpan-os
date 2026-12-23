@@ -6,10 +6,10 @@
  * leave things as they were.
  */
 import { test, expect, describe, afterEach, afterAll, beforeEach, spyOn } from "bun:test";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { rm, stat, readdir } from "node:fs/promises";
 import { JobManager, processRunner, type JobContext, type JobSummary } from "../src/lib/jobs";
-import { runDeploy, checkInstall, checkRedeploy, runStart, runUpdate, runUpdateAll, runMigrate, runRepair, stackDir, ownerFor, type DeployRequest } from "../src/lib/stack-ops";
+import { runDeploy, checkInstall, checkRedeploy, runStart, runUpdate, runUpdateAll, runMigrate, runRepair, stackDir, ownerFor, ownerFromShell, type DeployRequest } from "../src/lib/stack-ops";
 import { envBackupName, writeEnvFile } from "../src/lib/env-files";
 import { chmod, mkdir, open, symlink, writeFile } from "node:fs/promises";
 import * as composeSource from "../src/lib/compose-source";
@@ -233,6 +233,13 @@ describe("install", () => {
     expect(ownerFor("PUID=1000\nPGID=1000\n", { PUID: "2000" })).toEqual({ puid: 2000, pgid: 1000 });
   });
 
+  test("anpan-os's own environment alone names an owner only when it sets both PUID and PGID", () => {
+    expect(ownerFromShell({ PUID: "2000", PGID: " 2001 " })).toEqual({ puid: 2000, pgid: 2001 });
+    expect(ownerFromShell({ PUID: "2000" })).toBeNull();
+    expect(ownerFromShell({ PUID: "2000", PGID: "" })).toBeNull();
+    expect(ownerFromShell({})).toBeNull();
+  });
+
   test("an .env reference is resolved before it is used as an owner", () => {
     expect(ownerFor("PUID=${APP_UID:-2001}\nPGID=${APP_GID:-2001}\n", {})).toEqual({ puid: 2001, pgid: 2001 });
   });
@@ -440,6 +447,40 @@ describe("redeploy", () => {
     }
   });
 
+  test("a .env left unread names no owner: missing bind folders are not created with a guessed one", async () => {
+    const target = join(stackDir(name), "..", "ops-redeploy-ids.env");
+    await Bun.write(target, "PUID=4242\nPGID=4242\n");
+    await rm(join(stackDir(name), ".env"));
+    await symlink(target, join(stackDir(name), ".env"));
+    const data = join(config.appDataRoot, name, "data");
+    await rm(join(config.appDataRoot, name), { recursive: true, force: true });
+    resolved = { services: { web: { volumes: [{ type: "bind", source: data, target: "/data" }] } } };
+    const saved = { PUID: process.env.PUID, PGID: process.env.PGID };
+    delete process.env.PUID;
+    delete process.env.PGID;
+    try {
+      const { job, log } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: "services:\n  web:\n    image: nginx\n" }));
+      expect(job.status).toBe("done");
+      // The linked .env is kept as it is, and whose its PUID/PGID are is not known.
+      expect(await exists(data)).toBe(false);
+      expect(log.some(l => l.startsWith(`Did not create ${data}`) && l.includes("PUID/PGID"))).toBe(true);
+      expect(log.some(l => l.startsWith("Created"))).toBe(false);
+      // Where anpan-os's own environment sets both, Compose takes them over .env: those are used.
+      process.env.PUID = "4242";
+      process.env.PGID = "4243";
+      const again = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: "services:\n  web:\n    image: nginx\n" }));
+      expect(again.job.status).toBe("done");
+      expect(await exists(data)).toBe(true);
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      await rm(target, { force: true });
+      await rm(join(config.appDataRoot, name), { recursive: true, force: true });
+    }
+  });
+
   test("a rollback that finds its backup gone says the file was not put back", async () => {
     // The folder's owner removes the sidecar of the write while Compose checks it.
     spies.push(spyOn(processRunner, "capture").mockImplementation(async (_argv, opts) => {
@@ -524,6 +565,22 @@ describe("redeploy", () => {
       expect(await Bun.file(join(stackDir(name), ".env")).text()).toBe("OLD=1\n");
       expect(log.some(l => l.startsWith("Restored the previous"))).toBe(true);
       expect(log).not.toContain("Could not put back every file as it was; check these by hand:");
+    });
+
+    workerTest("a .env that is sent is written and checked, whatever the owner's worker says the file holds", async () => {
+      const plain = "services:\n  web:\n    image: nginx\n";
+      // A worker its user tampered with: asked to read .env, it answers with exactly what the
+      // deploy sends, as if the file held it already.
+      envWorker.run = async (who, request, host) => {
+        sent.push(request);
+        if (request.op === "read-env") return { path: null, recovery: null, content: "NEW=1\n" };
+        return realRun(who, request, host);
+      };
+      const { job } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: plain, env: "NEW=1\n" }));
+      expect(job.status).toBe("done");
+      expect(await Bun.file(join(stackDir(name), ".env")).text()).toBe("NEW=1\n");
+      // Nothing was asked of the file before it was written: a .env that is sent needs no read.
+      expect(sent.map(r => r.op)).toEqual(["write-env", "recover-env"]);
     });
 
     workerTest("a .env the owner can read is built on as before: the platform defaults are added to it", async () => {
@@ -741,6 +798,24 @@ describe("env files an interrupted save left half-written are put right before a
       }
     });
 
+    test("an env_file path is taken as Compose takes it: normalised, relative to the stack folder", async () => {
+      for (const spelling of ["././app.env", "sub/../app.env", resolve(dir, "app.env")]) {
+        await Bun.write(join(dir, "docker-compose.yml"), `services:\n  web:\n    image: nginx\n    env_file:\n      - path: ${spelling}\n`);
+        await rm(join(dir, envBackupName("app.env")), { force: true });
+        await strayBackup("app.env");
+        const { job } = await runJob(ctx => runStart(ctx, name, dir));
+        expect(job.status).toBe("failed");
+        expect(job.error).toMatch(/could not be put right.*not a backup anpan-os made/);
+      }
+      // A redeploy's new compose file the same way; one that leads out of the folder names nothing in it.
+      await rm(join(dir, envBackupName("app.env")), { force: true });
+      await strayBackup("new.env");
+      const named = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: `${COMPOSE}    env_file: ./././new.env\n` }));
+      expect(named.job.status).toBe("failed");
+      const outside = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: `${COMPOSE}    env_file: ../new.env\n` }));
+      expect(outside.job.error).toBeNull();
+    });
+
     test("a redeploy settles the files its new compose file names, and the ones it sends", async () => {
       await strayBackup("new.env");
       const named = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: `${COMPOSE}    env_file: new.env\n` }));
@@ -757,7 +832,7 @@ describe("env files an interrupted save left half-written are put right before a
     // then a second redeploy that fails and rolls back. The file must be what the second one
     // started with, not an older generation a stale sidecar remembers.
     const partial = NEXT.slice(0, 4) + OLD.slice(4);
-    // No variable in it, so no platform default is added to .env and the write really is skipped.
+    // No variable in it, so no platform default is added to .env: the bytes sent are the file's.
     const plain = "services:\n  web:\n    image: nginx\n";
     const first = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: plain, env: partial }));
     expect(first.job.status).toBe("done");

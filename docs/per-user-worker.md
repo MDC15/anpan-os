@@ -109,10 +109,14 @@ in-process code throws (`JobError`, `EnvFileError` with its 404/422), so routes 
 system are unchanged; `refused` is a worker that did nothing at all (it was not given a
 request it understands, or is not who it was meant to be) and is raised as a
 `WorkerRefusalError`. Requests: `extract`, `compress`, `write-env`, `recover-env` (with
-`discard` and `force`; its `result` says what it found and did, `recovery`), and `read-env`
-(a bounded read as the owner; the text comes back as `content`). A request carries at most an
-env file's new content; old content never crosses the protocol, and nothing the owner could
-not read is read by the server and sent to them. Archive limits are validated as finite
+`discard` and `force`, and with `force` the SHA-256 `next` of what the failed write was
+writing; its `result` says what it found and did, `recovery`), and `read-env` (a bounded read
+as the owner; the text comes back as `content`; the server measures it in UTF-8 bytes against
+what it asked for). An env request's folder must be an absolute path (the server resolves it
+once per sequence; a worker starts in `/`, where a relative one names another place), or the
+request is refused. A request carries at most an env file's new content; old content never
+crosses the protocol, and nothing the owner could not read is read by the server and sent to
+them. Archive limits are validated as finite
 numbers from zero up (`extract_max_gb = 0.1` is 107374182.4 bytes, not a whole number);
 uid, gid and groups stay whole numbers.
 
@@ -176,6 +180,14 @@ Removed, because it existed only since root did the writing everywhere:
   anpan-env-backup/2 absent 0 <newLen> <dev>:<ino>\n<new bytes>     (a file being created)
   ```
 
+  The first byte of the kind word is the sidecar's state, changed in place one byte at a time
+  (each a single write that is done or not, fsynced): lowercase (`present`, `absent`) is a
+  write whose outcome is judged by the file; capitalised (`Present`, `Absent`) is a restoration
+  under way (below); `-` (`-resent`, `-bsent`) is **done with**: its save was acknowledged, or
+  its restoration finished. A done sidecar is never put back and never judged by the file:
+  every reader, forced or not, only removes it. Builds that do not know `-` read the word as no
+  kind, a sidecar that is not a whole one, and also only remove it.
+
   Created `O_CREAT|O_EXCL|O_NOFOLLOW`, 0600, the writer's own, fsynced along with its folder
   entry. The two lengths tell a whole sidecar from one cut short while it was made, which is
   dropped: the file was not touched yet. `<dev>:<ino>` (20 zero-padded digits each) is the
@@ -209,9 +221,16 @@ Removed, because it existed only since root did the writing everywhere:
       of `next` (interrupted: the file the save created is removed, then the sidecar), or
       anything else (left alone, sidecar removed).
   - **Forced** (`force: true`) restores the old bytes whatever the file holds now, or removes a
-    created file, then removes the sidecar. Used by (a) the failure path of a plain save
-    (the write, the read-back or the comparison failed) and (b) a deploy's rollback. `discard:
-    true` removes the sidecar without touching the file.
+    created file, then removes the sidecar. Used by (a) the failure path of a save (the write,
+    the read-back, the comparison, or marking its sidecar done failed) and (b) a deploy's
+    rollback. `discard: true` removes the sidecar without touching the file.
+  - **A save's forced recovery is bound to that save.** The failure path of a save sends the
+    SHA-256 of the content it was writing (`next`). A sidecar whose recorded new bytes have
+    another digest was not made by this save: it is one an earlier save left, which this save's
+    worker died before settling (it settles first, and writes nothing before its own sidecar
+    exists). It is settled by the file's state instead of put back, so a failed save never
+    reverts one that came before it. A deploy's rollback sends no digest: the deploy settled
+    every file it writes before it started, so the sidecars it finds are its own.
   - **Only the file the save changed is put back.** A recovery never writes old bytes into (or
     removes) a file whose identity differs from the one recorded: another file that took the
     name since (an editor's rename over it, a file made by someone else in a folder they can
@@ -219,8 +238,13 @@ Removed, because it existed only since root did the writing everywhere:
     into a file another user may read. The check is made on the handle that is written
     through, so a swap after a look cannot get past it. A settle (and a marked restoration
     resumed) treats it as `changed`: the file is left, a warning is logged, the sidecar goes.
-    A forced recovery refuses with an error and keeps the sidecar. A name that holds no file now
-    is still given the old bytes (nothing is overwritten).
+    A forced recovery refuses with an error and keeps the sidecar. The same holds for anything
+    at the name that is not a regular file (a link, a FIFO): no write of ours leaves one, so it
+    is never written into and never removed, forced or not. A name that holds no file now is
+    still given the old bytes (nothing is overwritten): the sidecar's identity is first set to
+    "not known" (synced), and once the file is made again, to the new file's (synced), so a
+    restoration stopped while it fills the new file is finished next time, not taken for
+    another's file.
   - **Either way, putting the old bytes back is noted first, and the note is required.** Before
     a restoration touches the file, the first letter of the sidecar's kind word is capitalised
     in place (`present` → `Present`, `absent` → `Absent`: one byte, so one write that is done
@@ -231,13 +255,16 @@ Removed, because it existed only since root did the writing everywhere:
     (read-only to its owner) **refuses the restoration**, with the file and the sidecar left as
     they are and an error saying to make it writable or remove it. Where nothing is to be put
     back (the file already holds the old bytes, or the save finished, or `discard`), such a
-    sidecar is still read and removed.
-  - **A completed restoration is noted as done before the sidecar goes.** Once the old bytes
-    are back, the capital letter is written back to lowercase (one byte, synced) and only then
-    is the sidecar removed. If the removal fails, the sidecar no longer says "being put back",
-    so the next settle judges the file by its state and keeps a hand edit made since, instead
-    of putting the old bytes over it. If that write fails too, the removal is still tried; the
-    error is raised only when both fail, naming the sidecar to remove by hand.
+    sidecar is still read and removed. A restoration that is resumed (the sidecar already
+    capitalised) writes the letter again and syncs before it touches the file: the earlier note
+    may never have reached the disk (its sync failed), and a later sync need not write what a
+    failed one did not; and a read-only sidecar refuses there too.
+  - **Every sidecar is marked done before it goes.** Whatever a recovery found and did (put
+    back, finished, changed, discarded), the kind's first letter becomes `-` (one byte, synced)
+    and only then is the sidecar removed. If the removal fails, the sidecar is inert: the
+    failure is logged, not raised, and the next look removes it (a save in between finds it in
+    the way of its own sidecar and is refused, naming it). Only a sidecar that could be neither
+    marked nor removed, and so might still act, is an error, naming it to remove by hand.
   - **First-version sidecars** (`anpan-env-backup/1 present <len>` and the old bytes, or
     `absent 0`; only ever on unreleased builds of this branch) hold no "to be written" content,
     so they are never judged by the file: their old bytes are put back, then the sidecar goes.
@@ -249,8 +276,13 @@ Removed, because it existed only since root did the writing everywhere:
   *it* started, never undo a save that came between. Every write first settles a sidecar left
   by a write that was never acknowledged. A plain save keeps its sidecar **through the worker's
   completion and the parent's read-back**; only after the read-back verifies is it discarded
-  (same hold of the lock). A failure of that discard does not fail the save (it is logged as a
-  warning): the leftover says the save finished, and is removed by whatever settles it next. A
+  (same hold of the lock): marked done, then removed. **A save is acknowledged only once its
+  sidecar is marked done or removed.** An unmarked leftover would still describe the save, and
+  later could put its old bytes back (a forced recovery of another save) or take a later edit
+  that happens to look like a stopped write for one (a settle). So if the discard fails, the
+  save fails, and is forced back like any other failure; if that forced recovery then finds the
+  sidecar gone or done (the discard's worker did its work and died before answering), there is
+  nothing to put back, the file holds what was verified, and the save stands. A
   save that fails for any reason but a refusal (`EnvFileError`, decided before a byte is
   written) or an unavailable worker (below) is **forced** back; if that fails too, the error
   says the file may be partly written and is put back before the next change to it. A
@@ -275,7 +307,10 @@ Removed, because it existed only since root did the writing everywhere:
   its compose file gives under `env_file:`, and for a redeploy also those its new compose file
   names and those it sends), so a sidecar beside a name the stack never reads, which anyone who
   may add names to the folder could make unsettleable, cannot stop a start, an update or a
-  redeploy. The read routes settle every name they show. It runs at the start of every operation that reads env files: a start
+  redeploy. An `env_file:` path is taken as Compose takes it: relative to the stack folder and
+  normalised (`././app.env`, `sub/../app.env` and the absolute path all name `app.env`), and
+  kept when it lands directly in the folder with an env file's name; the editor's stricter
+  list of plain names is not used for this. The read routes settle every name they show. It runs at the start of every operation that reads env files: a start
   (`runStart`), an update (`runUpdate`, hence update-all), and a redeploy, where it is done
   *before* `previous` is read, so the deploy's rollback and its "unchanged, skip the write"
   decision see the real files and no stale sidecar survives a deploy for a file it leaves
@@ -297,8 +332,9 @@ Removed, because it existed only since root did the writing everywhere:
   loaded. This establishes that the bytes were there when read, not that they stay: the
   folder's owner can change their own file at any time after.
 - **Removal is checked.** `removeIfOurs` (the dev/inode check before removing a name)
-  treats only "not there" as absent; any other stat or removal error is thrown, so a caller
-  never reports a clean-up of a sidecar that is still there.
+  treats only "not there" as absent; any other stat or removal error is thrown. A recovery
+  that then finds the sidecar still there logs it when it is marked done (inert), and raises
+  it when it is not.
 
 Kept as cheap defence in depth (they also still protect root's own folders):
 archive index checks and limits, the single open of the archive, `openWithin`/`listWithin`
@@ -329,12 +365,37 @@ its own workspace; the workspace is now made only after the walk and the opens.
   worker like env files is a follow-up.
 - A redeploy sent without `env` now reads the base `.env` as the folder's owner (`read-env`,
   no link followed, at most 1 MiB), and derives the platform defaults from that. A `.env` the
-  owner cannot read, or a link, is left as it is (logged) unless the redeploy sends one, so
-  the stack's `PUID`/`PGID` for new data folders then fall back to `[apps]` in config.toml. The
-  extra env files a redeploy sends are still compared with root's read of the existing ones
-  (a comparison only; nothing read is sent anywhere).
-- A created file's identity is recorded only once it exists; a write stopped between creating
-  it and noting that leaves "not known", and the file is then judged by its content.
+  owner cannot read, or a link, is left as it is (logged) unless the redeploy sends one. Its
+  `PUID`/`PGID` are then not known, so **missing bind folders under the data root are not
+  created** (each is named in the log; Compose makes them as root, as it would without
+  anpan-os), unless anpan-os's own environment sets both `PUID` and `PGID`, which Compose
+  takes over `.env` anyway. Guessing `[apps]` from config.toml could give a new data folder to
+  the wrong account. A redeploy that **sends** `env` reads nothing first and always writes it,
+  checked by the server's own read-back: "the file already holds this" is the owner's worker's
+  word, and is not taken for a write. The extra env files a redeploy sends are still compared
+  with root's read of the existing ones (a comparison only; nothing read is sent anywhere).
+- On a redeploy sent without `env`, the owner of new bind folders comes from the worker's read
+  of `.env` (when no platform default has to be added, nothing is written or read back). A
+  folder owner who tampers with their worker could so choose that owner without changing the
+  file Compose reads. Not changed: the owner owns the folder and can put those `PUID`/`PGID`
+  in `.env` itself, which is where the merge base took them from too; root only creates
+  missing sources under the app data root, never anything that exists or lies elsewhere.
+- A recovery that removes a file a save created (forced, or a settle that found the creation
+  stopped part way) checks on a handle that the name is that file, then removes it by name.
+  Someone else who may write in the folder could swap another entry in between, and lose it.
+  Linux and macOS have no unlink by handle; the swap needs write access to the owner's folder
+  (the group case above); and the merge base already removed created files by name in a
+  rollback. Left as it is.
+- A deploy's sidecars are discarded (marked done, then removed) only once it has passed its
+  checks, and a failure there is logged, not raised: the deploy has already succeeded. One
+  that could be neither marked nor removed stays as a written sidecar; a forced recovery of a
+  later save that died before settling it does not revert it (it is bound to that save by its
+  digest), but a settle judges it by the file, and could take an edit that looks exactly like a
+  stopped write of the deploy's for one. The same digest binding cannot tell a later save of
+  the very same content from the deploy's.
+- A created file's identity is recorded only once it exists (by a save, or a restoration that
+  makes it again); one stopped between creating it and noting that leaves "not known", and the
+  file is then judged by its content.
 - A stray process a worker leaves holding its output cannot hold a call any more, but it keeps
   running as the owner; reaping descendants is not attempted.
 - Verified only as an ordinary user and on Linux: the uid switch itself has a root-only test

@@ -13,7 +13,7 @@
  * separate requests, so the first start ran without the env file, and a tab closed
  * mid-install left a stack with neither.
  */
-import { join, dirname, resolve, sep } from "node:path";
+import { basename, join, dirname, resolve, sep } from "node:path";
 import { chown, mkdir, readdir, realpath, rm, rmdir, stat } from "node:fs/promises";
 import { parse } from "yaml";
 import { config } from "../config";
@@ -36,7 +36,7 @@ import { EnvFileError, envBackupName, readEnvFile } from "./env-files";
 import {
   discardEnvBackupAsOwner, readEnvFileAsOwner, rollbackEnvFileAsOwner, settleEnvFiles, writeEnvFileAsOwner, writeWasUndone,
 } from "./file-worker/as-owner";
-import { DEFAULT_ENV_FILE, envFileRefs, isEnvFileName } from "../constants/env-file";
+import { DEFAULT_ENV_FILE, envFileEntries, isEnvFileName } from "../constants/env-file";
 import { WorkerRefusalError, WorkerUnavailableError } from "./file-worker/client";
 
 /** Stack metadata a deploy may set: what the home tile and its links show. */
@@ -171,18 +171,33 @@ async function writeForDeploy(dir: string, name: string, content: string, wrote:
 async function envFilesInUse(dir: string, extra: Iterable<string> = []): Promise<Set<string>> {
   const names = new Set<string>([DEFAULT_ENV_FILE, ...extra]);
   try {
-    for (const name of envFileRefs(parse(await Bun.file(join(dir, COMPOSE_FILE)).text())).keys()) names.add(name);
-  } catch { /* no compose file, or one that does not parse: nothing it names */ }
+    for (const name of envFilesNamedBy(await Bun.file(join(dir, COMPOSE_FILE)).text(), dir)) names.add(name);
+  } catch { /* no compose file: nothing it names */ }
   return names;
 }
 
-/** The env files a compose text names under `env_file:`; none when it does not parse. */
-function envFilesNamedBy(compose: string): string[] {
+/**
+ * The env files in the stack folder `dir` that a compose text names under `env_file:`; none
+ * when it does not parse. Each path is taken as Compose takes it, relative to the project
+ * folder and normalised (`././app.env` and `sub/../app.env` are `app.env`), and kept when it
+ * lands directly in the folder with an env file's name: what settling needs, which is more
+ * than the plain spellings the editor offers (envFileRefs). Anything elsewhere is not a file
+ * of the folder's, and a sidecar can only be beside one that is.
+ */
+function envFilesNamedBy(compose: string, dir: string): string[] {
+  let doc: unknown;
   try {
-    return [...envFileRefs(parse(compose)).keys()];
+    doc = parse(compose);
   } catch {
     return [];
   }
+  const folder = resolve(dir);
+  const names = new Set<string>();
+  for (const { path } of envFileEntries(doc)) {
+    const at = resolve(folder, path);
+    if (dirname(at) === folder && isEnvFileName(basename(at))) names.add(basename(at));
+  }
+  return [...names];
 }
 
 /**
@@ -394,6 +409,21 @@ export function ownerFor(env: string, shell: Record<string, string | undefined> 
 }
 
 /**
+ * The owner {@link ownerFor} would find from anpan-os's own environment alone: when it sets
+ * both `PUID` and `PGID` to plain numbers, Compose takes them over any `.env`, so they hold
+ * whatever the file says. Null otherwise.
+ */
+export function ownerFromShell(shell: Record<string, string | undefined> = process.env): { puid: number; pgid: number } | null {
+  const read = (key: string) => {
+    const raw = shell[key]?.trim();
+    return raw !== undefined && /^\d+$/.test(raw) ? Number(raw) : null;
+  };
+  const puid = read("PUID");
+  const pgid = read("PGID");
+  return puid === null || pgid === null ? null : { puid, pgid };
+}
+
+/**
  * Create the host folders the stack binds under the app data root, owned by $PUID:$PGID.
  *
  * Docker would create a missing bind source itself, but as root, and an image that drops
@@ -404,9 +434,14 @@ export function ownerFor(env: string, shell: Record<string, string | undefined> 
  *
  * Every folder created is pushed onto `created`, deepest first, as it is made, so a failed
  * install can remove them again even when this throws part way.
+ *
+ * `owner` null: whose they should be is not known (the stack's `.env` was left unread, so its
+ * `PUID`/`PGID` are not known). None is created then, rather than made as root and given to a
+ * guessed account, which could open a new data folder to the wrong user. Each is named in the
+ * log; Compose then makes them itself, as root, as it would without anpan-os.
  */
 async function prepareDataFolders(
-  ctx: JobContext, resolved: unknown, owner: { puid: number; pgid: number }, created: string[],
+  ctx: JobContext, resolved: unknown, owner: { puid: number; pgid: number } | null, created: string[],
 ): Promise<void> {
   const root = config.appDataRoot;
   const services = (resolved as { services?: Record<string, { volumes?: unknown[] }> } | null)?.services ?? {};
@@ -429,6 +464,11 @@ async function prepareDataFolders(
       resolveWithin(source, root);
     } catch {
       ctx.log(`Skipped ${source}: it leads outside ${root} through a symlink`);
+      continue;
+    }
+    if (owner === null) {
+      ctx.log(`Did not create ${source}: who should own it comes from .env (PUID/PGID), which was not read. `
+        + `Create it with the right owner, or redeploy with .env, before the app needs it`);
       continue;
     }
     // The folders this creates: from the source up to the first one that already exists,
@@ -489,10 +529,12 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
   // Before anything of the stack's is read: a file an interrupted save left partly written
   // is put back first, so `previous` (and the rollback built on it) is what the stack really
   // had, and no stale sidecar outlives this deploy for files it leaves unchanged.
-  if (mode === "redeploy") await settleForJob(dir, await envFilesInUse(dir, [...envFilesNamedBy(req.compose), ...Object.keys(req.envFiles ?? {})]));
+  if (mode === "redeploy") await settleForJob(dir, await envFilesInUse(dir, [...envFilesNamedBy(req.compose, dir), ...Object.keys(req.envFiles ?? {})]));
 
+  // The base .env is read only when none is sent: one that is sent is written whatever the
+  // file holds (see below), so nothing read from it is needed.
   const previous = mode === "redeploy"
-    ? { compose: await readIfExists(composePath), ...await readBaseEnv(ctx, dir) }
+    ? { compose: await readIfExists(composePath), ...(req.env === undefined ? await readBaseEnv(ctx, dir) : { env: null, envReadable: true }) }
     : null;
   // The extra env files as they are, to leave alone those the deploy does not change. Read
   // before anything is written, so a name that is a link is refused with nothing to undo.
@@ -528,10 +570,14 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
       // Inside the restore boundary: a redeploy whose .env write fails after the compose
       // write must not leave the new, unchecked compose file beside the old .env.
       await Bun.write(composePath, req.compose);
-      // An install with nothing to put in .env writes none; a redeploy that had one updates
-      // it, when its content changed. Unchanged, it is left alone: a .env that is a link
-      // keeps working as before, since only a write is refused through one.
-      if (!keepEnv && (env || (previous && previous.env !== null)) && env !== previous?.env) {
+      // An install with nothing to put in .env writes none. A redeploy that sends one always
+      // writes it, and so has it checked by this process's own read-back: whether the file
+      // already holds it is the owner's worker's word, which is not taken for a write. One that
+      // sends none updates the file it read when the platform defaults change it; unchanged,
+      // it is left alone (a .env that is a link keeps working, as only a write is refused
+      // through one).
+      const sent = previous !== null && req.env !== undefined;
+      if (sent || (!keepEnv && (env || (previous && previous.env !== null)) && env !== previous?.env)) {
         await writeForDeploy(dir, DEFAULT_ENV_FILE, env, wrote, previous !== null);
         if (added.length > 0) ctx.log(`Added to .env: ${added.join(", ")}`);
       }
@@ -557,7 +603,10 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
     }
     if (previous) await discardBackups(ctx, dir, wrote);
 
-    await prepareDataFolders(ctx, resolved, ownerFor(env), done.dataDirs);
+    // With `.env` kept unread there is no knowing whose its PUID/PGID make the new folders, so
+    // none is guessed (see prepareDataFolders) unless anpan-os's own environment sets both,
+    // which Compose takes over `.env` too.
+    await prepareDataFolders(ctx, resolved, keepEnv ? ownerFromShell() : ownerFor(env), done.dataDirs);
 
     // The row is written before `up`, with managed set, so the stack is anpan-os's from the
     // moment its containers exist, whatever the home page's poll sees first. The row as it
