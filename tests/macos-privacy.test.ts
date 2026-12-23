@@ -64,6 +64,14 @@ describe("hint text", () => {
     expect(msg).not.toContain("/opt/anpan");
   });
 
+  test("when something could not be made in a locked folder, the folder is the locked thing to unlock", () => {
+    const msg = denialMessage("/Users/me/Documents/new", "locked", "/opt/anpan", "service", "/Users/me/Documents");
+    expect(msg).toContain("/Users/me/Documents/new");
+    expect(msg).toContain("its folder /Users/me/Documents is locked");
+    expect(msg).toContain('chflags nouchg "/Users/me/Documents"');
+    expect(msg).not.toContain("/Users/me/Documents/new is locked");
+  });
+
   test("a system-protected item is said to be, and no grant is suggested", () => {
     const msg = denialMessage("/usr/bin/x", "system", "/opt/anpan");
     expect(msg).toMatch(/System Integrity Protection|protected by macOS/);
@@ -364,7 +372,10 @@ describe("POST /api/files/mkdir", () => {
     const { error, status } = await files().mkdir.post({ path: target }, { headers: { cookie } });
     expect(status).toBe(403);
     const msg = errMsg(error?.value);
-    expect(msg).toMatch(/the item is locked/);
+    // The folder that exists and carries the flag is the one named as locked, not the one not made.
+    expect(msg).toContain(`its folder ${parent} is locked`);
+    expect(msg).toContain(`chflags nouchg "${parent}"`);
+    expect(msg).not.toContain(`${target} is locked`);
     expect(msg).not.toContain("To fix it");
   });
 

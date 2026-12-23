@@ -13,7 +13,7 @@ import { DEFAULT_ARCHIVE_LIMITS, archiveKind, compressToZip, extractArchive } fr
 import { parseFile } from "music-metadata";
 import NodeID3 from "node-id3";
 import { ART_MAX_BYTES, ART_TYPES, invalidChange, readEditableTags, removeArt, sniffArtType, writeArt, writeTagChanges } from "../lib/id3-tags";
-import { classifyDenial, denialMessage, fullDiskAccessStatus, isPrivacyDenial, parseFlags, probes, type Operation } from "../lib/macos-privacy";
+import { classifyDenial, denialMessage, fullDiskAccessStatus, host, isPrivacyDenial, parseFlags, probes, type Operation } from "../lib/macos-privacy";
 import { StreamAggregator, drainStream } from "../lib/sse";
 import { abandonUpload, checkChunkQuery, receiveChunk, sweepStaleUploads } from "../lib/chunked-upload";
 import type { SSEMsg } from "../lib/sse";
@@ -276,7 +276,7 @@ async function privacyBlocked(err: unknown, path: string, op: Operation): Promis
   const inspected = op === "write" ? await existingAncestor(path) : path;
   const [grant, flags] = await Promise.all([fullDiskAccessStatus(), probes.flags(inspected)]);
   const cause = classifyDenial(path, parseFlags(flags), grant, op);
-  return Response.json({ error: denialMessage(path, cause) }, { status: 403 });
+  return Response.json({ error: denialMessage(path, cause, process.execPath, host.launchKind, inspected) }, { status: 403 });
 }
 
 /** Longest single-line tag value accepted; far past any real title or name. */

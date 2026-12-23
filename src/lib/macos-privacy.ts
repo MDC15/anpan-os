@@ -180,14 +180,20 @@ export function denialMessage(
   cause: DenialCause,
   execPath: string = process.execPath,
   kind: LaunchKind = host.launchKind,
+  /**
+   * The existing item whose flags were looked at. It is `path` unless something was being made
+   * that does not exist yet, when it is the folder it was to be made in: that is what is locked.
+   */
+  item: string = path,
 ): string {
+  const subject = item === path ? "the item" : `its folder ${item}`;
   switch (cause) {
     case "locked":
-      return `macOS refused anpan-os access to ${path} ("Operation not permitted"): the item is locked (the immutable flag, `
-        + "Finder's Locked option). Unlock it (Finder → Get Info → untick Locked, or `chflags nouchg <path>` in a terminal) "
-        + "and try again. Full Disk Access does not help with this.";
+      return `macOS refused anpan-os access to ${path} ("Operation not permitted"): ${subject} is locked (the immutable flag, `
+        + `Finder's Locked option). Unlock ${item === path ? "it" : "the folder"} (Finder → Get Info → untick Locked, or `
+        + `\`chflags nouchg "${item}"\` in a terminal) and try again. Full Disk Access does not help with this.`;
     case "system":
-      return `macOS refused anpan-os access to ${path} ("Operation not permitted"): it is protected by macOS itself `
+      return `macOS refused anpan-os access to ${path} ("Operation not permitted"): ${subject} is protected by macOS itself `
         + "(System Integrity Protection), which not even root can change, and nothing can be granted to open it.";
     case "granted-but-refused":
       return `macOS refused anpan-os access to ${path} ("Operation not permitted"), although anpan-os has Full Disk Access. `
