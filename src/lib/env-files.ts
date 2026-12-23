@@ -89,7 +89,9 @@ export function isFileId(value: unknown): value is FileId {
  */
 export async function readEnvFile(dir: string, name: string): Promise<string | null> {
   const bytes = await readEnvFileBytes(dir, name);
-  return bytes === null ? null : bytes.toString("utf8");
+  // Strict, as for a rollback: the editor saves what it shows, so a file read leniently would
+  // be saved back with each invalid byte as U+FFFD. One that is not UTF-8 is refused instead.
+  return bytes === null ? null : envTextOf(bytes, name);
 }
 
 /** Strict: a byte that is not UTF-8 throws rather than turning into U+FFFD; a BOM is kept. */

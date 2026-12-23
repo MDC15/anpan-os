@@ -508,6 +508,15 @@ describe("routes", () => {
     expect((await call("GET", `${base}/envfiles/missing.env`)).status).toBe(404);
   });
 
+  test("GET refuses an env file that is not UTF-8, so the editor never saves it back changed", async () => {
+    // Read leniently, 0xFF would show as U+FFFD and a save would write EF BF BD in its place.
+    await Bun.write(join(dir, "latin.env"), new Uint8Array([0x41, 0x3d, 0xff, 0x0a]));
+    const res = await call("GET", `${base}/envfiles/latin.env`);
+    expect(res.status).toBe(422);
+    expect(JSON.stringify(res.body)).toContain("not UTF-8 text");
+    expect(await Bun.file(join(dir, "latin.env")).bytes()).toEqual(new Uint8Array([0x41, 0x3d, 0xff, 0x0a]));
+  });
+
   test("PUT envfile writes .env; PUT envfiles/:file the file it names, keeping its mode", async () => {
     expect((await call("PUT", `${base}/envfile`, { content: "A=2\n" })).status).toBe(200);
     expect(await Bun.file(join(dir, ".env")).text()).toBe("A=2\n");

@@ -244,6 +244,9 @@ its own workspace; the workspace is now made only after the walk and the opens.
   nothing written. Before, root wrote any file, and the size was not limited.
 - A redeploy writes every env file it is sent, even one that already holds the same text (a
   new file renamed into place each time, see above).
+- The env file editor refuses to open a file that is not valid UTF-8 (422), as a redeploy
+  refuses to change one: shown with U+FFFD in place of each invalid byte, it would be saved
+  back with other bytes. Before, it opened and saved it that way.
 - Results in a user's folder are owned by that user (and their primary group, or the
   folder's group when it has the setgid bit).
 
