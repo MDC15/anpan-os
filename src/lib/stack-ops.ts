@@ -33,9 +33,11 @@ import { invalidateOriginCache } from "../plugins/routeDocker";
 import { buildComposeSourceReport, adoptComposeFile, findOrphanServices } from "./compose-source";
 import { updateChecker } from "./update-checker";
 import { EnvFileError, envBackupName, readEnvFile } from "./env-files";
-import { discardEnvBackupAsOwner, rollbackEnvFileAsOwner, settleEnvFiles, writeEnvFileAsOwner } from "./file-worker/as-owner";
-import { DEFAULT_ENV_FILE, isEnvFileName } from "../constants/env-file";
-import { WorkerUnavailableError } from "./file-worker/client";
+import {
+  discardEnvBackupAsOwner, readEnvFileAsOwner, rollbackEnvFileAsOwner, settleEnvFiles, writeEnvFileAsOwner, writeWasUndone,
+} from "./file-worker/as-owner";
+import { DEFAULT_ENV_FILE, envFileRefs, isEnvFileName } from "../constants/env-file";
+import { WorkerRefusalError, WorkerUnavailableError } from "./file-worker/client";
 
 /** Stack metadata a deploy may set: what the home tile and its links show. */
 export interface StackMeta {
@@ -119,6 +121,13 @@ async function readIfExists(path: string): Promise<string | null> {
   return (await file.exists()) ? file.text() : null;
 }
 
+/**
+ * The most of a stack's `.env` a redeploy that sends none will read to build on. The owner's
+ * worker sends it back as one line of the protocol, which caps at 8 MiB even for text the
+ * JSON has to escape; a real `.env` is a few kilobytes.
+ */
+const MAX_BASE_ENV_BYTES = 1024 * 1024;
+
 /** An env file refused for its name or for being a link, as the job's error. */
 function asJobError(err: unknown): never {
   throw err instanceof EnvFileError ? new JobError(err.message) : err;
@@ -144,25 +153,72 @@ async function writeForDeploy(dir: string, name: string, content: string, wrote:
   try {
     await writeEnvFileAsOwner(dir, name, content, { keepBackup });
   } catch (err) {
-    // A refusal, or a worker that could not start, never touched the file: a rollback must not.
-    if (err instanceof EnvFileError || err instanceof WorkerUnavailableError) wrote.splice(wrote.lastIndexOf(name), 1);
+    // A refusal, a worker that could not start or that did nothing never touched the file, and
+    // a write that failed and was put back from its sidecar left it as it was: a rollback must
+    // not touch it (with the sidecar gone, it would take it for a backup lost).
+    if (err instanceof EnvFileError || err instanceof WorkerUnavailableError || err instanceof WorkerRefusalError || writeWasUndone(err)) {
+      wrote.splice(wrote.lastIndexOf(name), 1);
+    }
     asJobError(err);
   }
 }
 
 /**
- * Put right the env files of the stack folder `dir` before a job reads them, as Compose
- * will: a save that was interrupted (its worker killed, the machine gone) leaves a partly
- * written file, which Compose would otherwise start the stack on. A save that finished and
- * could not remove its sidecar is only cleaned up. Called by a job that holds the stack, so
- * no save is under way; and it fails the job rather than going on, since a file that cannot be
- * put right is not one to start containers from.
+ * The env files of the stack folder `dir` that a job uses: `.env`, which Compose reads for
+ * interpolation, the files its compose file names under `env_file:`, and `extra` (the names
+ * a deploy is about to write, and those its new compose file names).
  */
-async function settleForJob(dir: string): Promise<void> {
+async function envFilesInUse(dir: string, extra: Iterable<string> = []): Promise<Set<string>> {
+  const names = new Set<string>([DEFAULT_ENV_FILE, ...extra]);
   try {
-    await settleEnvFiles(dir);
+    for (const name of envFileRefs(parse(await Bun.file(join(dir, COMPOSE_FILE)).text())).keys()) names.add(name);
+  } catch { /* no compose file, or one that does not parse: nothing it names */ }
+  return names;
+}
+
+/** The env files a compose text names under `env_file:`; none when it does not parse. */
+function envFilesNamedBy(compose: string): string[] {
+  try {
+    return [...envFileRefs(parse(compose)).keys()];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Put right the env files `names` of the stack folder `dir` before a job reads them, as
+ * Compose will: a save that was interrupted (its worker killed, the machine gone) leaves a
+ * partly written file, which Compose would otherwise start the stack on. A save that finished
+ * and could not remove its sidecar is only cleaned up. Called by a job that holds the stack,
+ * so no save is under way; and it fails the job rather than going on, since a file that cannot
+ * be put right is not one to start containers from.
+ *
+ * Only the files the stack uses (see {@link envFilesInUse}): a sidecar beside a name it never
+ * reads is not its business, and anyone who may add names to the folder could make one that
+ * cannot be settled, and so stop every Start, Update and Redeploy of the stack.
+ */
+async function settleForJob(dir: string, names: ReadonlySet<string>): Promise<void> {
+  try {
+    await settleEnvFiles(dir, names);
   } catch (err) {
     throw new JobError(`An env file of this stack was left partly written by a save that was interrupted, and could not be put right: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+  }
+}
+
+/**
+ * The stack's `.env` as a redeploy starts from it when it sends none: read as the folder's
+ * owner (see readEnvFileAsOwner), never with root's rights. What the owner may not read, or
+ * a link, is not root's to read for them, and the text goes on to the owner's worker as the
+ * new content; so either is `readable: false`, and the deploy leaves `.env` as it is unless
+ * it is sent one. A worker that cannot start fails the job, as the writes would.
+ */
+async function readBaseEnv(ctx: JobContext, dir: string): Promise<{ env: string | null; envReadable: boolean }> {
+  try {
+    return { env: await readEnvFileAsOwner(dir, DEFAULT_ENV_FILE, MAX_BASE_ENV_BYTES), envReadable: true };
+  } catch (err) {
+    if (err instanceof WorkerUnavailableError) throw err;
+    ctx.log(`${DEFAULT_ENV_FILE} was not read: ${err instanceof Error ? err.message : String(err)}. It is left as it is unless this deploy sends one`);
+    return { env: null, envReadable: false };
   }
 }
 
@@ -422,7 +478,6 @@ interface InstallProgress {
 export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", req: DeployRequest): Promise<void> {
   const dir = stackDir(req.name);
   const composePath = join(dir, COMPOSE_FILE);
-  const envPath = join(dir, ".env");
 
   if (mode === "install") {
     // Again, now that this job holds the name: another install may have finished since the
@@ -434,10 +489,10 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
   // Before anything of the stack's is read: a file an interrupted save left partly written
   // is put back first, so `previous` (and the rollback built on it) is what the stack really
   // had, and no stale sidecar outlives this deploy for files it leaves unchanged.
-  if (mode === "redeploy") await settleForJob(dir);
+  if (mode === "redeploy") await settleForJob(dir, await envFilesInUse(dir, [...envFilesNamedBy(req.compose), ...Object.keys(req.envFiles ?? {})]));
 
   const previous = mode === "redeploy"
-    ? { compose: await readIfExists(composePath), env: await readIfExists(envPath) }
+    ? { compose: await readIfExists(composePath), ...await readBaseEnv(ctx, dir) }
     : null;
   // The extra env files as they are, to leave alone those the deploy does not change. Read
   // before anything is written, so a name that is a link is refused with nothing to undo.
@@ -462,6 +517,9 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
     }
     const baseEnv = req.env ?? previous?.env ?? "";
     const { env, added } = withPlatformDefaults(baseEnv, req.compose, req.name);
+    // A `.env` the owner cannot read, and none sent: there is nothing to build on, so it stays
+    // as it is rather than being written from defaults alone.
+    const keepEnv = req.env === undefined && previous !== null && !previous.envReadable;
 
     let resolved: unknown;
     // The env files this deploy wrote, or tried to, so a failure puts back exactly those.
@@ -473,10 +531,10 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
       // An install with nothing to put in .env writes none; a redeploy that had one updates
       // it, when its content changed. Unchanged, it is left alone: a .env that is a link
       // keeps working as before, since only a write is refused through one.
-      if ((env || (previous && previous.env !== null)) && env !== previous?.env) {
+      if (!keepEnv && (env || (previous && previous.env !== null)) && env !== previous?.env) {
         await writeForDeploy(dir, DEFAULT_ENV_FILE, env, wrote, previous !== null);
+        if (added.length > 0) ctx.log(`Added to .env: ${added.join(", ")}`);
       }
-      if (added.length > 0) ctx.log(`Added to .env: ${added.join(", ")}`);
       // Before the check: Compose reads every env_file: while resolving the configuration,
       // and refuses a missing one that is required.
       for (const [name, content] of extras) {
@@ -635,7 +693,7 @@ export async function updatableDir(name: string): Promise<string | null> {
 export async function runStart(ctx: JobContext, name: string, dir: string): Promise<void> {
   ctx.step(`Starting ${name}`);
   // Compose reads the env files as they are: not one an interrupted save left half-written.
-  await settleForJob(dir);
+  await settleForJob(dir, await envFilesInUse(dir));
   // The folders it mounts are held while it starts, as a deploy holds them: a restore of
   // another app replacing one of them must not have this app mount it halfway through.
   const release = await holdBindPaths(name, "start", await resolveConfig(ctx, name, dir));
@@ -670,7 +728,7 @@ async function holdBindPaths(stack: string, what: string, resolved: unknown): Pr
 export async function runUpdate(ctx: JobContext, name: string, dir: string): Promise<void> {
   ctx.step(`Pulling images for ${name}`);
   // `up` recreates containers from the env files as they are on disk.
-  await settleForJob(dir);
+  await settleForJob(dir, await envFilesInUse(dir));
   await ctx.exec([...compose(name, dir), "pull"], dir, "docker compose pull");
   ctx.step(`Restarting ${name} on the new images`);
   await composeUp(ctx, name, dir);

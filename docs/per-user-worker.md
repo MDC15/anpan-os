@@ -103,11 +103,18 @@ printed (stdout is the protocol).
 Newline-delimited JSON. Server → worker on stdin: a hello line
 `{as: {uid,gid,groups,name}, drop, request}`, then `{"type":"cancel"}` or
 `{"type":"commit-reply","ok":…}`. Worker → server on stdout: `step`, `log`, `commit`, and
-exactly one final `result` (`{path}`) or `error` (`{kind: job|env|other, message, status?}`).
-Errors come back as the same class the in-process code throws (`JobError`, `EnvFileError`
-with its 404/422), so routes and the job system are unchanged. Requests: `extract`,
-`compress`, `write-env`, `recover-env` (with `discard` and `force`; see below). A request
-carries at most an env file's new content; old content never crosses the protocol.
+exactly one final `result` (`{path, recovery?, content?}`) or `error`
+(`{kind: job|env|refused|other, message, status?}`). Errors come back as the same class the
+in-process code throws (`JobError`, `EnvFileError` with its 404/422), so routes and the job
+system are unchanged; `refused` is a worker that did nothing at all (it was not given a
+request it understands, or is not who it was meant to be) and is raised as a
+`WorkerRefusalError`. Requests: `extract`, `compress`, `write-env`, `recover-env` (with
+`discard` and `force`; its `result` says what it found and did, `recovery`), and `read-env`
+(a bounded read as the owner; the text comes back as `content`). A request carries at most an
+env file's new content; old content never crosses the protocol, and nothing the owner could
+not read is read by the server and sent to them. Archive limits are validated as finite
+numbers from zero up (`extract_max_gb = 0.1` is 107374182.4 bytes, not a whole number);
+uid, gid and groups stay whole numbers.
 
 The worker runs as a user who may signal or (where ptrace is allowed) tamper with it, so the
 server treats everything it says as untrusted: every message is shape-checked, lines are
@@ -125,6 +132,14 @@ interrupted mid-call; or its user stopped it with SIGSTOP) it is SIGKILLed: it i
 commit point by construction, so nothing was published, though a hidden `.anpan-*` workspace
 may remain in the user's folder. End of stdin (the server went away) counts as a cancel, and
 at the commit point as a refusal. Env file operations have a 30 s overall timeout.
+
+**Output is not waited for past a deadline.** A worker's stdout/stderr end with it, unless a
+process it started holds a pipe open (its user can arrange that). A deadline, a cancel's kill
+and a protocol error stop reading the pipes at once (`readLines` takes an abort signal and
+cancels the stream), and a worker that has exited is given `workerTimings.drainGraceMs` (5 s)
+to finish being read. The call settles only after the worker is reaped, as before, but a stray
+process can no longer hold the call, and with it the one archive job slot, for ever. The
+stray process itself is not ours to kill.
 
 **After the commit point** a cancel is refused, so a worker its user stopped there would hold
 the one archive job slot for every user. The server arms a deadline when it answers a commit
@@ -157,13 +172,18 @@ Removed, because it existed only since root did the writing everywhere:
   listed or edited as an env file). Format v2, self-describing:
 
   ```
-  anpan-env-backup/2 present <oldLen> <newLen>\n<old bytes><new bytes>
-  anpan-env-backup/2 absent 0 <newLen>\n<new bytes>        (a file being created)
+  anpan-env-backup/2 present <oldLen> <newLen> <dev>:<ino>\n<old bytes><new bytes>
+  anpan-env-backup/2 absent 0 <newLen> <dev>:<ino>\n<new bytes>     (a file being created)
   ```
 
   Created `O_CREAT|O_EXCL|O_NOFOLLOW`, 0600, the writer's own, fsynced along with its folder
   entry. The two lengths tell a whole sidecar from one cut short while it was made, which is
-  dropped: the file was not touched yet. Both contents are held by the writer anyway (the new
+  dropped: the file was not touched yet. `<dev>:<ino>` (20 zero-padded digits each) is the
+  **identity of the file the write changed**, taken from the handle that is written through.
+  For a file being created it is zeros when the sidecar is made (the sidecar comes first, so
+  the file can be removed again) and is filled in, in place and synced, once the file exists;
+  zeros, or a sidecar without the field (the first builds of this version), mean "not known"
+  and the file is then judged by its content alone. Both contents are held by the writer anyway (the new
   one is the request, at most the protocol's line limit). **The writer never removes the
   sidecar and never tries to undo its own failed write** (its failed undo would leave the file
   in a state nothing could tell from a hand edit): it leaves file and sidecar as they are and
@@ -192,15 +212,32 @@ Removed, because it existed only since root did the writing everywhere:
     created file, then removes the sidecar. Used by (a) the failure path of a plain save
     (the write, the read-back or the comparison failed) and (b) a deploy's rollback. `discard:
     true` removes the sidecar without touching the file.
-  - **Either way, putting the old bytes back is noted first.** Before a restoration touches the
-    file, the first letter of the sidecar's kind word is capitalised in place (`present` →
-    `Present`, `absent` → `Absent`: one byte, so one write that is done or not, never a
-    half-written word; fsynced) and from then on the sidecar is finished by putting the old
-    bytes back, whatever the file holds. A restoration killed part way leaves a mixture no
-    ordinary write explains; without the note a later settle would read it as a hand edit,
-    keep it and drop the only copy of the old bytes. The note is best effort: if it cannot be
-    written (a sidecar that is read-only to its owner is still read and removed) the
-    restoration goes on, with a warning.
+  - **Only the file the save changed is put back.** A recovery never writes old bytes into (or
+    removes) a file whose identity differs from the one recorded: another file that took the
+    name since (an editor's rename over it, a file made by someone else in a folder they can
+    write) is not the save's to undo, and in a root-owned folder its bytes would otherwise go
+    into a file another user may read. The check is made on the handle that is written
+    through, so a swap after a look cannot get past it. A settle (and a marked restoration
+    resumed) treats it as `changed`: the file is left, a warning is logged, the sidecar goes.
+    A forced recovery refuses with an error and keeps the sidecar. A name that holds no file now
+    is still given the old bytes (nothing is overwritten).
+  - **Either way, putting the old bytes back is noted first, and the note is required.** Before
+    a restoration touches the file, the first letter of the sidecar's kind word is capitalised
+    in place (`present` → `Present`, `absent` → `Absent`: one byte, so one write that is done
+    or not, never a half-written word; fsynced) and from then on the sidecar is finished by
+    putting the old bytes back, whatever the file holds. A restoration killed part way leaves a
+    mixture no ordinary write explains; without the note a later settle would read it as a hand
+    edit, keep it and drop the only copy of the old bytes. So a sidecar that cannot be written
+    (read-only to its owner) **refuses the restoration**, with the file and the sidecar left as
+    they are and an error saying to make it writable or remove it. Where nothing is to be put
+    back (the file already holds the old bytes, or the save finished, or `discard`), such a
+    sidecar is still read and removed.
+  - **A completed restoration is noted as done before the sidecar goes.** Once the old bytes
+    are back, the capital letter is written back to lowercase (one byte, synced) and only then
+    is the sidecar removed. If the removal fails, the sidecar no longer says "being put back",
+    so the next settle judges the file by its state and keeps a hand edit made since, instead
+    of putting the old bytes over it. If that write fails too, the removal is still tried; the
+    error is raised only when both fail, naming the sidecar to remove by hand.
   - **First-version sidecars** (`anpan-env-backup/1 present <len>` and the old bytes, or
     `absent 0`; only ever on unreleased builds of this branch) hold no "to be written" content,
     so they are never judged by the file: their old bytes are put back, then the sidecar goes.
@@ -219,11 +256,26 @@ Removed, because it existed only since root did the writing everywhere:
   says the file may be partly written and is put back before the next change to it. A
   redeploy's writes keep their sidecars until its checks pass, then drop them (`discard`); its
   rollback force-recovers each file it wrote (removing those it created). Files a deploy leaves
-  unchanged never enter `wrote`, so a rollback leaves them alone. The server reads nothing for
-  a rollback: the deploy's old root-read env snapshot is gone.
-- **Settle before use.** `settleEnvFiles(dir)` finds every sidecar in a stack folder (by its
-  name, so a created file that is gone is found too) and settles each under its own lock, by
-  the folder's owner. It runs at the start of every operation that reads env files: a start
+  unchanged never enter `wrote`, so a rollback leaves them alone; neither do those whose write
+  was refused, whose worker did nothing, or that failed and were put back from their sidecar
+  already. The server reads nothing for a rollback: the deploy's old root-read env snapshot is
+  gone.
+- **A rollback that cannot roll back says so.** The folder's owner can remove a sidecar, and
+  the old content is kept nowhere else. A forced recovery reports what it found (`recovery`
+  in the worker's result, or from the in-process call): `none` (no sidecar) or no answer at all
+  fails the rollback for that file (`rollbackEnvFileAsOwner` throws), and Compose logs "Could
+  not put back every file as it was; check these by hand" and the reason, never "Restored".
+- **A refusal that started no write changes nothing.** A failed save is forced back, except
+  when the failure is one that ran no write: an `EnvFileError`, a worker that never started
+  (`WorkerUnavailableError`) and a worker that did nothing (`WorkerRefusalError`). Putting back
+  after those could revert an earlier save whose sidecar was kept for a deploy.
+- **Settle before use.** `settleEnvFiles(dir, only?)` finds the sidecars in a stack folder (by
+  their names, so a created file that is gone is found too) and settles each under its own
+  lock, by the folder's owner. A job passes `only`: the files its stack uses (`.env`, the names
+  its compose file gives under `env_file:`, and for a redeploy also those its new compose file
+  names and those it sends), so a sidecar beside a name the stack never reads, which anyone who
+  may add names to the folder could make unsettleable, cannot stop a start, an update or a
+  redeploy. The read routes settle every name they show. It runs at the start of every operation that reads env files: a start
   (`runStart`), an update (`runUpdate`, hence update-all), and a redeploy, where it is done
   *before* `previous` is read, so the deploy's rollback and its "unchanged, skip the write"
   decision see the real files and no stale sidecar survives a deploy for a file it leaves
@@ -275,11 +327,16 @@ its own workspace; the workspace is now made only after the walk and the opens.
 - `docker-compose.yml` is still written by the server as root with `Bun.write`, which
   follows a link, in `runDeploy` and its rollback (`stack-ops.ts`); routing it through the
   worker like env files is a follow-up.
-- A redeploy sent without `env` still starts from `.env` as the server reads it
-  (`Bun.file`, which follows a link) and, when platform defaults are added to it, sends the
-  result to the owner's worker as the new content. The write is refused for a link or a file
-  the owner cannot write, but the bytes were in the request. Reading that base in the worker
-  is a follow-up.
+- A redeploy sent without `env` now reads the base `.env` as the folder's owner (`read-env`,
+  no link followed, at most 1 MiB), and derives the platform defaults from that. A `.env` the
+  owner cannot read, or a link, is left as it is (logged) unless the redeploy sends one, so
+  the stack's `PUID`/`PGID` for new data folders then fall back to `[apps]` in config.toml. The
+  extra env files a redeploy sends are still compared with root's read of the existing ones
+  (a comparison only; nothing read is sent anywhere).
+- A created file's identity is recorded only once it exists; a write stopped between creating
+  it and noting that leaves "not known", and the file is then judged by its content.
+- A stray process a worker leaves holding its output cannot hold a call any more, but it keeps
+  running as the owner; reaping descendants is not attempted.
 - Verified only as an ordinary user and on Linux: the uid switch itself has a root-only test
   (`sudo bun test tests/file-worker.test.ts`), and the macOS path is untested.
 

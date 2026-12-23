@@ -11,13 +11,16 @@ import { rm, stat, readdir } from "node:fs/promises";
 import { JobManager, processRunner, type JobContext, type JobSummary } from "../src/lib/jobs";
 import { runDeploy, checkInstall, checkRedeploy, runStart, runUpdate, runUpdateAll, runMigrate, runRepair, stackDir, ownerFor, type DeployRequest } from "../src/lib/stack-ops";
 import { envBackupName, writeEnvFile } from "../src/lib/env-files";
-import { chmod, mkdir, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, open, symlink, writeFile } from "node:fs/promises";
 import * as composeSource from "../src/lib/compose-source";
 import { StackStore } from "../src/stores/stack-store";
 import { UpdateCheckStore } from "../src/stores/update-check-store";
 import { DockerClient } from "../src/lib/docker";
 import { ports as portProvider } from "../src/lib/providers/ports";
 import { config } from "../src/config";
+import { envWorker } from "../src/lib/file-worker/as-owner";
+import { WorkerRefusalError, fileWorkerPolicy } from "../src/lib/file-worker/client";
+import type { WorkerRequest } from "../src/lib/file-worker/protocol";
 
 const spies: Array<{ mockRestore: () => void }> = [];
 afterEach(() => { while (spies.length) spies.pop()!.mockRestore(); });
@@ -437,6 +440,103 @@ describe("redeploy", () => {
     }
   });
 
+  test("a rollback that finds its backup gone says the file was not put back", async () => {
+    // The folder's owner removes the sidecar of the write while Compose checks it.
+    spies.push(spyOn(processRunner, "capture").mockImplementation(async (_argv, opts) => {
+      await rm(join(opts.cwd, envBackupName(".env")));
+      return { code: 1, stdout: "", stderr: "rejected" };
+    }));
+    const { job, log } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: COMPOSE, env: "REJECTED=1\n" }));
+    expect(job.status).toBe("failed");
+    expect(job.error).toBe("Docker Compose rejected the file: rejected");
+    // The old compose file is back; the env file is not, and the log says so, naming why.
+    expect(await Bun.file(join(stackDir(name), "docker-compose.yml")).text()).toBe("services:\n  old:\n    image: old\n");
+    expect(await Bun.file(join(stackDir(name), ".env")).text()).toStartWith("REJECTED=1\n");
+    expect(log).toContain("Could not put back every file as it was; check these by hand:");
+    expect(log.some(l => l.includes(".env:") && l.includes("is gone"))).toBe(true);
+    expect(log.some(l => l.startsWith("Restored the previous"))).toBe(false);
+  });
+
+  test("a write that failed and was put back from its sidecar is not a file for the rollback to find gone", async () => {
+    const handle = await open(join(stackDir(name), ".env"), "r");
+    const proto = Object.getPrototypeOf(handle) as { truncate: (len?: number) => Promise<void> };
+    await handle.close();
+    const real = proto.truncate;
+    let calls = 0;
+    // The write's own truncate fails once; the put-back's works.
+    spies.push(spyOn(proto, "truncate").mockImplementation(async function (this: unknown, len?: number) {
+      if (calls++ < 1) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+      return real.call(this, len);
+    }));
+    const { job, log } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: COMPOSE, env: "NEW=1\n" }));
+    expect(job.status).toBe("failed");
+    expect(job.error).toContain("EIO");
+    expect(await Bun.file(join(stackDir(name), ".env")).text()).toBe("OLD=1\n");
+    expect(log.some(l => l.startsWith("Restored the previous"))).toBe(true);
+    expect(log).not.toContain("Could not put back every file as it was; check these by hand:");
+    expect(await readdir(stackDir(name))).not.toContain(envBackupName(".env"));
+  });
+
+  describe("an omitted .env is read as the folder's owner, never with root's rights", () => {
+    /** Every request a worker was asked for. */
+    let sent: WorkerRequest[] = [];
+    const realRun = envWorker.run;
+    beforeEach(() => {
+      sent = [];
+      fileWorkerPolicy.mode = "always";
+      envWorker.run = async (who, request, host) => { sent.push(request); return realRun(who, request, host); };
+    });
+    afterEach(() => {
+      fileWorkerPolicy.mode = "auto";
+      envWorker.run = realRun;
+    });
+    // Run as root, the folder is root's own and no worker is used: nothing to watch.
+    const workerTest = process.geteuid?.() === 0 ? test.skip : test;
+
+    workerTest("a .env linked to a file the owner cannot be sent is not read, and none of it reaches a worker", async () => {
+      const secret = join(stackDir(name), "..", "ops-redeploy-secret.env");
+      await Bun.write(secret, "ROOT_ONLY_SECRET=hunter2\n");
+      await rm(join(stackDir(name), ".env"));
+      await symlink(secret, join(stackDir(name), ".env"));
+      try {
+        // $TZ in the compose file: a platform default would be appended to whatever was read.
+        const { job, log } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: COMPOSE }));
+        expect(job.status).toBe("done");
+        // Asked of the owner's worker, which refuses a link; nothing derived from it was sent.
+        expect(sent.some(r => r.op === "read-env" && r.name === ".env")).toBe(true);
+        expect(JSON.stringify(sent)).not.toContain("ROOT_ONLY_SECRET");
+        expect(sent.some(r => r.op === "write-env" && r.name === ".env")).toBe(false);
+        expect(log.some(l => l.includes(".env was not read") && l.includes("is a link"))).toBe(true);
+        expect(await Bun.file(secret).text()).toBe("ROOT_ONLY_SECRET=hunter2\n");
+      } finally {
+        await rm(secret, { force: true });
+      }
+    });
+
+    workerTest("a worker that did nothing leaves its file out of the rollback, which is then not a file found gone", async () => {
+      envWorker.run = async (who, request, host) => {
+        if (request.op === "write-env") throw new WorkerRefusalError("The file worker did nothing: it is not who it was meant to be");
+        return realRun(who, request, host);
+      };
+      const { job, log } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: COMPOSE, env: "NEW=1\n" }));
+      expect(job.status).toBe("failed");
+      expect(job.error).toContain("did nothing");
+      expect(await Bun.file(join(stackDir(name), ".env")).text()).toBe("OLD=1\n");
+      expect(log.some(l => l.startsWith("Restored the previous"))).toBe(true);
+      expect(log).not.toContain("Could not put back every file as it was; check these by hand:");
+    });
+
+    workerTest("a .env the owner can read is built on as before: the platform defaults are added to it", async () => {
+      const { job, log } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: COMPOSE }));
+      expect(job.status).toBe("done");
+      expect(sent.map(r => r.op)).toContain("read-env");
+      const text = await Bun.file(join(stackDir(name), ".env")).text();
+      expect(text).toStartWith("OLD=1\n");
+      expect(text).toContain("TZ=");
+      expect(log.some(l => l.startsWith("Added to .env: TZ"))).toBe(true);
+    });
+  });
+
   test("checkRedeploy refuses env file names that are not plain *.env, and .env among them", async () => {
     for (const bad of ["../x.env", "a/b.env", "x.txt", ".env"]) {
       const envFiles: Record<string, string> = { [bad]: "" };
@@ -590,8 +690,9 @@ describe("env files an interrupted save left half-written are put right before a
   test("a redeploy settles them before it reads what it is to change, and keeps nothing stale", async () => {
     await interruptedSave(dir, "oidc.env", "A=1\nB=2\n", "A=9\nC=3\n", 3);
     const seen = watchEnv();
-    // Sends neither .env nor oidc.env: both stay as they are, which is what they held before the save.
-    const { job } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: COMPOSE }));
+    // Sends neither .env nor oidc.env, which its compose file names: both stay as they are,
+    // which is what they held before the save.
+    const { job } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: `${COMPOSE}    env_file: oidc.env\n` }));
     expect(job.status).toBe("done");
     // (anpan-os adds its platform defaults to .env, after what it held.)
     expect(seen[0]).toStartWith(`compose -p ${name} config --format json <- ${JSON.stringify(OLD).slice(0, -1)}`);
@@ -609,6 +710,46 @@ describe("env files an interrupted save left half-written are put right before a
     }
     expect(ran).toEqual([]);
     expect(await Bun.file(join(dir, ".env")).text()).toBe(NEXT.slice(0, 4) + OLD.slice(4));
+  });
+
+  describe("only the env files the stack uses", () => {
+    /** A sidecar anpan-os did not make, which cannot be settled, beside `file`. */
+    const strayBackup = (file: string) => symlink(join(dir, ".env"), join(dir, envBackupName(file)));
+
+    test("a sidecar beside a name the stack never reads stops neither a start, an update, nor a redeploy", async () => {
+      await strayBackup("unrelated.env");
+      for (const body of [
+        (ctx: JobContext) => runStart(ctx, name, dir),
+        (ctx: JobContext) => runUpdate(ctx, name, dir),
+        (ctx: JobContext) => runDeploy(ctx, "redeploy", { name, compose: COMPOSE }),
+      ]) {
+        const { job } = await runJob(body);
+        expect(job.error).toBeNull();
+        expect(job.status).toBe("done");
+      }
+      // Left as it was found.
+      expect(await readdir(dir)).toContain(envBackupName("unrelated.env"));
+    });
+
+    test("one beside a file its compose file names under env_file does", async () => {
+      await Bun.write(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n    env_file:\n      - ./app.env\n");
+      await strayBackup("app.env");
+      for (const body of [(ctx: JobContext) => runStart(ctx, name, dir), (ctx: JobContext) => runUpdate(ctx, name, dir)]) {
+        const { job } = await runJob(body);
+        expect(job.status).toBe("failed");
+        expect(job.error).toMatch(/could not be put right.*not a backup anpan-os made/);
+      }
+    });
+
+    test("a redeploy settles the files its new compose file names, and the ones it sends", async () => {
+      await strayBackup("new.env");
+      const named = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: `${COMPOSE}    env_file: new.env\n` }));
+      expect(named.job.status).toBe("failed");
+      expect(named.job.error).toMatch(/not a backup anpan-os made/);
+      const sent = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: COMPOSE, envFiles: { "new.env": "A=1\n" } }));
+      expect(sent.job.status).toBe("failed");
+      expect(ran).toEqual([]);
+    });
   });
 
   test("a redeploy whose .env matches what the file now holds leaves no stale sidecar to undo it later", async () => {
