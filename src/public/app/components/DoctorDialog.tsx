@@ -27,6 +27,8 @@ interface EnvInfo {
   isRoot: boolean;
   /** macOS privacy protection for the server process; the Doctor shows it only on a Mac. */
   fullDiskAccess?: "granted" | "denied" | "unknown" | "not-applicable";
+  /** How the server was started, which decides whose grant applies; null off macOS. */
+  launchKind?: "service" | "manual" | null;
   /**
    * `installed` means a server anpan-os can actually configure, not merely a binary named
    * smbd — see detectSamba() on the server. `flavor` says which one was found.
@@ -129,11 +131,17 @@ async function runMissingStacksCheck(set: (i: number, patch: Partial<Check>) => 
 }
 
 /** What to do about a missing Full Disk Access grant; mirrors fullDiskAccessHint() on the server. */
-const FDA_FIX =
+const FDA_BROAD = "It is a broad permission: it also lets anpan-os read protected data such as Messages and Mail.";
+const FDA_FIX_SERVICE =
   "macOS blocks anpan-os from Desktop, Documents, Downloads, iCloud Drive and external or " +
   "network volumes. Open System Settings → Privacy & Security → Full Disk Access, add the " +
-  "anpan-os program, turn it on, then restart the service. A new binary after an update may need it again. " +
-  "It is a broad permission: it also lets anpan-os read protected data such as Messages and Mail.";
+  `anpan-os program, turn it on, then restart the service. A new binary after an update may need it again. ${FDA_BROAD}`;
+/** For a server started from a terminal: macOS counts it as that terminal, so that is what to grant. */
+const FDA_FIX_MANUAL =
+  "macOS blocks anpan-os from Desktop, Documents, Downloads, iCloud Drive and external or " +
+  "network volumes. This server was started from a terminal, so macOS counts it as that terminal: open " +
+  "System Settings → Privacy & Security → Full Disk Access, add your terminal application, turn it on, " +
+  `then quit the terminal, open it again and start anpan-os again. ${FDA_BROAD}`;
 
 function applySambaChecks(env: EnvInfo, set: (i: number, patch: Partial<Check>) => void) {
   // macOS has an smbd — Apple's — that ignores smb.conf entirely. Saying "not found on
@@ -250,6 +258,7 @@ export function DoctorDialog({ open, onClose }: {
   const [configDir, setConfigDir] = useState<string | null>(null);
   /** Null off macOS, and on a Mac where the probe could not tell: no row, no guess. */
   const [fda, setFda] = useState<"granted" | "denied" | null>(null);
+  const [launchKind, setLaunchKind] = useState<"service" | "manual">("service");
   const [sourcesOpen, setSourcesOpen] = useState(false);
   const [missingOpen, setMissingOpen] = useState(false);
   /** Counts the runs, so an answer to an older one does not overwrite the current one's results. */
@@ -285,6 +294,7 @@ export function DoctorDialog({ open, onClose }: {
           const env = data as EnvInfo;
           applySambaChecks(env, setCheck);
           setFda(env.fullDiskAccess === "granted" || env.fullDiskAccess === "denied" ? env.fullDiskAccess : null);
+          setLaunchKind(env.launchKind === "manual" ? "manual" : "service");
         }
       }).catch(() => {
         if (thisRun !== runId.current) return;
@@ -408,7 +418,7 @@ export function DoctorDialog({ open, onClose }: {
                 detail: fda === "granted" ? "Granted to anpan-os" : "Not granted",
               }} />
               {fda === "denied" && (
-                <p className="pb-3 text-xs text-yellow-200/80 leading-snug">{FDA_FIX}</p>
+                <p className="pb-3 text-xs text-yellow-200/80 leading-snug">{launchKind === "manual" ? FDA_FIX_MANUAL : FDA_FIX_SERVICE}</p>
               )}
             </Section>
           )}

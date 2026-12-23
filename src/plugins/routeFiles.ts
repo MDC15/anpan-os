@@ -256,11 +256,25 @@ function serverError() { return Response.json({ error: "Internal server error" }
  * else. Without it the user saw "Not found" or "Internal server error" for a folder that
  * is right there and listable over SSH; the message names the cause and the fix.
  */
+/**
+ * The nearest folder or file that exists on the way to `path`, `path` itself if it does. A refused
+ * creation fails before its target exists, and the lock or protection that refused it is on the
+ * folder it was made in.
+ */
+async function existingAncestor(path: string): Promise<string> {
+  for (let p = path; ; p = dirname(p)) {
+    if (await lstat(p).then(() => true, () => false)) return p;
+    if (dirname(p) === p) return p;
+  }
+}
+
 async function privacyBlocked(err: unknown, path: string, op: Operation): Promise<Response | null> {
   if (!isPrivacyDenial(err)) return null;
   // Asked at the time, what can be known of why: the same error comes from a locked or
   // system-protected item, which no grant opens, so the message says what the evidence supports.
-  const [grant, flags] = await Promise.all([fullDiskAccessStatus(), probes.flags(path)]);
+  // A write is judged by what exists: the file being changed, or, for one being made, its folder.
+  const inspected = op === "write" ? await existingAncestor(path) : path;
+  const [grant, flags] = await Promise.all([fullDiskAccessStatus(), probes.flags(inspected)]);
   const cause = classifyDenial(path, parseFlags(flags), grant, op);
   return Response.json({ error: denialMessage(path, cause) }, { status: 403 });
 }

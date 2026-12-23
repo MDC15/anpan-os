@@ -12,7 +12,7 @@ import { selfRestart } from "../lib/self-restart";
 import { terminalUnavailable } from "../lib/terminals";
 import { hasPowerCommand, runPowerCommand, spawnPower } from "../lib/power";
 import { fetchLatestRelease, isNewer } from "../lib/self-update";
-import { fullDiskAccessStatus } from "../lib/macos-privacy";
+import { fullDiskAccessStatus, host } from "../lib/macos-privacy";
 import { WebUpdate, realWebUpdateDeps } from "../lib/web-update";
 
 // Injected at build time via define; falls back to reading package.json from CWD in dev.
@@ -87,6 +87,8 @@ export function systemPlugin(jwtSecret: string) {
         arch: ARCH,
         // "not-applicable" off macOS; the Doctor shows a row only for granted/denied.
         fullDiskAccess: await fullDiskAccessStatus(),
+        // Whose grant applies and what restarts it: the installed service, or a terminal's run.
+        launchKind: PLATFORM === "darwin" ? host.launchKind : null,
         samba: {
           installed: provider !== null,
           provider:  provider?.id ?? null,

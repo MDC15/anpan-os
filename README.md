@@ -134,8 +134,10 @@ The grant is broad: it also lets anpan-os (which runs as root, for everyone who 
 use Files) read protected data such as Messages, Mail and Safari history, not only the folder
 that failed, and a background service has no narrower choice, as macOS shows its per-folder
 prompts only to programs with a window. The same "Operation not permitted" can also come from a
-locked item or a system-protected one, which the grant does not open; the error says which it
-most likely is.
+locked item or a system-protected one, which the grant does not open. The error says which it
+is when it can tell (a locked or system-protected item shows in its flags, and some folders are
+the privacy protection's), and says so plainly when the cause is not clear, so not every denial
+gets a verdict.
 
 ---
 

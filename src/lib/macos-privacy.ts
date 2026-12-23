@@ -17,7 +17,25 @@ import { open } from "node:fs/promises";
  */
 export const host = {
   get platform(): NodeJS.Platform { return process.platform; },
+  /** How this server was started, which decides whose Full Disk Access applies (see launchKindOf). */
+  get launchKind(): LaunchKind { return launchKindOf(process.env); },
 };
+
+/** The installed launchd service, or anything else (a terminal, `sudo anpan-os` by hand). */
+export type LaunchKind = "service" | "manual";
+
+/** The launchd label the installer registers; launchd sets XPC_SERVICE_NAME to it for the job it starts. */
+const SERVICE_LABEL = "io.anpan.anpan-os";
+
+/**
+ * Whether this process is the installed service. Under launchd the job's label is in
+ * XPC_SERVICE_NAME; a process started from a terminal has "0" or nothing there. It matters
+ * because macOS attributes a terminal-started process to the terminal application, so the
+ * grant that helps is the terminal's, and restarting the service restarts something else.
+ */
+export function launchKindOf(env: Record<string, string | undefined>): LaunchKind {
+  return env.XPC_SERVICE_NAME === SERVICE_LABEL ? "service" : "manual";
+}
 
 /** Whether this process may read the privacy database: the standard Full Disk Access probe. */
 export type FullDiskAccess = "granted" | "denied" | "unknown" | "not-applicable";
@@ -50,7 +68,8 @@ export function isPrivacyDenial(err: unknown, platform: NodeJS.Platform = host.p
  * Doctor and the docs say the same thing. `execPath` is the real program to add, since
  * a source run and an installed binary are different entries in the Full Disk Access list.
  */
-export function fullDiskAccessHint(execPath: string = process.execPath): string {
+export function fullDiskAccessHint(execPath: string = process.execPath, kind: LaunchKind = "service"): string {
+  if (kind === "manual") return manualLaunchHint();
   return [
     "To fix it:",
     `1. Open System Settings → Privacy & Security → Full Disk Access.`,
@@ -124,13 +143,22 @@ export type Operation = "read" | "write";
  * a likelihood the message words as one, and "privacy" only when the place is one the privacy
  * protection guards, nothing locks the item, and the grant is not there.
  */
-export function classifyDenial(path: string, flags: readonly string[], grant: FullDiskAccess, op: Operation): DenialCause {
+export function classifyDenial(rawPath: string, flags: readonly string[], grant: FullDiskAccess, op: Operation): DenialCause {
+  // /System/Volumes/Data/Users/me is /Users/me: one folder, two spellings, and only the second
+  // is not the system's.
+  const path = withoutDataVolume(rawPath);
   if (op === "write") {
     if (flags.some(f => /^(uchg|schg|uimmutable|simmutable)$/.test(f))) return "locked";
     if (flags.includes("restricted") || places.system.some(re => re.test(path))) return "system";
   }
-  if (places.privacy.some(re => re.test(path))) return grant === "granted" ? "granted-but-refused" : "privacy";
-  return "unknown";
+  // With the grant there, the privacy protection is not what refused, wherever this is.
+  if (grant === "granted") return "granted-but-refused";
+  return places.privacy.some(re => re.test(path)) ? "privacy" : "unknown";
+}
+
+/** `/System/Volumes/Data/<x>` as `/<x>`: the writable half of the system volume under its other name. */
+function withoutDataVolume(path: string): string {
+  return path.replace(/^\/System\/Volumes\/Data(?=\/|$)/, "") || "/";
 }
 
 /** What the grant is, in one paragraph: broad, and why a service can have no narrower one. */
@@ -147,7 +175,12 @@ const GRANT_SCOPE =
  * Full Disk Access opens neither. A grant is suggested only where it is the likely remedy,
  * or where nothing says otherwise, and then as a possibility, with what it opens up.
  */
-export function denialMessage(path: string, cause: DenialCause, execPath: string = process.execPath): string {
+export function denialMessage(
+  path: string,
+  cause: DenialCause,
+  execPath: string = process.execPath,
+  kind: LaunchKind = host.launchKind,
+): string {
   switch (cause) {
     case "locked":
       return `macOS refused anpan-os access to ${path} ("Operation not permitted"): the item is locked (the immutable flag, `
@@ -163,13 +196,28 @@ export function denialMessage(path: string, cause: DenialCause, execPath: string
     case "privacy":
       return `macOS is blocking anpan-os from opening ${path}. `
         + "Desktop, Documents, Downloads, iCloud Drive and external or network volumes are protected until a program "
-        + `is given Full Disk Access.\n\n${fullDiskAccessHint(execPath)}\n\n${GRANT_SCOPE}\n\n`
+        + `is given Full Disk Access.\n\n${fullDiskAccessHint(execPath, kind)}\n\n${GRANT_SCOPE}\n\n`
         + "If anpan-os already has Full Disk Access, the cause is something else, such as a locked item.";
     case "unknown":
       return `macOS refused anpan-os access to ${path} ("Operation not permitted"). The cause is not clear from here: `
         + "it can be macOS's privacy protection, or the item can be locked or protected by the system. "
-        + `If it is the privacy protection, this may fix it:\n\n${fullDiskAccessHint(execPath)}\n\n${GRANT_SCOPE}`;
+        + `If it is the privacy protection, this may fix it:\n\n${fullDiskAccessHint(execPath, kind)}\n\n${GRANT_SCOPE}`;
   }
+}
+
+/**
+ * The advice when this server was started by hand from a terminal rather than as the installed
+ * service: macOS attributes it to the terminal application, so that is what gets the grant,
+ * and restarting means quitting the terminal and starting anpan-os again, not launchctl.
+ */
+function manualLaunchHint(): string {
+  return [
+    "To fix it (anpan-os was started from a terminal, so macOS counts it as that terminal):",
+    "1. Open System Settings → Privacy & Security → Full Disk Access.",
+    "2. Add your terminal application (the + button, or drag it in) and turn it on.",
+    "3. Quit the terminal, open it again and start anpan-os again.",
+    "If anpan-os also runs as the installed service, that is a separate entry in the same list.",
+  ].join("\n");
 }
 
 /**

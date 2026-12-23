@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createTestClient, errMsg, loginAs } from "./helpers";
 import { config } from "../src/config";
 import {
-  classifyDenial, denialMessage, fullDiskAccessHint, fullDiskAccessStatus, host, isPrivacyDenial, parseFlags, places, probes,
+  classifyDenial, denialMessage, fullDiskAccessHint, fullDiskAccessStatus, host, isPrivacyDenial, launchKindOf, parseFlags, places, probes,
   terminalFullDiskAccessHint,
 } from "../src/lib/macos-privacy";
 
@@ -47,7 +47,7 @@ describe("hint text", () => {
   });
 
   test("a likely privacy denial says which folder, the fix, what the grant opens up, and that it is not certain", () => {
-    const msg = denialMessage("/Users/me/Documents", "privacy", "/opt/anpan");
+    const msg = denialMessage("/Users/me/Documents", "privacy", "/opt/anpan", "service");
     expect(msg).toContain("macOS is blocking anpan-os from opening /Users/me/Documents");
     expect(msg).toContain(fullDiskAccessHint("/opt/anpan"));
     // The grant is broad: Messages, Mail and the like, not only the folder that failed.
@@ -71,7 +71,7 @@ describe("hint text", () => {
   });
 
   test("an unclear cause says so, offers the grant as one possibility, and explains its scope", () => {
-    const msg = denialMessage("/Users/me/Somewhere/x", "unknown", "/opt/anpan");
+    const msg = denialMessage("/Users/me/Somewhere/x", "unknown", "/opt/anpan", "service");
     expect(msg).toMatch(/not (clear|certain)|cannot tell|unclear/i);
     expect(msg).toContain("/opt/anpan");
     expect(msg).toMatch(/Messages|Mail/);
@@ -81,6 +81,16 @@ describe("hint text", () => {
     const msg = denialMessage("/Users/me/x", "granted-but-refused", "/opt/anpan");
     expect(msg).toMatch(/although anpan-os has Full Disk Access/);
     expect(msg).not.toContain("To fix it");
+  });
+
+  test("started by hand, the advice is for the terminal app and not the service", () => {
+    const msg = denialMessage("/Users/me/Documents/x", "privacy", "/opt/anpan", "manual");
+    expect(msg).toMatch(/terminal/i);
+    expect(msg).not.toContain("launchctl");
+    expect(msg).not.toContain("Add /opt/anpan");
+    const service = denialMessage("/Users/me/Documents/x", "privacy", "/opt/anpan", "service");
+    expect(service).toContain("launchctl kickstart");
+    expect(service).toContain("/opt/anpan");
   });
 
   test("the terminal's own advice names the terminal app, not the service", () => {
@@ -103,7 +113,36 @@ describe("parseFlags", () => {
   });
 });
 
+describe("the same folder under its data-volume spelling", () => {
+  test("/System/Volumes/Data/Users/... is the user's folder, not a system one", () => {
+    const p = "/System/Volumes/Data/Users/me/Documents/x";
+    expect(classifyDenial(p, [], "denied", "write")).toBe("privacy");
+    expect(classifyDenial(p, [], "denied", "read")).toBe("privacy");
+    // A real system folder under it is still the system's.
+    expect(classifyDenial("/System/Volumes/Data/usr/bin/x", [], "unknown", "write")).toBe("system");
+    expect(classifyDenial("/System/Library/x", [], "unknown", "write")).toBe("system");
+  });
+});
+
+describe("launchKindOf", () => {
+  test("a process started by launchd for the installed service is the service", () => {
+    expect(launchKindOf({ XPC_SERVICE_NAME: "io.anpan.anpan-os" })).toBe("service");
+  });
+  test("one started from a terminal, or with anything else, is a manual launch", () => {
+    for (const env of [{}, { XPC_SERVICE_NAME: "0" }, { XPC_SERVICE_NAME: "application.com.apple.Terminal.123" }]) {
+      expect(launchKindOf(env)).toBe("manual");
+    }
+  });
+});
+
 describe("classifyDenial", () => {
+  test("with the grant already there, a refusal anywhere is for another reason, not 'unclear'", () => {
+    expect(classifyDenial("/Users/me/Projects/x", [], "granted", "read")).toBe("granted-but-refused");
+    expect(classifyDenial("/opt/x", [], "granted", "write")).toBe("granted-but-refused");
+    // Locked and system-protected writes are still those, grant or not.
+    expect(classifyDenial("/opt/x", ["uchg"], "granted", "write")).toBe("locked");
+  });
+
   const docs = "/Users/me/Documents/x";
   test("immutable flags mean locked, whatever the place or the grant", () => {
     for (const flag of ["uchg", "schg", "uimmutable", "simmutable"]) {
@@ -198,6 +237,12 @@ function simulate(platform: NodeJS.Platform, denied: string, ops: (keyof typeof 
   }
 }
 
+/** Pretend the server was started as the installed service, or by hand from a terminal. */
+function launchedAs(kind: "service" | "manual"): void {
+  const spy = spyOn(host, "launchKind", "get").mockReturnValue(kind);
+  restores.push(() => spy.mockRestore());
+}
+
 /** Name `path` as one of the places the privacy protection guards, as /Users/<me>/Documents is. */
 function treatAsProtected(path: string): void {
   const rule = new RegExp(`^${path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(/|$)`);
@@ -206,10 +251,10 @@ function treatAsProtected(path: string): void {
 }
 
 /** What the grant probe and the flags look-up find, in place of this machine's own. */
-function stubProbes(tcc: () => Promise<void>, flags: string): void {
+function stubProbes(tcc: () => Promise<void>, flags: string | ((path: string) => string)): void {
   const realTcc = probes.tcc, realFlags = probes.flags;
   probes.tcc = tcc;
-  probes.flags = async () => flags;
+  probes.flags = async path => (typeof flags === "string" ? flags : flags(path));
   restores.push(() => { probes.tcc = realTcc; probes.flags = realFlags; });
 }
 
@@ -231,6 +276,19 @@ describe("GET /api/files/list", () => {
     expect(msg).toContain(docs);
     expect(msg).toMatch(/although anpan-os has Full Disk Access/);
     expect(msg).not.toContain("To fix it");
+  });
+
+  test("started by hand from a terminal, the 403 tells the terminal to be granted, not the service restarted", async () => {
+    const docs = join(root, "Documents");
+    simulate("darwin", docs);
+    treatAsProtected(docs);
+    launchedAs("manual");
+    stubProbes(async () => { throw errno("EPERM"); }, "");
+    const { error, status } = await files().list.get({ query: { path: docs }, headers: { cookie } });
+    expect(status).toBe(403);
+    const msg = errMsg(error?.value);
+    expect(msg).toMatch(/terminal/i);
+    expect(msg).not.toContain("launchctl");
   });
 
   test("a refusal where nothing says why is called unclear, with the grant offered as one possibility", async () => {
@@ -261,6 +319,7 @@ describe("GET /api/files/list", () => {
     const docs = join(root, "Documents");
     simulate("darwin", docs);
     treatAsProtected(docs);
+    launchedAs("service");
     // The grant is missing, whatever this machine's own is; and no lock flag on the folder.
     stubProbes(async () => { throw errno("EPERM"); }, "");
     const { error, status } = await files().list.get({ query: { path: docs }, headers: { cookie } });
@@ -296,10 +355,12 @@ describe("GET /api/files/list", () => {
 });
 
 describe("POST /api/files/mkdir", () => {
-  test("a folder that carries the locked flag is said to be locked: that does stop making things in it", async () => {
-    const target = join(root, "Documents", "new2");
+  test("a locked folder is said to be locked when a new folder is refused in it: the lock is on the parent that exists", async () => {
+    const parent = join(root, "Documents");
+    const target = join(parent, "new2");
     simulate("darwin", target, ["mkdir"]);
-    stubProbes(async () => { throw errno("EPERM"); }, "drwxr-xr-x  2 me  staff  uchg  64 Sep  9 13:52 " + target);
+    // Only the existing folder carries the flag; asked about the folder not made yet, there is nothing.
+    stubProbes(async () => { throw errno("EPERM"); }, path => path === parent ? `drwxr-xr-x  2 me  staff  uchg  64 Sep  9 13:52 ${parent}` : "");
     const { error, status } = await files().mkdir.post({ path: target }, { headers: { cookie } });
     expect(status).toBe(403);
     const msg = errMsg(error?.value);
@@ -310,6 +371,7 @@ describe("POST /api/files/mkdir", () => {
   test("a refusal from macOS is 403 with the fix, not a bare 500", async () => {
     const target = join(root, "Documents", "new");
     simulate("darwin", target, ["mkdir"]);
+    stubProbes(async () => { throw errno("EPERM"); }, "");
     const { error, status } = await files().mkdir.post({ path: target }, { headers: { cookie } });
     expect(status).toBe(403);
     expect(errMsg(error?.value)).toContain("Full Disk Access");
