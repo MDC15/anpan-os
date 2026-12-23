@@ -15,7 +15,7 @@ export function BottomBar({ stacks }: { stacks: Stack[] }) {
 
   return (
     <footer className="wp-bar h-7 border-t border-gray-800 px-4 flex items-center gap-3 text-[10px] text-gray-600 shrink-0 overflow-hidden select-none">
-      <span className="text-gray-700 font-semibold tracking-widest uppercase shrink-0">Status</span>
+      <span className="text-gray-600 font-semibold tracking-widest uppercase shrink-0">Status</span>
       <span className="w-px h-3 bg-gray-800 shrink-0" />
       <span className="truncate">{items}</span>
     </footer>

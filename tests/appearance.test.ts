@@ -1,7 +1,7 @@
 import { test, expect, describe, beforeAll, afterAll, afterEach, spyOn } from "bun:test";
 import { eq } from "drizzle-orm";
 import { readFileSync, readdirSync } from "node:fs";
-import { readdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createApp } from "../src/app";
 import { db } from "../src/db/index";
@@ -65,6 +65,12 @@ const setLook = (look: unknown, headers: Record<string, string> = { cookie }) =>
 /** What a signed-in browser reads. */
 const read = async () => await (await request("/api/appearance", { headers: { cookie } })).json() as View;
 const get = (path: string, headers: Record<string, string> = { cookie }) => request(path, { headers });
+
+/** Write a fixture file, making its folder first: a clean checkout has no appearance folder until an upload makes one. */
+async function plant(path: string, bytes: string | Uint8Array): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, bytes);
+}
 
 /** Back to a server that never saw an appearance: no picture, the defaults. */
 async function reset() {
@@ -549,7 +555,7 @@ describe("the picture's file carries its version", () => {
 
   test("removing takes every picture file, whatever their versions", async () => {
     expect((await upload(PNG)).status).toBe(200);
-    await writeFile(wallpaperPath(7), PNG);
+    await plant(wallpaperPath(7), PNG);
     expect((await admin("/wallpaper", { method: "DELETE" })).status).toBe(200);
     expect(pictureFiles()).toEqual([]);
   });
@@ -558,7 +564,7 @@ describe("the picture's file carries its version", () => {
 describe("a restored backup", () => {
   test("a record for a version whose file is not there is no picture at all, though another version's file is", async () => {
     // The target already holds a picture of its own (version 111); the backup says version 222.
-    await writeFile(wallpaperPath(111), JPEG);
+    await plant(wallpaperPath(111), JPEG);
     await restoreRecord({ wallpaper: true, pictureVersion: 222, version: 222 });
     const view = await read();
     expect(view.wallpaperUrl).toBeNull();
@@ -573,8 +579,8 @@ describe("a restored backup", () => {
     expect((await upload(PNG)).status).toBe(200);
     const kept = wallpaperFileName(Appearance.get().pictureVersion);
     const dir = dirname(wallpaperPath());
-    for (const stray of ["wallpaper", "wallpaper-111", ".wallpaper-5.abc.tmp"]) await writeFile(join(dir, stray), JPEG);
-    await writeFile(join(dir, "notes.txt"), "not ours");
+    for (const stray of ["wallpaper", "wallpaper-111", ".wallpaper-5.abc.tmp"]) await plant(join(dir, stray), JPEG);
+    await plant(join(dir, "notes.txt"), "not ours");
     await Appearance.sweep();
     expect(pictureFiles()).toEqual([kept]);
     expect(readdirSync(dir)).toContain("notes.txt");
@@ -583,7 +589,7 @@ describe("a restored backup", () => {
   });
 
   test("a record with no picture sweeps every file; a folder that is not there is not an error", async () => {
-    await writeFile(wallpaperPath(111), JPEG);
+    await plant(wallpaperPath(111), JPEG);
     await restoreRecord({ wallpaper: false });
     await Appearance.sweep();
     expect(pictureFiles()).toEqual([]);
@@ -591,7 +597,7 @@ describe("a restored backup", () => {
   });
 
   test("the next upload replaces the stranger's file and the picture is the new one", async () => {
-    await writeFile(wallpaperPath(111), JPEG);
+    await plant(wallpaperPath(111), JPEG);
     await restoreRecord({ wallpaper: true, pictureVersion: 222, version: 222 });
     expect((await upload(PNG)).status).toBe(200);
     expect(pictureFiles()).toEqual([wallpaperFileName(Appearance.get().pictureVersion)]);
@@ -642,6 +648,10 @@ describe("serving the picture", () => {
         expect(res.headers.get("etag")).toBe(etag);
         expect(res.headers.get("cache-control")).toBe("private, no-cache");
         expect(res.headers.get("vary")).toBe("Cookie");
+      }
+      // A `*` or a comma inside one quoted tag is part of that tag, not a wildcard or a list.
+      for (const header of ['"a,*,b"', '"*"', `"x,${etag}"`, "W/", "*,"]) {
+        expect((await get(url, { cookie, "if-none-match": header })).status).toBe(200);
       }
       const stale = await get(url, { cookie, "if-none-match": '"wallpaper-1"' });
       expect(stale.status).toBe(200);

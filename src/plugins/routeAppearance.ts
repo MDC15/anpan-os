@@ -36,13 +36,16 @@ function wallpaperEtag(version: number): string {
   return `"wallpaper-${version}"`;
 }
 
-/** Whether an If-None-Match header names `etag` (weak or strong, alone or in a list, or `*`). */
+/**
+ * Whether an If-None-Match header names `etag`: weak or strong, alone or in a list. `*` means
+ * "any" only when it is the whole header; inside a quoted entity-tag it is just a character,
+ * and a comma inside one does not split it.
+ */
 function matches(header: string | null, etag: string): boolean {
   if (header === null) return false;
-  return header.split(",").some(token => {
-    const t = token.trim();
-    return t === "*" || t.replace(/^W\//, "") === etag;
-  });
+  if (header.trim() === "*") return true;
+  const tags = header.match(/(?:W\/)?"[^"]*"/g) ?? [];
+  return tags.some(tag => tag.replace(/^W\//, "") === etag);
 }
 
 export function appearancePlugin(jwtSecret: string) {

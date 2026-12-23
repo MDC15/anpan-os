@@ -178,19 +178,34 @@ describe("the inks the pages use are the inks judged", () => {
     return steps;
   }
 
-  /** 700 and 800 are separators, drag handles and placeholders, 950 is dark text on a bright fill: none is text read on a panel. */
-  const NOT_READ_ON_PANELS = new Set([700, 800, 950]);
+  /** 800 is a separator and 950 is dark text on a bright fill: neither is text read on a panel. 700 is judged below, use by use. */
+  const NOT_READ_ON_PANELS = new Set([800, 950]);
 
   test("every grey that is real text on a panel is in the palette, so a new weaker one cannot slip past the floor", async () => {
     const used = [...await stepsUsed()].sort((a, b) => a - b);
     expect(used).toContain(500);
     expect(used).toContain(600);
     for (const step of used) {
-      if (NOT_READ_ON_PANELS.has(step) || step <= 300) continue;
+      if (NOT_READ_ON_PANELS.has(step) || step === 700 || step <= 300) continue;
       expect(INKS).toContain(`--ink-gray-${step}`);
     }
     // Nothing new outside what was weighed: a step that is neither judged nor known to be decoration needs a decision.
     for (const step of used) expect([50, 100, 200, 300, 400, 500, 600, 700, 800, 950]).toContain(step);
+  });
+
+  test("gray-700 is only ever decoration outside the dialogs, which are solid: a label or a hint that is read uses a judged ink", async () => {
+    const root = join(import.meta.dir, "../src/public/app");
+    const found: Record<string, number> = {};
+    for (const pattern of ["pages/HomePage.tsx", "pages/FilesPage.tsx", "pages/home/**/*.tsx", "pages/files/**/*.tsx", "pages/store/**/*.tsx", "components/**/*.tsx"]) {
+      for await (const file of new Bun.Glob(pattern).scan({ cwd: root })) {
+        // Dialogs, and the guided forms inside them, are solid surfaces: nothing there is read through the picture.
+        if (/Dialog\.tsx$|\/guided\//.test(file)) continue;
+        const count = [...(await Bun.file(join(root, file)).text()).matchAll(/(?<![\w-])text-gray-700(?![\w-])/g)].length;
+        if (count > 0) found[file] = count;
+      }
+    }
+    // The top bar's "·" between two facts, a tile's drag handle, and a cover-art placeholder icon (aria-hidden).
+    expect(found).toEqual({ "pages/home/TopBar.tsx": 1, "pages/home/StackTile.tsx": 1, "pages/files/AudioMetaPanel.tsx": 1 });
   });
 
   test("the greyer an ink, the lower its contrast: the last of the palette is the weakest", () => {
