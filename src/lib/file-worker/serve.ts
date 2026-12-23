@@ -89,8 +89,7 @@ async function perform(request: WorkerRequest, reporter: WorkerReporter): Promis
     // change it can no longer hear about is not started. One under way is not interrupted.
     case "write-env":
       reporter.throwIfCancelled();
-      await writeEnvFile(request.dir, request.name, request.content);
-      return { path: null };
+      return { path: null, id: await writeEnvFile(request.dir, request.name, request.content) };
     case "remove-env":
       reporter.throwIfCancelled();
       await removeEnvFile(request.dir, request.name, request.id);

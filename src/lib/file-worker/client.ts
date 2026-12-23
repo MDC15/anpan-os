@@ -6,7 +6,7 @@
  */
 import { join, resolve } from "node:path";
 import { JobError } from "../jobs";
-import { EnvFileError } from "../env-files";
+import { EnvFileError, type FileId } from "../env-files";
 import { currentIdentity, lookupIdentity, SYSTEM_PATH } from "./identity";
 import {
   encodeLine, parseWorkerMessage, readLines,
@@ -161,6 +161,8 @@ export interface WorkerReply {
   path: string | null;
   /** What a `read-env` read. */
   content: string | null;
+  /** The file a `write-env` renamed into place, as the worker says (see FileId); null if it says none. */
+  id: FileId | null;
 }
 
 /**
@@ -251,7 +253,7 @@ export async function runWorker(who: Identity, request: WorkerRequest, host: Wor
       case "error":
         if (outcome !== null) { kill("The file worker answered twice"); break; }
         outcome = message.type === "result"
-          ? { path: message.path, content: message.content ?? null }
+          ? { path: message.path, content: message.content ?? null, id: message.id ?? null }
           : asError(message);
         // Nothing more is needed from it: the end of its input lets it exit.
         try { proc.stdin.end(); } catch { /* closed */ }

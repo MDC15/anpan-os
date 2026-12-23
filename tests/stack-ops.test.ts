@@ -14,6 +14,7 @@ import * as fsPromises from "node:fs/promises";
 import { chmod, mkdir, symlink, writeFile, type FileHandle } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import * as composeSource from "../src/lib/compose-source";
+import * as envFiles from "../src/lib/env-files";
 import { StackStore } from "../src/stores/stack-store";
 import { UpdateCheckStore } from "../src/stores/update-check-store";
 import { DockerClient } from "../src/lib/docker";
@@ -494,6 +495,43 @@ describe("redeploy", () => {
     }
   });
 
+  test("a .env left unread names no owner: a missing source with a dot in its name stops the deploy too", async () => {
+    const target = join(stackDir(name), "..", "ops-redeploy-dotted.env");
+    await Bun.write(target, "PUID=4242\nPGID=4242\n");
+    await rm(join(stackDir(name), ".env"));
+    await symlink(target, join(stackDir(name), ".env"));
+    const dotted = join(config.appDataRoot, name, "config.d");
+    await rm(join(config.appDataRoot, name), { recursive: true, force: true });
+    resolved = { services: { web: { volumes: [{ type: "bind", source: dotted, target: "/config.d" }] } } };
+    const saved = { PUID: process.env.PUID, PGID: process.env.PGID };
+    delete process.env.PUID;
+    delete process.env.PGID;
+    const plain = "services:\n  web:\n    image: nginx\n";
+    try {
+      const { job, log } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: plain }));
+      expect(job.status).toBe("failed");
+      // Named, with the way out, and that anpan-os does not make it whoever the owner is.
+      expect(job.error).toContain(`${dotted} does not exist yet`);
+      expect(job.error).toContain(`anpan-os does not create ${dotted} for any owner`);
+      expect(await exists(dotted)).toBe(false);
+      expect(ran.some(c => c.includes(" up"))).toBe(false);
+      expect(await Bun.file(join(stackDir(name), "docker-compose.yml")).text()).toBe("services:\n  old:\n    image: old\n");
+      expect(log.some(l => l.startsWith("Restored the previous"))).toBe(true);
+      // With an owner known, it is left to the user as before: not created, and no refusal.
+      process.env.PUID = "4242";
+      process.env.PGID = "4243";
+      expect((await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: plain }))).job.status).toBe("done");
+      expect(await exists(dotted)).toBe(false);
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      await rm(target, { force: true });
+      await rm(join(config.appDataRoot, name), { recursive: true, force: true });
+    }
+  });
+
   test("an env file sent unchanged is left alone, inode and all; a changed one is replaced", async () => {
     const at = (file: string) => join(stackDir(name), file);
     await Bun.write(at("oidc.env"), "OLD=1\n");
@@ -532,6 +570,45 @@ describe("redeploy", () => {
     expect(await Bun.file(join(stackDir(name), "docker-compose.yml")).text()).toBe("services:\n  old:\n    image: old\n");
     expect(log).toContain("Could not put back every file as it was; check these by hand:");
     expect(log.some(l => l.includes("gopeed.env:") && l.includes("no longer the file this deploy made"))).toBe(true);
+  });
+
+  describe("a created env file whose read-back fails", () => {
+    /** The server's read-back of gopeed.env, made to fail once the file is there; `then` runs first. */
+    function failReadBack(then: (path: string) => Promise<void> = async () => {}) {
+      const realRead = envFiles.readEnvFileWithId;
+      spies.push(spyOn(envFiles, "readEnvFileWithId").mockImplementation(async (dir, file, maxBytes) => {
+        // The read kept for the rollback finds nothing there yet, and goes through as it is.
+        if (file === "gopeed.env" && await exists(join(dir, file))) {
+          await then(join(dir, file));
+          throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+        }
+        return realRead(dir, file, maxBytes);
+      }));
+    }
+
+    test("is removed by the rollback: the writer said which file it made", async () => {
+      failReadBack();
+      const { job, log } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: COMPOSE, env: "NEW=1\n", envFiles: { "gopeed.env": "TOKEN=1\n" } }));
+      expect(job.status).toBe("failed");
+      expect(job.error).toContain("gopeed.env could not be read back after it was written");
+      expect(await exists(join(stackDir(name), "gopeed.env"))).toBe(false);
+      expect(await Bun.file(join(stackDir(name), ".env")).text()).toBe("OLD=1\n");
+      expect(await Bun.file(join(stackDir(name), "docker-compose.yml")).text()).toBe("services:\n  old:\n    image: old\n");
+      expect(log.some(l => l.startsWith("Restored the previous"))).toBe(true);
+      expect((await readdir(stackDir(name))).sort()).toEqual([".env", "docker-compose.yml"]);
+    });
+
+    test("a file swapped in for it afterwards is left, and named", async () => {
+      failReadBack(async path => {
+        await rm(path);
+        await Bun.write(path, "THEIRS=1\n");
+      });
+      const { job, log } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: COMPOSE, env: "NEW=1\n", envFiles: { "gopeed.env": "TOKEN=1\n" } }));
+      expect(job.status).toBe("failed");
+      expect(await Bun.file(join(stackDir(name), "gopeed.env")).text()).toBe("THEIRS=1\n");
+      expect(await Bun.file(join(stackDir(name), ".env")).text()).toBe("OLD=1\n");
+      expect(log.some(l => l.includes("gopeed.env:") && l.includes("no longer the file this deploy made"))).toBe(true);
+    });
   });
 
   test("a write that fails before its rename leaves the file as it was, and the rollback writes it back all the same", async () => {

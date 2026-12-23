@@ -215,8 +215,12 @@ function permissionDenied(name: string, err: unknown): EnvFileError {
  * killed outright (its worker past its time limit) can leave that hidden file behind, which is
  * harmless and never listed. Extended attributes and ACLs on the old file are not carried
  * over: the new file is a new file.
+ *
+ * Resolves with the identity of the file it renamed into place (see {@link FileId}), taken
+ * from the handle it wrote through, after the rename (which changes the change time), so it
+ * names that file and no other that took the name since.
  */
-export async function writeEnvFile(dir: string, name: string, content: string): Promise<void> {
+export async function writeEnvFile(dir: string, name: string, content: string): Promise<FileId> {
   assertEnvFileName(name);
   const target = join(dir, name);
   const current = await lstat(target).catch((err: unknown) => {
@@ -250,6 +254,7 @@ export async function writeEnvFile(dir: string, name: string, content: string): 
   const tmp = join(dir, envTempName(name));
   let handle: FileHandle | undefined;
   let made = false;
+  let id: FileId;
   try {
     try {
       handle = await open(tmp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, NEW_FILE_MODE);
@@ -267,8 +272,6 @@ export async function writeEnvFile(dir: string, name: string, content: string): 
       done += bytesWritten;
     }
     await handle.sync();
-    await handle.close();
-    handle = undefined;
     try {
       await rename(tmp, target);
     } catch (err) {
@@ -276,6 +279,11 @@ export async function writeEnvFile(dir: string, name: string, content: string): 
       throw err;
     }
     made = false;
+    // The handle is still the file just renamed into place, whatever has taken either name
+    // since: its identity is read from it, never by name.
+    id = idOf(await handle.stat({ bigint: true }));
+    await handle.close();
+    handle = undefined;
   } catch (err) {
     await handle?.close().catch(() => {});
     // rm acts on the entry, so a link swapped in for the temporary file is removed, not its target.
@@ -283,6 +291,7 @@ export async function writeEnvFile(dir: string, name: string, content: string): 
     throw err;
   }
   await syncFolder(dir);
+  return id;
 }
 
 /**

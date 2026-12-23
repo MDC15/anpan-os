@@ -123,6 +123,9 @@ describe("protocol", () => {
     expect(parseWorkerMessage('{"type":"error","kind":"root","message":"no"}')).toBeNull();
     expect(parseWorkerMessage('{"type":"result","path":7}')).toBeNull();
     expect(parseWorkerMessage('{"type":"result","path":null,"content":7}')).toBeNull();
+    expect(parseWorkerMessage('{"type":"result","path":null,"id":"1:2:3"}')).toMatchObject({ type: "result", id: "1:2:3" });
+    expect(parseWorkerMessage('{"type":"result","path":null,"id":"../x"}')).toBeNull();
+    expect(parseWorkerMessage('{"type":"result","path":null,"id":7}')).toBeNull();
     expect(parseWorkerMessage('{"type":"error","kind":"refused","message":"no"}')).toMatchObject({ kind: "refused" });
     expect(parseWorkerMessage("🔧 Run mode: binary")).toBeNull();
   });
@@ -341,9 +344,12 @@ describe("env files through the worker", () => {
   });
 
   test("a created file is removed only while it is still the file the write made", async () => {
-    const made = await writeEnvFileAsOwner(dest, "made.env", "NEW=1\n");
+    const written: string[] = [];
+    const made = await writeEnvFileAsOwner(dest, "made.env", "NEW=1\n", undefined, id => { written.push(id); });
     const info = statSync(join(dest, "made.env"), { bigint: true });
     expect(made).toBe(`${info.dev}:${info.ino}:${info.ctimeNs}`);
+    // The writer says which file it renamed into place, taken after the rename: the same one.
+    expect(written).toEqual([made]);
     // Another file takes its name: not the deploy's to remove.
     rmSync(join(dest, "made.env"));
     await Bun.write(join(dest, "made.env"), "THEIRS=1\n");
@@ -436,10 +442,10 @@ describe("reading an env file as its folder's owner", () => {
     await readEnvFileAsOwner(dest, ".env", 1024);
     expect(sent).toEqual([{ op: "read-env", dir: dest, name: ".env", maxBytes: 1024 }]);
     // A worker its user tampered with, sending more than it could have read.
-    envWorker.run = async () => ({ path: null, content: "x".repeat(1024 + 1) });
+    envWorker.run = async () => ({ path: null, content: "x".repeat(1024 + 1), id: null });
     await expect(readEnvFileAsOwner(dest, ".env", 1024)).rejects.toThrow(/more of \.env than was asked/);
     // Counted in bytes, not characters: 400 of these are 1200 bytes.
-    envWorker.run = async () => ({ path: null, content: "€".repeat(400) });
+    envWorker.run = async () => ({ path: null, content: "€".repeat(400), id: null });
     await expect(readEnvFileAsOwner(dest, ".env", 1024)).rejects.toThrow(/more of \.env than was asked/);
   });
 

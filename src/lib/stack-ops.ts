@@ -134,7 +134,7 @@ function asJobError(err: unknown): never {
 /**
  * An env file a redeploy wrote, kept so its rollback can put it back: what it held before, and
  * as whose (`before.content` null: there was none, and the deploy created it) and, for one it
- * created, which file the deploy made (see FileId; null until its write was checked).
+ * created, which file the deploy made (see FileId; null until its writer answered).
  */
 interface WrittenEnvFile {
   name: string;
@@ -161,9 +161,13 @@ async function writeForDeploy(
 ): Promise<void> {
   const entry: WrittenEnvFile | null = rollback && { name, before: rollback.before, made: null };
   if (entry) rollback?.wrote.push(entry);
+  // A file the deploy creates is known by the identity the writer reports, from as soon as it
+  // answers, so a read-back that fails after it still leaves the rollback able to remove it;
+  // then by the identity the read-back saw.
+  const created = entry?.before.content === null ? entry : null;
+  const record = (id: FileId) => { if (created) created.made = id; };
   try {
-    const id = await writeEnvFileAsOwner(dir, name, content, readAs);
-    if (entry && entry.before.content === null) entry.made = id;
+    record(await writeEnvFileAsOwner(dir, name, content, readAs, record));
   } catch (err) {
     if (rollback && entry && (err instanceof EnvFileError || err instanceof WorkerUnavailableError || err instanceof WorkerRefusalError)) {
       rollback.wrote.splice(rollback.wrote.indexOf(entry), 1);
@@ -383,8 +387,13 @@ export function ownerFromShell(shell: Record<string, string | undefined> = proce
  * missing now, and only where the path stays under the data root through every symlink on
  * the way; anywhere else on the host is the user's business. A bind with
  * `create_host_path: false` is left alone, as Compose would leave it.
+ *
+ * A missing source with a dot in its last part (`config.d`, `app.conf`) is most likely a file
+ * mount, so it is never created, whoever the owner: it comes back in `dotted` instead, as
+ * Docker would still make it a folder as root, which a deploy whose owner is not known refuses
+ * (see unownedFoldersError).
  */
-async function dataFoldersToCreate(ctx: JobContext, resolved: unknown): Promise<string[]> {
+async function dataFoldersToCreate(ctx: JobContext, resolved: unknown): Promise<{ folders: string[]; dotted: string[] }> {
   const root = config.appDataRoot;
   const services = (resolved as { services?: Record<string, { volumes?: unknown[] }> } | null)?.services ?? {};
   const sources = new Set<string>();
@@ -396,21 +405,22 @@ async function dataFoldersToCreate(ctx: JobContext, resolved: unknown): Promise<
       sources.add(vol.source);
     }
   }
-  const out: string[] = [];
+  const folders: string[] = [];
+  const dotted: string[] = [];
   for (const source of sources) {
     if (await exists(source)) continue;
-    // A source with a dot in its last part is most likely a file mount; Docker would make
-    // it a folder, so leave it for the user to create.
-    if (/\.[A-Za-z0-9]+$/.test(source)) continue;
     try {
       resolveWithin(source, root);
     } catch {
       ctx.log(`Skipped ${source}: it leads outside ${root} through a symlink`);
       continue;
     }
-    out.push(source);
+    // A source with a dot in its last part is most likely a file mount; Docker would make
+    // it a folder, so leave it for the user to create.
+    if (/\.[A-Za-z0-9]+$/.test(source)) dotted.push(source);
+    else folders.push(source);
   }
-  return out;
+  return { folders, dotted };
 }
 
 /**
@@ -420,14 +430,22 @@ async function dataFoldersToCreate(ctx: JobContext, resolved: unknown): Promise<
  * a guessed account, which could open a new data folder to the wrong user; nor is Compose left
  * to make them as root, which no later redeploy would fix, as it never touches a folder that
  * exists.
+ *
+ * `dotted` (see dataFoldersToCreate) are named too, as Docker would make them folders as root
+ * just the same, with a note that anpan-os never creates them, whoever the owner: they are
+ * for the user to create, as the file or folder each is meant to be.
  */
-function unownedFoldersError(sources: readonly string[]): JobError {
+function unownedFoldersError(folders: readonly string[], dotted: readonly string[]): JobError {
+  const sources = [...folders, ...dotted];
+  const one = sources.length === 1;
+  const note = dotted.length === 0 ? "" : `. anpan-os does not create ${dotted.join(", ")} for any owner, as a name with a dot `
+    + `may be meant as a file: create ${dotted.length === 1 ? "it" : "them"} yourself`;
   return new JobError(
-    `Did not start the stack: ${sources.join(", ")} ${sources.length === 1 ? "does" : "do"} not exist yet, and who should own `
-    + `${sources.length === 1 ? "it" : "them"} is not known: PUID/PGID come from .env, which could not be read as the stack folder's owner, `
+    `Did not start the stack: ${sources.join(", ")} ${one ? "does" : "do"} not exist yet, and who should own `
+    + `${one ? "it" : "them"} is not known: PUID/PGID come from .env, which could not be read as the stack folder's owner, `
     + "and anpan-os's own environment does not set both. Docker would create "
-    + `${sources.length === 1 ? "it" : "them"} as root. Set PUID and PGID for anpan-os, or make the stack's .env a regular file (not a link) `
-    + "the stack folder's owner can read, then redeploy",
+    + `${one ? "it" : "them"} as root. Set PUID and PGID for anpan-os, or make the stack's .env a regular file (not a link) `
+    + `the stack folder's owner can read, then redeploy${note}`,
   );
 }
 
@@ -593,9 +611,14 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
       // so none is guessed unless anpan-os's own environment sets both, which Compose takes
       // over `.env` too. Nor is Compose left to make them as root: the deploy stops here,
       // inside the restore boundary, so its files are put back (see unownedFoldersError).
-      dataFolders = await dataFoldersToCreate(ctx, resolved);
+      // A missing source with a dot in its name is never created, but Docker would make it a
+      // folder as root all the same: with no owner known, it stops the deploy too.
+      const missing = await dataFoldersToCreate(ctx, resolved);
+      dataFolders = missing.folders;
       owner = keepEnv ? ownerFromShell() : ownerFor(env);
-      if (owner === null && dataFolders.length > 0) throw unownedFoldersError(dataFolders);
+      if (owner === null && (missing.folders.length > 0 || missing.dotted.length > 0)) {
+        throw unownedFoldersError(missing.folders, missing.dotted);
+      }
     } catch (err) {
       if (previous) await restoreFiles(ctx, dir, previous.compose, wrote);
       throw err;
@@ -655,8 +678,8 @@ async function restoreFiles(
   for (const file of wrote.filter(w => w.before.content === null)) {
     await attempt(file.name, async () => {
       if (file.made !== null) return removeEnvFileAsOwner(dir, file.name, file.made);
-      // Its write failed before it was checked, so which file it made is not known. Nothing
-      // there is as it was; anything there is not known to be the deploy's, and is left.
+      // Its write failed before its writer answered, so which file it made is not known.
+      // Nothing there is as it was; anything there is not known to be the deploy's, and is left.
       const there = await lstat(join(dir, file.name)).then(() => true, (err: unknown) => (err as NodeJS.ErrnoException).code !== "ENOENT");
       if (there) throw new Error(`${file.name} did not exist before this deploy, whose write of it failed; the file there now may not be the one it made, so it was left`);
     });

@@ -104,14 +104,15 @@ printed (stdout is the protocol).
 Newline-delimited JSON. Server → worker on stdin: a hello line
 `{as: {uid,gid,groups,name}, drop, request}`, then `{"type":"cancel"}` or
 `{"type":"commit-reply","ok":…}`. Worker → server on stdout: `step`, `log`, `commit`, and
-exactly one final `result` (`{path, content?}`) or `error`
+exactly one final `result` (`{path, content?, id?}`) or `error`
 (`{kind: job|env|refused|other, message, status?}`). Errors come back as the same class the
 in-process code throws (`JobError`, `EnvFileError` with its 404/422), so routes and the job
 system are unchanged; `refused` is a worker that did nothing at all (it was not given a
 request it understands, or is not who it was meant to be) and is raised as a
 `WorkerRefusalError`. Requests: `extract`, `compress`, `write-env`, `remove-env` (with the
 `id` of the file to remove; see Env files), and `read-env` (a bounded read as the owner; the
-text comes back as `content`). The worker reads at most `maxBytes` bytes and refuses a file
+text comes back as `content`; a `write-env` result carries the `id` of the file it renamed
+into place, checked to read as one). The worker reads at most `maxBytes` bytes and refuses a file
 that is not valid UTF-8 (a byte-order mark is kept), so the text is exactly the file's bytes;
 the server refuses a reply of more than `maxBytes` bytes counted as UTF-8. An env request's folder must be an absolute path (the server resolves
 it once per sequence; a worker starts in `/`, where a relative one names another place), or
@@ -211,11 +212,14 @@ its own workspace; the workspace is now made only after the walk and the opens.
   cannot read fails the deploy before anything is written, except an unsent `.env`, which is
   then left as it is), or notes that there was none. Rolled back, a file it replaced gets
   those bytes back by the same save; a file it created is removed (`remove-env`) only while it
-  is still the file it made: the identity (`dev:ino:ctime`) the server's read-back saw after
-  the rename. Not the inode alone: a file removed and another made at once often gets the same
-  inode back. Anything else at the name is left, and named under "Could not put back every
-  file as it was; check these by hand", as is a created file whose write failed before it
-  could be checked. A file the deploy replaced is written back only while the stack folder
+  is still the file it made: the identity (`dev:ino:ctime`) the writer reports with its answer
+  (an fstat of the handle it wrote through, after the rename), recorded before the server's
+  read-back runs, so a created file whose read-back then fails (an I/O error, other bytes) is
+  still removed; once the read-back succeeds, the identity it saw. Not the inode alone: a file
+  removed and another made at once often gets the same inode back. The removal compares that
+  identity with the file at the name: anything else there is left, and named under "Could not
+  put back every file as it was; check these by hand", as is a created file whose writer never
+  answered. A file the deploy replaced is written back only while the stack folder
   still belongs to the uid it was read as (taken from the folder held for the read, and
   checked on the folder held for the write, before any content is sent): a folder given to
   another user meanwhile does not get the old text sent to their worker, and the file is
@@ -250,8 +254,11 @@ its own workspace; the workspace is now made only after the walk and the opens.
   holds is not written, so it keeps its inode and ACL (as before #64).
 - A redeploy whose `.env` the folder's owner cannot read (or that is a link), and that is not
   sent one, fails when a bind folder it would create under the data root is missing and
-  anpan-os's own environment does not set both `PUID` and `PGID`; its files are put back. The
-  error names the folders and the remedy: set `PUID`/`PGID` for anpan-os, or make the stack's
+  anpan-os's own environment does not set both `PUID` and `PGID`; its files are put back. A
+  missing bind source with a dot in its name (`config.d`, `app.conf`) counts too: anpan-os
+  never creates one, for any owner, as it may be meant as a file, but Docker would make it a
+  folder as root. The error names them all, says to create a dotted one yourself, and gives
+  the remedy: set `PUID`/`PGID` for anpan-os, or make the stack's
   `.env` a regular file (not a link: a link is refused however readable its target is) that
   the folder's owner can read, then redeploy. Before, Docker created them as root,
   which no later redeploy fixed.
@@ -272,7 +279,8 @@ its own workspace; the workspace is now made only after the walk and the opens.
   no link followed, at most 1 MiB), and derives the platform defaults from that. A `.env` the
   owner cannot read, or a link, is left as it is (logged) unless the redeploy sends one. Its
   `PUID`/`PGID` are then not known, so **a missing bind folder under the data root stops the
-  deploy** before Compose starts (it is rolled back, and the error names the folders), unless
+  deploy** before Compose starts (it is rolled back, and the error names the folders, a missing
+  source with a dot in its name among them, which anpan-os never creates itself), unless
   anpan-os's own environment sets both `PUID` and `PGID`, which Compose takes over `.env`
   anyway. Guessing `[apps]` from config.toml could give a new data folder to the wrong
   account, and leaving it to Compose would make it root's for good: a later redeploy never
@@ -301,12 +309,15 @@ its own workspace; the workspace is now made only after the walk and the opens.
     by name (there is no unlink by handle). This needs write access to the owner's folder,
     the group case above.
   - A redeploy that creates an env file and fails after the worker renamed it into place, but
-    before the server knew which file it was (the worker's reply lost, the worker killed at
-    its time limit, the server's read-back failing), leaves that file: with no identity
-    recorded, its rollback cannot tell it from a file someone else put there, so it is named
-    under "check these by hand" rather than removed. Nothing is lost and it is reported;
-    recording the identity from the worker's own rename would need a new protocol field, for
-    a failure after publication on top of a failed deploy.
+    before the worker's answer reached the server (its reply lost, the worker killed at its
+    time limit), leaves that file: with no identity recorded, its rollback cannot tell it from
+    a file someone else put there, so it is named under "check these by hand" rather than
+    removed. Nothing is lost and it is reported. (A read-back that fails after the answer is
+    covered: the identity in the answer is recorded first.)
+  - The identity a `write-env` answer reports is the owner's worker's word: a tampered worker
+    could name whatever file the owner put at that name instead, and a rollback would remove
+    it. That is the owner working against their own files (above); the removal still checks
+    the file at the name against the identity, so it never reaches another name or a link.
   - A write killed outright (its worker past its 30 s limit, the machine gone) can leave its
     hidden `.<name>.anpan-tmp-<random>` file in the folder. It is harmless and never listed;
     anpan-os does not sweep it, so remove it by hand.

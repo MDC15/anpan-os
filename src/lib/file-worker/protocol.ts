@@ -77,8 +77,11 @@ export type WorkerMessage =
   | { type: "log"; text: string }
   /** Asks to pass the job's commit point; answered with a `commit-reply`. */
   | { type: "commit" }
-  /** The path an archive operation produced (null for an env file operation); for `read-env` the content read. */
-  | { type: "result"; path: string | null; content?: string }
+  /**
+   * The path an archive operation produced (null for an env file operation); for `read-env` the
+   * content read; for `write-env` the identity of the file it renamed into place (see FileId).
+   */
+  | { type: "result"; path: string | null; content?: string; id?: FileId }
   | { type: "error"; kind: WorkerErrorKind; message: string; status?: 404 | 422 };
 
 /**
@@ -182,7 +185,8 @@ export function parseWorkerMessage(line: string): WorkerMessage | null {
     case "result": {
       if (value.path !== null && !isString(value.path)) return null;
       if (value.content !== undefined && !isString(value.content)) return null;
-      return { type: "result", path: value.path, content: value.content };
+      if (value.id !== undefined && !isFileId(value.id)) return null;
+      return { type: "result", path: value.path, content: value.content, id: value.id };
     }
     case "error": {
       if (!isString(value.message) || !["job", "env", "refused", "other"].includes(value.kind as string)) return null;

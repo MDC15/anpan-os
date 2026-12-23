@@ -197,7 +197,7 @@ type EnvRequest = Extract<WorkerRequest, { op: "write-env" | "read-env" | "remov
 export const envWorker: { run(who: Identity, request: WorkerRequest, host?: WorkerHost): Promise<WorkerReply | null> } = { run: runWorker };
 
 /** What an operation that reports nothing reports. */
-const NOTHING: WorkerReply = { path: null, content: null };
+const NOTHING: WorkerReply = { path: null, content: null, id: null };
 
 /** One env file, its folder held and its lock taken, for the operations on it. */
 interface LockedEnvFile {
@@ -216,8 +216,7 @@ interface LockedEnvFile {
 async function envHere(request: EnvRequest, dir: string): Promise<WorkerReply> {
   switch (request.op) {
     case "write-env":
-      await writeEnvFile(dir, request.name, request.content);
-      return NOTHING;
+      return { ...NOTHING, id: await writeEnvFile(dir, request.name, request.content) };
     case "remove-env":
       await removeEnvFile(dir, request.name, request.id);
       return NOTHING;
@@ -288,6 +287,13 @@ async function withEnvFile<T>(given: string, name: string, body: (file: LockedEn
  * the identity of the file read back (see {@link FileId}), by which a deploy that created it
  * knows it again for its rollback.
  *
+ * `onWritten`, if given, is called with the identity of the file the writer says it renamed
+ * into place, as soon as it answers and before the read-back: a deploy that created the file
+ * then knows it even when the read-back fails (an I/O error, other bytes), and its rollback can
+ * remove it. That identity is the word of a worker its owner may tamper with; that is the owner
+ * working against their own files, out of scope (see docs/per-user-worker.md), and a removal
+ * still compares it with the file at the name, so another file put there is left.
+ *
  * Content over {@link MAX_ENV_FILE_BYTES} is refused before anything is asked of anyone.
  *
  * With `readAs` (content that is, or is built on, what {@link snapshotEnvFileAsOwner} read: a
@@ -296,7 +302,9 @@ async function withEnvFile<T>(given: string, name: string, body: (file: LockedEn
  * handed to whoever owns the folder now. Checked on the folder held, which is also what picks
  * the worker, before anything carrying the content is sent; refused, nothing is.
  */
-export function writeEnvFileAsOwner(dir: string, name: string, content: string, readAs?: number): Promise<FileId> {
+export function writeEnvFileAsOwner(
+  dir: string, name: string, content: string, readAs?: number, onWritten?: (id: FileId) => void,
+): Promise<FileId> {
   const size = Buffer.byteLength(content, "utf8");
   if (size > MAX_ENV_FILE_BYTES) {
     return Promise.reject(new EnvFileError(
@@ -311,7 +319,8 @@ export function writeEnvFileAsOwner(dir: string, name: string, content: string, 
         422,
       );
     }
-    await file.run({ op: "write-env", dir: file.dir, name, content });
+    const { id } = await file.run({ op: "write-env", dir: file.dir, name, content });
+    if (id !== null) onWritten?.(id);
     const expected = Buffer.from(content, "utf8");
     // At most the expected length and one byte more is read: anything larger is not it.
     const now = await readEnvFileWithId(file.heldPath, name, expected.length).catch((err: unknown) => {
