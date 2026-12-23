@@ -6,7 +6,7 @@
  */
 import { join, resolve } from "node:path";
 import { JobError } from "../jobs";
-import { EnvFileError, type Recovery } from "../env-files";
+import { EnvFileError } from "../env-files";
 import { currentIdentity, lookupIdentity, SYSTEM_PATH } from "./identity";
 import {
   encodeLine, parseWorkerMessage, readLines,
@@ -76,16 +76,14 @@ export function workerCommand(): { argv: string[]; cwd: string } {
 /**
  * A worker that could not be started at all (no setpriv, an unsupported platform, not root):
  * nothing was asked of the file, so nothing was written. Kept apart from other failures so a
- * caller does not take it for a write that may have stopped part way and try to put back
- * what was never changed.
+ * caller knows the file was never changed (a deploy leaves it out of its rollback).
  */
 export class WorkerUnavailableError extends JobError {}
 
 /**
  * A worker that started and said it did nothing: it was not given a request it understands,
- * or is not the user it was meant to be. No operation ran, so no file was touched, and, like
- * an unavailable worker, it is no reason to put anything back: that could undo an earlier
- * save that stands.
+ * or is not the user it was meant to be. No operation ran, so no file was touched: like an
+ * unavailable worker, it leaves nothing for a rollback to put back.
  */
 export class WorkerRefusalError extends JobError {}
 
@@ -161,8 +159,6 @@ function asError(message: Extract<WorkerMessage, { type: "error" }>): Error {
 export interface WorkerReply {
   /** The path an archive operation made; null for an env file operation. */
   path: string | null;
-  /** What a `recover-env` found and did. */
-  recovery: Recovery | null;
   /** What a `read-env` read. */
   content: string | null;
 }
@@ -255,7 +251,7 @@ export async function runWorker(who: Identity, request: WorkerRequest, host: Wor
       case "error":
         if (outcome !== null) { kill("The file worker answered twice"); break; }
         outcome = message.type === "result"
-          ? { path: message.path, recovery: message.recovery ?? null, content: message.content ?? null }
+          ? { path: message.path, content: message.content ?? null }
           : asError(message);
         // Nothing more is needed from it: the end of its input lets it exit.
         try { proc.stdin.end(); } catch { /* closed */ }

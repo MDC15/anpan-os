@@ -7,7 +7,7 @@
  * may be touched: that is the kernel's job, since the worker has only its user's rights.
  */
 import { compressToZip, extractArchive, type ArchiveReporter } from "../archives";
-import { EnvFileError, readEnvFileBytes, recoverEnvFile, writeEnvFile } from "../env-files";
+import { EnvFileError, readEnvFileBytes, removeEnvFile, writeEnvFile } from "../env-files";
 import { JobError } from "../jobs";
 import { dropTo, identityProblem } from "./identity";
 import {
@@ -91,10 +91,10 @@ async function perform(request: WorkerRequest, reporter: WorkerReporter): Promis
       reporter.throwIfCancelled();
       await writeEnvFile(request.dir, request.name, request.content);
       return { path: null };
-    case "recover-env":
+    case "remove-env":
       reporter.throwIfCancelled();
-      // What it found and did goes back: a restoration that found no sidecar is not one.
-      return { path: null, recovery: await recoverEnvFile(request.dir, request.name, { discard: request.discard, force: request.force, next: request.next }) };
+      await removeEnvFile(request.dir, request.name, request.id);
+      return { path: null };
     case "read-env": {
       reporter.throwIfCancelled();
       const bytes = await readEnvFileBytes(request.dir, request.name, request.maxBytes);

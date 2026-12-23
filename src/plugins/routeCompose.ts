@@ -20,8 +20,8 @@ import { loadDockerCredentials } from "../lib/docker-credentials";
 import { HOST_LINKS_BODY } from "./routeDocker";
 import { checkHostLinks } from "../lib/host-links";
 import { isWithinAny } from "../lib/path-guard";
-import { EnvFileError, envNamesWithBackup, listEnvFiles, readEnvFile } from "../lib/env-files";
-import { settleEnvFiles, writeEnvFileAsOwner } from "../lib/file-worker/as-owner";
+import { EnvFileError, listEnvFiles, readEnvFile } from "../lib/env-files";
+import { writeEnvFileAsOwner } from "../lib/file-worker/as-owner";
 import { DEFAULT_ENV_FILE } from "../constants/env-file";
 import { MAX_ENV_FILES } from "../lib/stack-ops";
 
@@ -56,37 +56,12 @@ function envFileRefusal(set: { status?: number | string }, err: unknown): { erro
   return { error: err.message };
 }
 
-/**
- * Put right what an interrupted save left in `stack`'s env files before they are shown, so
- * the editor never offers a half-written file as the file (see settleEnvFiles).
- *
- * Only when nothing else is working on the stack: a job's deploy keeps its sidecars until its
- * own checks pass, and settling one then would judge a write still under way. The stack is
- * held for it (see JobManager.holdFiles), so none starts meanwhile. A file that cannot be put
- * right is logged, and what is on disk shown all the same: the person needs to see it to fix
- * it, and the next write or job refuses until they do.
- */
-async function settleBeforeRead(stack: string, dir: string): Promise<void> {
-  if ((await envNamesWithBackup(dir).catch(() => [])).length === 0) return;
-  const held = jobs.holdFiles(stack);
-  if (!held.ok) return;
-  try {
-    await settleEnvFiles(dir);
-  } catch (err) {
-    console.warn(`[env-files] ${stack}: could not put right an interrupted save: ${err instanceof Error ? err.message : String(err)}`);
-  } finally {
-    held.release();
-  }
-}
-
 /** The env file `file` of `stack`, for the read routes: 404 when there is none. */
 async function readStackEnvFile(set: { status?: number | string }, stack: string, file: string): Promise<{ content: string } | { error: string }> {
   // Read as written: a stack is named by its folder's exact spelling (see hasStackFolder).
   if (!(await hasStackFolder(stack))) { set.status = 404; return { error: "not found" }; }
   try {
-    const dir = join(config.composeFolder, stack);
-    await settleBeforeRead(stack, dir);
-    const content = await readEnvFile(dir, file);
+    const content = await readEnvFile(join(config.composeFolder, stack), file);
     if (content === null) { set.status = 404; return { error: "not found" }; }
     return { content };
   } catch (err) {
@@ -98,7 +73,7 @@ async function readStackEnvFile(set: { status?: number | string }, stack: string
  * Write the env file `file` of `stack`, for the write routes, outside any job.
  *
  * Exclusive with every job on the stack from start to end (see JobManager.holdFiles). A
- * check only before the write would leave a redeploy free to start meanwhile, back up the
+ * check only before the write would leave a redeploy free to start meanwhile, snapshot the
  * old content and, refused, put it back over this acknowledged write; or this write could
  * land after a deploy's config check, so that Compose starts on contents nobody checked.
  */
@@ -121,7 +96,7 @@ async function writeStackEnvFile(
     return { error: `"${held.busyWith.title}" is still running for this stack`, job: held.busyWith };
   }
   try {
-    // Checked by reading it back, and undone from its backup if it fails part way.
+    // Done as the folder's owner, and checked by reading it back.
     await writeEnvFileAsOwner(dir, file, content);
     return { ok: true };
   } catch (err) {
@@ -587,9 +562,7 @@ export function composePlugin(jwtSecret: string) {
     .get("/stacks/:name/envfiles", async ({ params, set }) => {
       const dir = resolve(config.composeFolder, params.name);
       // Listed under the folder's exact spelling only, as read and written (see hasStackFolder).
-      const exists = await hasStackFolder(params.name);
-      if (exists) await settleBeforeRead(params.name, dir);
-      const listing = exists ? await listEnvFiles(dir) : null;
+      const listing = await hasStackFolder(params.name) ? await listEnvFiles(dir) : null;
       if (!listing) { set.status = 404; return { error: `Stack "${params.name}" has no folder in the compose folder` }; }
       return { ...listing, dir, browsable: isWithinAny(dir, [config.filesRoot]) };
     }, {

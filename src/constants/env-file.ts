@@ -11,7 +11,7 @@
 /** Compose's interpolation file, and the one the editor opens first. */
 export const DEFAULT_ENV_FILE = ".env";
 
-/** Longest name accepted; leaves room under NAME_MAX for the backup a save keeps beside it. */
+/** Longest name accepted; leaves room under NAME_MAX for the temporary file a save writes. */
 const MAX_NAME_LENGTH = 200;
 
 /**
@@ -40,44 +40,32 @@ export function sortEnvFiles(names: Iterable<string>): string[] {
  * names anything else (a subfolder, an absolute path, a name not ending in `.env`). Compose
  * resolves relative paths against the project folder, so `./gopeed.env` is `gopeed.env`.
  */
-function plainRef(path: string): string | null {
+function plainRef(path: unknown): string | null {
+  if (typeof path !== "string") return null;
   const name = path.startsWith("./") ? path.slice(2) : path;
   return isEnvFileName(name) ? name : null;
 }
 
 /**
- * Every `env_file:` path a parsed compose document gives, as written, with the service giving
- * it: in any of Compose's forms (a string, a list of strings, a list of `{ path, required }`).
- * Nothing is filtered; see {@link envFileRefs} for the names the editor offers.
+ * The env files a parsed compose document names under its services' `env_file:`, in any of
+ * Compose's forms (a string, a list of strings, a list of `{ path, required }`), mapped to
+ * the services naming each. Only names {@link isEnvFileName} accepts are kept, so the result
+ * can be offered for editing as it stands.
  */
-export function envFileEntries(doc: unknown): { service: string; path: string }[] {
-  const out: { service: string; path: string }[] = [];
+export function envFileRefs(doc: unknown): Map<string, string[]> {
+  const refs = new Map<string, string[]>();
   const services = (doc as { services?: unknown } | null)?.services;
-  if (!services || typeof services !== "object") return out;
+  if (!services || typeof services !== "object") return refs;
   for (const [service, def] of Object.entries(services as Record<string, unknown>)) {
     const raw = (def as { env_file?: unknown } | null)?.env_file;
     const entries: unknown[] = Array.isArray(raw) ? raw : raw === undefined ? [] : [raw];
     for (const entry of entries) {
-      const path = typeof entry === "object" && entry !== null ? (entry as { path?: unknown }).path : entry;
-      if (typeof path === "string") out.push({ service, path });
+      const name = plainRef(typeof entry === "object" && entry !== null ? (entry as { path?: unknown }).path : entry);
+      if (!name) continue;
+      const users = refs.get(name) ?? [];
+      if (!users.includes(service)) users.push(service);
+      refs.set(name, users);
     }
-  }
-  return out;
-}
-
-/**
- * The env files a parsed compose document names under its services' `env_file:`, in any of
- * Compose's forms, mapped to the services naming each. Only names {@link isEnvFileName}
- * accepts are kept, so the result can be offered for editing as it stands.
- */
-export function envFileRefs(doc: unknown): Map<string, string[]> {
-  const refs = new Map<string, string[]>();
-  for (const { service, path } of envFileEntries(doc)) {
-    const name = plainRef(path);
-    if (!name) continue;
-    const users = refs.get(name) ?? [];
-    if (!users.includes(service)) users.push(service);
-    refs.set(name, users);
   }
   return refs;
 }

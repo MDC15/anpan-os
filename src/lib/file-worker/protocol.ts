@@ -13,7 +13,7 @@
  */
 import { isAbsolute } from "node:path";
 import type { ArchiveLimits } from "../archives";
-import type { Recovery } from "../env-files";
+import { isFileId, type FileId } from "../env-files";
 
 /** The user a worker runs as: its uid, primary gid and supplementary groups. */
 export interface Identity {
@@ -33,7 +33,7 @@ export interface Identity {
 export type WorkerRequest =
   | { op: "extract"; archive: string; destDir: string; limits: ArchiveLimits; root: string }
   | { op: "compress"; sources: string[]; destDir: string; limits: ArchiveLimits; root: string }
-  /** Write an env file, keeping its sidecar (see writeEnvFile). */
+  /** Write an env file: a new file renamed over the old (see writeEnvFile). */
   | { op: "write-env"; dir: string; name: string; content: string }
   /**
    * Read an env file, as the folder's owner: its content comes back in the result, at most
@@ -41,11 +41,10 @@ export type WorkerRequest =
    */
   | { op: "read-env"; dir: string; name: string; maxBytes: number }
   /**
-   * Settle an env file's sidecar by the file's state; with `force` put the old content back
-   * whatever the file holds, with `discard` only drop the sidecar (see recoverEnvFile). `next`,
-   * the SHA-256 (hex) of what a failed write was writing, binds a forced recovery to that write.
+   * Remove an env file a deploy created, if it is still the file `id` (see removeEnvFile): a
+   * deploy's rollback.
    */
-  | { op: "recover-env"; dir: string; name: string; discard: boolean; force: boolean; next?: string };
+  | { op: "remove-env"; dir: string; name: string; id: FileId };
 
 /** The first line the server sends. */
 export interface WorkerHello {
@@ -78,16 +77,13 @@ export type WorkerMessage =
   | { type: "log"; text: string }
   /** Asks to pass the job's commit point; answered with a `commit-reply`. */
   | { type: "commit" }
-  /**
-   * The path an archive operation produced (null for an env file operation); for `recover-env`
-   * what it found and did, and for `read-env` the content read.
-   */
-  | { type: "result"; path: string | null; recovery?: Recovery; content?: string }
+  /** The path an archive operation produced (null for an env file operation); for `read-env` the content read. */
+  | { type: "result"; path: string | null; content?: string }
   | { type: "error"; kind: WorkerErrorKind; message: string; status?: 404 | 422 };
 
 /**
- * The longest line either side accepts. A request carries at most the new content of an env
- * file; old content never crosses, as a sidecar stays in the folder (see recoverEnvFile).
+ * The longest line either side accepts. A request carries at most the content of an env file
+ * to write, and a `read-env` result the content read, which its caller bounds well below this.
  */
 export const MAX_LINE_BYTES = 8 * 1024 * 1024;
 
@@ -126,9 +122,6 @@ const isString = (value: unknown): value is string => typeof value === "string";
 /** An absolute path: the folder of an env file request (see WorkerRequest). */
 const isAbsolutePath = (value: unknown): value is string => isString(value) && isAbsolute(value);
 
-/** A SHA-256 digest as hex: what binds a forced recovery to its write. */
-const isDigest = (value: unknown): value is string => isString(value) && /^[0-9a-f]{64}$/.test(value);
-
 function isRequest(value: unknown): value is WorkerRequest {
   if (!isRecord(value)) return false;
   switch (value.op) {
@@ -139,17 +132,14 @@ function isRequest(value: unknown): value is WorkerRequest {
         && isString(value.destDir) && isLimits(value.limits) && isString(value.root);
     case "write-env":
       return isAbsolutePath(value.dir) && isString(value.name) && isString(value.content);
-    case "recover-env":
-      return isAbsolutePath(value.dir) && isString(value.name) && typeof value.discard === "boolean" && typeof value.force === "boolean"
-        && (value.next === undefined || isDigest(value.next));
+    case "remove-env":
+      return isAbsolutePath(value.dir) && isString(value.name) && isFileId(value.id);
     case "read-env":
       return isAbsolutePath(value.dir) && isString(value.name) && isId(value.maxBytes);
     default:
       return false;
   }
 }
-
-const RECOVERIES: readonly string[] = ["none", "restored", "removed", "finished", "changed", "discarded"];
 
 /** A line as JSON, or undefined when it is not JSON at all. */
 function parseJson(line: string): unknown {
@@ -191,9 +181,8 @@ export function parseWorkerMessage(line: string): WorkerMessage | null {
       return { type: "commit" };
     case "result": {
       if (value.path !== null && !isString(value.path)) return null;
-      if (value.recovery !== undefined && !RECOVERIES.includes(value.recovery as string)) return null;
       if (value.content !== undefined && !isString(value.content)) return null;
-      return { type: "result", path: value.path, recovery: value.recovery as Recovery | undefined, content: value.content };
+      return { type: "result", path: value.path, content: value.content };
     }
     case "error": {
       if (!isString(value.message) || !["job", "env", "refused", "other"].includes(value.kind as string)) return null;

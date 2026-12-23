@@ -1,15 +1,15 @@
 import { test, expect, describe, beforeEach, afterEach, spyOn } from "bun:test";
-import { chmodSync, chownSync, closeSync, existsSync, openSync, writeSync, realpathSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { chmodSync, chownSync, existsSync, realpathSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { DEFAULT_ARCHIVE_LIMITS, listZip } from "../src/lib/archives";
-import { EnvFileError, envBackupName, envContentDigest } from "../src/lib/env-files";
+import { EnvFileError } from "../src/lib/env-files";
 import { JobError } from "../src/lib/jobs";
 import { currentIdentity, identityProblem, lookupIdentity } from "../src/lib/file-worker/identity";
 import { WorkerRefusalError, WorkerUnavailableError, fileWorkerPolicy, launchCommand, runInWorker, workerCommand, workerTimings } from "../src/lib/file-worker/client";
 import {
-  compressAsOwner, discardEnvBackupAsOwner, envWorker, extractAsOwner, holdFolder, readEnvFileAsOwner, rollbackEnvFileAsOwner,
-  settleEnvFiles, trustedPathTo, writeEnvFileAsOwner, writeWasUndone, type ArchiveJob,
+  compressAsOwner, envWorker, extractAsOwner, holdFolder, readEnvFileAsOwner, removeEnvFileAsOwner, trustedPathTo, writeEnvFileAsOwner,
+  type ArchiveJob,
 } from "../src/lib/file-worker/as-owner";
 import { MAX_LINE_BYTES, parseHello, parseWorkerMessage, readLines, type Identity, type WorkerRequest } from "../src/lib/file-worker/protocol";
 import { makeZip } from "./archive-fixtures";
@@ -73,31 +73,29 @@ function fakeJob(opts: { refuseCommit?: boolean } = {}): ArchiveJob & { lines: s
 
 describe("protocol", () => {
   test("a hello is checked field by field", () => {
-    const request: WorkerRequest = { op: "recover-env", dir: "/x", name: ".env", discard: false, force: false };
+    const request: WorkerRequest = { op: "remove-env", dir: "/x", name: ".env", id: "2049:131:1766400000123456789" };
     const ok = { as: me, drop: false, request };
     expect(parseHello(JSON.stringify(ok))).toEqual(ok);
     expect(parseHello(JSON.stringify({ ...ok, as: { ...me, uid: -1 } }))).toBeNull();
     expect(parseHello(JSON.stringify({ ...ok, request: { op: "rm-rf", dir: "/" } }))).toBeNull();
-    expect(parseHello(JSON.stringify({ ...ok, request: { op: "recover-env", dir: "/x", name: ".env" } }))).toBeNull();
-    expect(parseHello(JSON.stringify({ ...ok, request: { op: "recover-env", dir: "/x", name: ".env", discard: false } }))).toBeNull();
-    expect(parseHello(JSON.stringify({ ...ok, request: { op: "recover-env", dir: "/x", name: ".env", discard: false, force: "yes" } }))).toBeNull();
+    expect(parseHello(JSON.stringify({ ...ok, request: { op: "remove-env", dir: "/x", name: ".env" } }))).toBeNull();
+    expect(parseHello(JSON.stringify({ ...ok, request: { op: "recover-env", dir: "/x", name: ".env", discard: false, force: false } }))).toBeNull();
     expect(parseHello(JSON.stringify({ ...ok, request: { op: "write-env", dir: "/x", name: ".env" } }))).toBeNull();
     expect(parseHello(JSON.stringify({ ...ok, request: { op: "extract", archive: "/a.zip", destDir: "/d", root: "/" } }))).toBeNull();
     expect(parseHello("not json")).toBeNull();
   });
 
-  test("an env file request names its folder by an absolute path, and binds a forced recovery by a digest", () => {
+  test("an env file request names its folder by an absolute path; a removal names its file by its identity", () => {
     const hello = (request: Record<string, unknown>) => parseHello(JSON.stringify({ as: me, drop: false, request }));
     // A worker starts in "/": a relative folder would name another place there.
     for (const dir of ["stacks/app", "./app", ""]) {
       expect(hello({ op: "write-env", dir, name: ".env", content: "A=1\n" })).toBeNull();
       expect(hello({ op: "read-env", dir, name: ".env", maxBytes: 10 })).toBeNull();
-      expect(hello({ op: "recover-env", dir, name: ".env", discard: false, force: false })).toBeNull();
+      expect(hello({ op: "remove-env", dir, name: ".env", id: "1:2:3" })).toBeNull();
     }
-    const next = envContentDigest("A=1\n");
-    expect(hello({ op: "recover-env", dir: "/x", name: ".env", discard: false, force: true, next })).not.toBeNull();
-    for (const bad of ["abc", next.toUpperCase(), 7]) {
-      expect(hello({ op: "recover-env", dir: "/x", name: ".env", discard: false, force: true, next: bad })).toBeNull();
+    expect(hello({ op: "remove-env", dir: "/x", name: ".env", id: "66306:18446744073709551615:1766400000123456789" })).not.toBeNull();
+    for (const bad of ["abc", "1:2", "1:2:", ":2:3", "1:2:3:4", 7, null]) {
+      expect(hello({ op: "remove-env", dir: "/x", name: ".env", id: bad })).toBeNull();
     }
   });
 
@@ -123,8 +121,6 @@ describe("protocol", () => {
     expect(parseWorkerMessage('{"type":"error","kind":"env","message":"no","status":500}')).toEqual({ type: "error", kind: "env", message: "no", status: undefined });
     expect(parseWorkerMessage('{"type":"error","kind":"root","message":"no"}')).toBeNull();
     expect(parseWorkerMessage('{"type":"result","path":7}')).toBeNull();
-    expect(parseWorkerMessage('{"type":"result","path":null,"recovery":"restored"}')).toMatchObject({ type: "result", recovery: "restored" });
-    expect(parseWorkerMessage('{"type":"result","path":null,"recovery":"deleted-everything"}')).toBeNull();
     expect(parseWorkerMessage('{"type":"result","path":null,"content":7}')).toBeNull();
     expect(parseWorkerMessage('{"type":"error","kind":"refused","message":"no"}')).toMatchObject({ kind: "refused" });
     expect(parseWorkerMessage("🔧 Run mode: binary")).toBeNull();
@@ -270,14 +266,17 @@ describe("holding a folder", () => {
 });
 
 describe("env files through the worker", () => {
-  test("a write creates, then rewrites in place, and leaves no backup behind", async () => {
+  test("a write creates, then replaces the file whole with a new one, and leaves nothing else behind", async () => {
     await writeEnvFileAsOwner(dest, ".env", "A=1\n");
     expect(await Bun.file(join(dest, ".env")).text()).toBe("A=1\n");
     expect(statSync(join(dest, ".env")).mode & 0o777).toBe(0o600);
     const ino = statSync(join(dest, ".env")).ino;
+    chmodSync(join(dest, ".env"), 0o640);
     await writeEnvFileAsOwner(dest, ".env", "A=2\n");
     expect(await Bun.file(join(dest, ".env")).text()).toBe("A=2\n");
-    expect(statSync(join(dest, ".env")).ino).toBe(ino);
+    // Renamed into place: another file, with the old one's mode.
+    expect(statSync(join(dest, ".env")).ino).not.toBe(ino);
+    expect(statSync(join(dest, ".env")).mode & 0o777).toBe(0o640);
     expect(readdirSync(dest)).toEqual([".env"]);
   });
 
@@ -293,260 +292,40 @@ describe("env files through the worker", () => {
     await expect(writeEnvFileAsOwner(dest, "../x.env", "X=1\n")).rejects.toMatchObject({ status: 422 });
   });
 
-  describe("a save that fails part way", () => {
-    const backup = () => join(dest, envBackupName(".env"));
-    /** Every request sent to a worker, as sent. */
-    let sent: WorkerRequest[] = [];
-    beforeEach(() => { sent = []; });
+  workerTest("a worker that cannot be started wrote nothing, and the error says so", async () => {
+    const path = join(dest, ".env");
+    await Bun.write(path, "OLD=1\n");
+    const sent: WorkerRequest[] = [];
+    envWorker.run = async (_who, request) => {
+      sent.push(request);
+      throw new WorkerUnavailableError("This folder belongs to another user, and anpan-os works in it as that user, which needs setpriv");
+    };
+    const err = await writeEnvFileAsOwner(dest, ".env", "NEW=1\n").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(WorkerUnavailableError);
+    expect(sent.map(r => r.op)).toEqual(["write-env"]);
+    expect(await Bun.file(path).text()).toBe("OLD=1\n");
+  });
 
-    /**
-     * Workers that leave what a worker killed mid-write leaves: the write runs for real (and
-     * so keeps its sidecar, as every write does), then the start of the file is overwritten
-     * with half the new content, and the call fails as a kill does. Everything else (the
-     * recovery) goes to a real worker.
-     */
-    function killedMidWrite(): void {
-      envWorker.run = async (who, request, host) => {
-        sent.push(request);
-        if (request.op !== "write-env") return realRun(who, request, host);
-        const path = join(request.dir, request.name);
-        const old = await Bun.file(path).exists() ? await Bun.file(path).text() : "";
-        await realRun(who, request, host);
-        // What a write stopped three bytes in leaves: the start of the new over the rest of the old.
-        await Bun.write(path, request.content.slice(0, 3) + old.slice(3));
-        throw new JobError("The file worker took too long and was killed");
-      };
-    }
-
-    workerTest("is put back from the sidecar beside it, by force, and the sidecar removed", async () => {
-      const path = join(dest, ".env");
-      await Bun.write(path, "OLD=1\nKEEP=2\nAND=a longer tail\n");
-      killedMidWrite();
-      const err = await writeEnvFileAsOwner(dest, ".env", "NEW=1\n").catch((e: unknown) => e);
-      expect(err).toBeInstanceOf(JobError);
-      expect((err as Error).message).toContain("took too long");
-      expect(await Bun.file(path).text()).toBe("OLD=1\nKEEP=2\nAND=a longer tail\n");
-      expect(readdirSync(dest)).toEqual([".env"]);
-      expect(sent).toEqual([
-        { op: "write-env", dir: dest, name: ".env", content: "NEW=1\n" },
-        // Bound to this write: the digest of what it was writing.
-        { op: "recover-env", dir: dest, name: ".env", discard: false, force: true, next: envContentDigest("NEW=1\n") },
-      ]);
-    });
-
-    workerTest("a worker that wrote it all and died before answering is undone too: its sidecar is still there", async () => {
-      const path = join(dest, ".env");
-      await Bun.write(path, "OLD=1\n");
-      envWorker.run = async (who, request, host) => {
-        sent.push(request);
-        if (request.op !== "write-env") return realRun(who, request, host);
-        await realRun(who, request, host);
-        throw new JobError("The file worker stopped without an answer (exit code 1)");
-      };
-      await expect(writeEnvFileAsOwner(dest, ".env", "NEW=1\n")).rejects.toThrow("without an answer");
-      // Without the sidecar kept through the worker's end, this would be left as NEW=1.
-      expect(await Bun.file(path).text()).toBe("OLD=1\n");
-      expect(readdirSync(dest)).toEqual([".env"]);
-    });
-
-    workerTest("the sidecar is there when the parent reads the file back, and gone only once that has verified", async () => {
-      const path = join(dest, ".env");
-      await Bun.write(path, "OLD=1\n");
-      const seen: string[] = [];
-      envWorker.run = async (who, request, host) => {
-        sent.push(request);
-        const result = await realRun(who, request, host);
-        seen.push(`${request.op}${request.op === "recover-env" && request.discard ? " discard" : ""}: ${existsSync(backup()) ? "sidecar" : "no sidecar"}`);
-        return result;
-      };
-      await writeEnvFileAsOwner(dest, ".env", "NEW=1\n");
-      expect(seen).toEqual(["write-env: sidecar", "recover-env discard: no sidecar"]);
-      expect(sent[1]).toEqual({ op: "recover-env", dir: dest, name: ".env", discard: true, force: false });
-      expect(await Bun.file(path).text()).toBe("NEW=1\n");
-    });
-
-    workerTest("a read-back that disagrees is undone from the sidecar, whatever the worker said", async () => {
-      const path = join(dest, ".env");
-      await Bun.write(path, "OLD=1\nKEEP=2\n");
-      // A worker its user tampered with: it writes, answers "done", and leaves other bytes.
-      envWorker.run = async (who, request, host) => {
-        sent.push(request);
-        const result = await realRun(who, request, host);
-        if (request.op === "write-env") await Bun.write(path, "NEW=2\n");
-        return result;
-      };
-      await expect(writeEnvFileAsOwner(dest, ".env", "NEW=1\n")).rejects.toThrow(/did not hold what was written/);
-      expect(await Bun.file(path).text()).toBe("OLD=1\nKEEP=2\n");
-      expect(readdirSync(dest)).toEqual([".env"]);
-      expect(sent.at(-1)).toMatchObject({ op: "recover-env", force: true });
-    });
-
-    workerTest("a verified save whose sidecar can be neither marked done nor removed is not acknowledged: it is put back", async () => {
-      const path = join(dest, ".env");
-      await Bun.write(path, "OLD=1\n");
-      // The worker asked to be done with the sidecar dies before it does anything.
-      envWorker.run = async (who, request, host) => {
-        sent.push(request);
-        if (request.op === "recover-env" && request.discard) throw new JobError("The file worker stopped without an answer");
-        return realRun(who, request, host);
-      };
-      await expect(writeEnvFileAsOwner(dest, ".env", "NEW=1\n")).rejects.toThrow(/could neither be marked as done nor removed/);
-      // Left as it was, the sidecar would still describe the write, and a later settle or forced
-      // recovery could put OLD back over whatever came after: so the save does not stand.
-      expect(await Bun.file(path).text()).toBe("OLD=1\n");
-      expect(readdirSync(dest)).toEqual([".env"]);
-      expect(sent.at(-1)).toEqual({ op: "recover-env", dir: dest, name: ".env", discard: false, force: true, next: envContentDigest("NEW=1\n") });
-    });
-
-    workerTest("one whose worker marked its sidecar done, then died, stands: nothing is left to put back", async () => {
-      const path = join(dest, ".env");
-      await Bun.write(path, "OLD=1\n");
-      envWorker.run = async (who, request, host) => {
-        if (request.op === "recover-env" && request.discard) {
-          // What a worker that marked the sidecar done and died before removing it leaves.
-          const handle = openSync(backup(), "r+");
-          writeSync(handle, "-", "anpan-env-backup/2 ".length, "latin1");
-          closeSync(handle);
-          throw new JobError("The file worker stopped without an answer");
-        }
-        return realRun(who, request, host);
-      };
-      const warn = spyOn(console, "warn").mockImplementation(() => {});
-      try {
-        await writeEnvFileAsOwner(dest, ".env", "NEW=1\n");
-      } finally {
-        warn.mockRestore();
-      }
-      expect(await Bun.file(path).text()).toBe("NEW=1\n");
-      expect(readdirSync(dest)).toEqual([".env"]);
-    });
-
-    workerTest("a failed save never undoes an earlier acknowledged one whose sidecar was left behind", async () => {
-      const path = join(dest, ".env");
-      await Bun.write(path, "OLD=1\n");
-      // A save that was acknowledged and whose sidecar stayed: a deploy's that could not be
-      // dropped (kept here, so not marked done either), the hardest case.
-      await writeEnvFileAsOwner(dest, ".env", "FIRST=1\n", { keepBackup: true });
-      expect(existsSync(backup())).toBe(true);
-      // The next save's worker dies before it settles that sidecar: it wrote nothing.
-      envWorker.run = async (who, request, host) => {
-        sent.push(request);
-        if (request.op === "write-env") throw new JobError("The file worker stopped without an answer (exit code 1)");
-        return realRun(who, request, host);
-      };
-      await expect(writeEnvFileAsOwner(dest, ".env", "SECOND=1\n")).rejects.toThrow("without an answer");
-      // The forced recovery was for SECOND's write; the sidecar is FIRST's, so it was settled
-      // by the file's state (FIRST finished), not put back.
-      expect(await Bun.file(path).text()).toBe("FIRST=1\n");
-      expect(readdirSync(dest)).toEqual([".env"]);
-      // A done-marked one is the same, even when it records this very content: never put back.
-      envWorker.run = realRun;
-      await writeEnvFileAsOwner(dest, ".env", "THIRD=1\n", { keepBackup: true });
-      const handle = openSync(backup(), "r+");
-      writeSync(handle, "-", "anpan-env-backup/2 ".length, "latin1");
-      closeSync(handle);
-      envWorker.run = async (who, request, host) => {
-        if (request.op === "write-env") throw new JobError("The file worker stopped without an answer (exit code 1)");
-        return realRun(who, request, host);
-      };
-      await expect(writeEnvFileAsOwner(dest, ".env", "THIRD=1\n")).rejects.toThrow("without an answer");
-      expect(await Bun.file(path).text()).toBe("THIRD=1\n");
-      expect(readdirSync(dest)).toEqual([".env"]);
-    });
-
-    workerTest("a worker that cannot be started wrote nothing: no recovery is tried, and the error says so", async () => {
-      const path = join(dest, ".env");
-      await Bun.write(path, "OLD=1\n");
-      envWorker.run = async (_who, request) => {
-        sent.push(request);
-        throw new WorkerUnavailableError("This folder belongs to another user, and anpan-os works in it as that user, which needs setpriv");
-      };
+  workerTest("a spawn that throws at once (out of descriptors) is the same: no worker ran", async () => {
+    const path = join(dest, ".env");
+    await Bun.write(path, "OLD=1\n");
+    const spawn = spyOn(Bun, "spawn").mockImplementation((() => {
+      throw Object.assign(new Error("EMFILE: too many open files, uv_spawn"), { code: "EMFILE" });
+    }) as unknown as typeof Bun.spawn);
+    try {
       const err = await writeEnvFileAsOwner(dest, ".env", "NEW=1\n").catch((e: unknown) => e);
       expect(err).toBeInstanceOf(WorkerUnavailableError);
-      expect((err as Error).message).not.toMatch(/partly written/);
-      expect(sent.map(r => r.op)).toEqual(["write-env"]);
-      expect(await Bun.file(path).text()).toBe("OLD=1\n");
-    });
-
-    workerTest("a spawn that throws at once (out of descriptors) is the same: no worker ran, so nothing is put back", async () => {
-      const path = join(dest, ".env");
-      await Bun.write(path, "OLD=1\n");
-      const spawn = spyOn(Bun, "spawn").mockImplementation((() => {
-        throw Object.assign(new Error("EMFILE: too many open files, uv_spawn"), { code: "EMFILE" });
-      }) as unknown as typeof Bun.spawn);
-      try {
-        const err = await writeEnvFileAsOwner(dest, ".env", "NEW=1\n").catch((e: unknown) => e);
-        expect(err).toBeInstanceOf(WorkerUnavailableError);
-        expect((err as Error).message).toContain("EMFILE");
-        // One attempt, and no second one to recover what was never written.
-        expect(spawn).toHaveBeenCalledTimes(1);
-      } finally {
-        spawn.mockRestore();
-      }
-      expect(await Bun.file(path).text()).toBe("OLD=1\n");
-      expect(readdirSync(dest)).toEqual([".env"]);
-      // A process that started and then failed is not "unavailable": it may have written.
-      const failed = await runInWorker(me, { op: "write-env", dir: dest, name: "../x.env", content: "A=1\n" }).catch((e: unknown) => e);
-      expect(failed).toBeInstanceOf(EnvFileError);
-      expect(failed).not.toBeInstanceOf(WorkerUnavailableError);
-    });
-
-    workerTest("removes a file it was creating", async () => {
-      killedMidWrite();
-      await expect(writeEnvFileAsOwner(dest, ".env", "NEW=1\n")).rejects.toThrow("took too long");
-      expect(readdirSync(dest)).toEqual([]);
-    });
-
-    workerTest("no old content ever goes to a worker: the sidecar stays in the folder, made and read by the owner", async () => {
-      const path = join(dest, ".env");
-      await Bun.write(path, "SECRET=only-the-owner-reads-this\n");
-      // Only the owner may read it. Run as root, the server could read it all the same; what
-      // matters is that nothing it read is sent (see the root-only test below).
-      chmodSync(path, 0o600);
-      killedMidWrite();
-      await expect(writeEnvFileAsOwner(dest, ".env", "NEW=1\n")).rejects.toThrow("took too long");
-      expect(await Bun.file(path).text()).toBe("SECRET=only-the-owner-reads-this\n");
-      const recover = sent.find(r => r.op === "recover-env");
-      expect(recover).toEqual({ op: "recover-env", dir: dest, name: ".env", discard: false, force: true, next: envContentDigest("NEW=1\n") });
-      expect(JSON.stringify(sent)).not.toContain("only-the-owner");
-    });
-
-    workerTest("says so when the file could not be put back either, and the next save puts it back first", async () => {
-      const path = join(dest, ".env");
-      await Bun.write(path, "OLD=1\nKEEP=2\n");
-      killedMidWrite();
-      const real = envWorker.run;
-      envWorker.run = async (who, request, host) => {
-        if (request.op === "recover-env") throw new JobError("stalled again");
-        return real(who, request, host);
-      };
-      const err = await writeEnvFileAsOwner(dest, ".env", "NEW=1\n").catch((e: unknown) => e);
-      expect((err as Error).message).toContain("took too long");
-      expect((err as Error).message).toMatch(/partly written.*stalled again.*put back from \.\.env\.anpan-backup/);
-      expect(existsSync(backup())).toBe(true);
-
-      // The next save finds the sidecar, sees what an interrupted write left, puts the old
-      // content back, and only then writes. Kept, its own sidecar shows what it started from:
-      // the old content, not the half-written one.
-      envWorker.run = realRun;
-      await writeEnvFileAsOwner(dest, ".env", "NEXT=1\n", { keepBackup: true });
-      expect(await Bun.file(path).text()).toBe("NEXT=1\n");
-      await rollbackEnvFileAsOwner(dest, ".env");
-      expect(await Bun.file(path).text()).toBe("OLD=1\nKEEP=2\n");
-      expect(readdirSync(dest)).toEqual([".env"]);
-    });
-
-    workerTest("a refusal is passed on as it is, and nothing is put back over a file it never changed", async () => {
-      const path = join(dest, ".env");
-      await Bun.write(path, "OLD=1\n");
-      envWorker.run = async (_who, request) => {
-        sent.push(request);
-        throw new EnvFileError("not saved", 422);
-      };
-      const err = await writeEnvFileAsOwner(dest, ".env", "NEW=1\n").catch((e: unknown) => e);
-      expect(err).toBeInstanceOf(EnvFileError);
-      expect(sent).toHaveLength(1);
-    });
+      expect((err as Error).message).toContain("EMFILE");
+      expect(spawn).toHaveBeenCalledTimes(1);
+    } finally {
+      spawn.mockRestore();
+    }
+    expect(await Bun.file(path).text()).toBe("OLD=1\n");
+    expect(readdirSync(dest)).toEqual([".env"]);
+    // A process that started and then failed is not "unavailable": it may have written.
+    const failed = await runInWorker(me, { op: "write-env", dir: dest, name: "../x.env", content: "A=1\n" }).catch((e: unknown) => e);
+    expect(failed).toBeInstanceOf(EnvFileError);
+    expect(failed).not.toBeInstanceOf(WorkerUnavailableError);
   });
 
   workerTest("a worker that says it wrote what it did not fails the save, checked by reading the file back", async () => {
@@ -560,215 +339,26 @@ describe("env files through the worker", () => {
     await expect(writeEnvFileAsOwner(dest, "fresh.env", "NEW=1\n")).rejects.toThrow(/did not hold what was written/);
   });
 
-  test("a deploy's sidecars: kept after the write, put back by a rollback, or dropped once it succeeds", async () => {
-    const path = join(dest, "app.env");
-    await Bun.write(path, "OLD=1\n");
-    await writeEnvFileAsOwner(dest, "app.env", "NEW=1\n", { keepBackup: true });
-    await writeEnvFileAsOwner(dest, "made.env", "NEW=1\n", { keepBackup: true });
-    expect(readdirSync(dest).sort()).toEqual([envBackupName("app.env"), envBackupName("made.env"), "app.env", "made.env"].sort());
-    // Rolled back: the old content in place, the file it made gone, no sidecar left.
-    await rollbackEnvFileAsOwner(dest, "app.env");
-    await rollbackEnvFileAsOwner(dest, "made.env");
-    expect(await Bun.file(path).text()).toBe("OLD=1\n");
-    expect(readdirSync(dest)).toEqual(["app.env"]);
-    // Succeeded: the new content stays, and so does nothing else.
-    await writeEnvFileAsOwner(dest, "app.env", "NEW=2\n", { keepBackup: true });
-    await discardEnvBackupAsOwner(dest, "app.env");
-    expect(await Bun.file(path).text()).toBe("NEW=2\n");
-    expect(readdirSync(dest)).toEqual(["app.env"]);
-    // The sidecar is gone now, so a rollback has nothing to put back from, and says so.
-    await expect(rollbackEnvFileAsOwner(dest, "app.env")).rejects.toThrow(/is gone/);
-    expect(await Bun.file(path).text()).toBe("NEW=2\n");
-  });
-
-  test("a rollback fails, not reports success, when the folder's owner removed the sidecar: the deploy's values are still in the file", async () => {
-    const path = join(dest, "app.env");
-    await Bun.write(path, "OLD=1\n");
-    await writeEnvFileAsOwner(dest, "app.env", "REJECTED=1\n", { keepBackup: true });
-    rmSync(join(dest, envBackupName("app.env")));
-    const err = await rollbackEnvFileAsOwner(dest, "app.env").catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(EnvFileError);
-    expect((err as Error).message).toContain(`${envBackupName("app.env")}`);
-    expect((err as Error).message).toMatch(/still holds what the deploy wrote/);
-    expect(await Bun.file(path).text()).toBe("REJECTED=1\n");
-  });
-
-  test("a rollback whose sidecar cannot be read as one puts nothing back, and says so", async () => {
-    const path = join(dest, "app.env");
-    await Bun.write(path, "OLD=1\n");
-    await writeEnvFileAsOwner(dest, "app.env", "NEW=1\n", { keepBackup: true });
-    // Damaged since: cut short, so no reader takes it for a sidecar, and it is only dropped.
-    await Bun.write(join(dest, envBackupName("app.env")), "anpan-env-backup/2 present 6");
-    const err = await rollbackEnvFileAsOwner(dest, "app.env").catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(EnvFileError);
-    expect((err as Error).message).toMatch(/could not be read as one.*still holds what the deploy wrote/);
-    expect(await Bun.file(path).text()).toBe("NEW=1\n");
-  });
-
-  workerTest("a failed save whose sidecar was only dropped, not put back, is not taken for undone", async () => {
-    const path = join(dest, ".env");
-    await Bun.write(path, "OLD=1\n");
-    envWorker.run = async (who, request, host) => {
-      if (request.op !== "write-env") return realRun(who, request, host);
-      await realRun(who, request, host);
-      // The sidecar damaged, and the worker gone: the file holds the new content.
-      await Bun.write(join(dest, envBackupName(".env")), "anpan-env-backup/2 present");
-      throw new JobError("The file worker stopped without an answer (exit code 1)");
-    };
-    const err = await writeEnvFileAsOwner(dest, ".env", "NEW=1\n").catch((e: unknown) => e);
-    expect((err as Error).message).toContain("without an answer");
-    expect(await Bun.file(path).text()).toBe("NEW=1\n");
-    // So a deploy keeps it among the files it wrote, and its rollback says it could not be put back.
-    expect(writeWasUndone(err)).toBe(false);
-  });
-
-  workerTest("a worker that does not say what the rollback did is not taken to have put the file back", async () => {
-    const path = join(dest, "app.env");
-    await Bun.write(path, "OLD=1\n");
-    await writeEnvFileAsOwner(dest, "app.env", "NEW=1\n", { keepBackup: true });
-    envWorker.run = async (who, request, host) => request.op === "recover-env" ? null : realRun(who, request, host);
-    await expect(rollbackEnvFileAsOwner(dest, "app.env")).rejects.toThrow(/did not say/);
-    expect(await Bun.file(path).text()).toBe("NEW=1\n");
-  });
-
-  test("a rollback undoes a deploy's write even if the file was changed after it", async () => {
-    const path = join(dest, "app.env");
-    await Bun.write(path, "OLD=1\n");
-    await writeEnvFileAsOwner(dest, "app.env", "NEW=1\n", { keepBackup: true });
-    await Bun.write(path, "SOMETHING=else\n");
-    await rollbackEnvFileAsOwner(dest, "app.env");
-    expect(await Bun.file(path).text()).toBe("OLD=1\n");
-  });
-
-  describe("settling the env files of a folder before they are used", () => {
-    test("an interrupted save is put back, a finished one only loses its sidecar, a hand edit is kept", async () => {
-      const old = "OLD=1\nKEEP=2\nAND=a longer tail\n";
-      await Bun.write(join(dest, ".env"), old);
-      await Bun.write(join(dest, "done.env"), "OLD=1\n");
-      await Bun.write(join(dest, "hand.env"), "OLD=1\n");
-      for (const name of [".env", "done.env", "hand.env"]) {
-        await writeEnvFileAsOwner(dest, name, "NEW=1\nHALF=written\n", { keepBackup: true });
-      }
-      await Bun.write(join(dest, ".env"), `NEW=1\nHA${old.slice(8)}`);   // stopped part way
-      await Bun.write(join(dest, "hand.env"), "HAND=edited\n");
-      const warn = spyOn(console, "warn").mockImplementation(() => {});
-      try {
-        await settleEnvFiles(dest);
-      } finally {
-        warn.mockRestore();
-      }
-      expect(await Bun.file(join(dest, ".env")).text()).toBe(old);
-      expect(await Bun.file(join(dest, "done.env")).text()).toBe("NEW=1\nHALF=written\n");
-      expect(await Bun.file(join(dest, "hand.env")).text()).toBe("HAND=edited\n");
-      expect(readdirSync(dest).sort()).toEqual([".env", "done.env", "hand.env"]);
-    });
-
-    test("a file a save was creating, and that is half written, is removed", async () => {
-      await writeEnvFileAsOwner(dest, "made.env", "NEW=1\nTWO=2\n", { keepBackup: true });
-      await Bun.write(join(dest, "made.env"), "NEW=");
-      await settleEnvFiles(dest);
-      expect(readdirSync(dest)).toEqual([]);
-    });
-
-    test("nothing to settle is nothing done; a folder that is not there is too", async () => {
-      await Bun.write(join(dest, ".env"), "A=1\n");
-      const run = spyOn(envWorker, "run");
-      try {
-        await settleEnvFiles(dest);
-        await settleEnvFiles(join(root, "nowhere"));
-        expect(run).not.toHaveBeenCalled();
-      } finally {
-        run.mockRestore();
-      }
-    });
-
-    test("only the names asked for are settled: a sidecar beside one the stack never uses cannot stop the rest", async () => {
-      const old = "OLD=1\nKEEP=2\nAND=a longer tail\n";
-      await Bun.write(join(dest, ".env"), old);
-      await writeEnvFileAsOwner(dest, ".env", "NEW=1\nHALF=written\n", { keepBackup: true });
-      await Bun.write(join(dest, ".env"), `NEW=1\nHA${old.slice(8)}`);   // stopped part way
-      // A sidecar that is not one anpan-os made, beside a name the stack does not use.
-      symlinkSync(join(dest, ".env"), join(dest, envBackupName("unrelated.env")));
-      await settleEnvFiles(dest, new Set([".env", "other.env"]));
-      expect(await Bun.file(join(dest, ".env")).text()).toBe(old);
-      expect(lstatSync(join(dest, envBackupName("unrelated.env"))).isSymbolicLink()).toBe(true);
-      // Without the names, every one that shows is settled, and that one is refused.
-      await expect(settleEnvFiles(dest)).rejects.toThrow(/not a backup anpan-os made/);
-    });
-
-    test("a sidecar anpan-os did not make is refused, and the file is left alone", async () => {
-      await Bun.write(join(dest, ".env"), "A=1\n");
-      symlinkSync(join(dest, ".env"), join(dest, envBackupName(".env")));
-      await expect(settleEnvFiles(dest)).rejects.toThrow(/not a backup anpan-os made/);
-      expect(await Bun.file(join(dest, ".env")).text()).toBe("A=1\n");
-    });
-
-    workerTest("is done under the file's lock: it waits for a save in progress", async () => {
-      await Bun.write(join(dest, ".env"), "OLD=1\n");
-      let entered!: () => void;
-      const holding = new Promise<void>(r => { entered = r; });
-      let go!: () => void;
-      const gate = new Promise<void>(r => { go = r; });
-      const order: string[] = [];
-      envWorker.run = async (who, request, host) => {
-        const result = await realRun(who, request, host);
-        // Held after the write, its sidecar there, as a save is between its write and its check.
-        if (request.op === "write-env") {
-          entered();
-          await gate;
-        }
-        order.push(request.op);
-        return result;
-      };
-      // The save's sidecar is the thing settle would otherwise judge while it is under way.
-      const save = writeEnvFileAsOwner(dest, ".env", "NEW=1\n", { keepBackup: true });
-      await holding;
-      const settled = settleEnvFiles(dest).then(() => order.push("settled"));
-      await Bun.sleep(30);
-      expect(order).toEqual([]);
-      go();
-      await Promise.all([save, settled]);
-      // Settled after the save, which it found finished and left alone.
-      expect(order).toEqual(["write-env", "recover-env", "settled"]);
-      expect(await Bun.file(join(dest, ".env")).text()).toBe("NEW=1\n");
-      expect(readdirSync(dest)).toEqual([".env"]);
-    });
-  });
-
-  workerTest("two saves of one file: a failed one never undoes the one that succeeded", async () => {
-    const path = join(dest, ".env");
-    // The failing save is killed mid-write; the other is an ordinary save. Whichever holds
-    // the file first, the other waiting behind it, the file ends as the save that succeeded,
-    // never as it was before both.
-    for (const first of ["ok", "fail"] as const) {
-      await Bun.write(path, "OLD=1\n");
-      let entered!: () => void;
-      const holding = new Promise<void>(r => { entered = r; });
-      let go!: () => void;
-      const gate = new Promise<void>(r => { go = r; });
-      let gated = false;
-      envWorker.run = async (who, request, host) => {
-        if (request.op === "write-env" && !gated) {
-          gated = true;
-          entered();
-          await gate;
-        }
-        if (request.op !== "write-env" || request.content !== "FAIL=1\n") return realRun(who, request, host);
-        await realRun(who, request, host);
-        await Bun.write(path, "FAIL=1\nHALF");
-        throw new JobError("The file worker took too long and was killed");
-      };
-      const save = (which: "ok" | "fail") =>
-        writeEnvFileAsOwner(dest, ".env", which === "ok" ? "OK=1\n" : "FAIL=1\n").then(() => which, () => `${which} failed`);
-      const a = save(first);
-      await holding;
-      const b = save(first === "ok" ? "fail" : "ok");
-      await Bun.sleep(30);
-      go();
-      expect((await Promise.all([a, b])).sort()).toEqual(["fail failed", "ok"]);
-      expect(await Bun.file(path).text()).toBe("OK=1\n");
-      expect(readdirSync(dest)).toEqual([".env"]);
-    }
+  test("a created file is removed only while it is still the file the write made", async () => {
+    const made = await writeEnvFileAsOwner(dest, "made.env", "NEW=1\n");
+    const info = statSync(join(dest, "made.env"), { bigint: true });
+    expect(made).toBe(`${info.dev}:${info.ino}:${info.ctimeNs}`);
+    // Another file takes its name: not the deploy's to remove.
+    rmSync(join(dest, "made.env"));
+    await Bun.write(join(dest, "made.env"), "THEIRS=1\n");
+    await expect(removeEnvFileAsOwner(dest, "made.env", made)).rejects.toThrow(/no longer the file this deploy made/);
+    expect(await Bun.file(join(dest, "made.env")).text()).toBe("THEIRS=1\n");
+    // Nor is a link, even one to the very file.
+    const again = await writeEnvFileAsOwner(dest, "again.env", "NEW=1\n");
+    renameSync(join(dest, "again.env"), join(dest, "kept.env"));
+    symlinkSync(join(dest, "kept.env"), join(dest, "again.env"));
+    await expect(removeEnvFileAsOwner(dest, "again.env", again)).rejects.toThrow(/no longer the file/);
+    expect(lstatSync(join(dest, "again.env")).isSymbolicLink()).toBe(true);
+    // The file it made is removed; a name with nothing at it is already as it was.
+    const third = await writeEnvFileAsOwner(dest, "third.env", "NEW=1\n");
+    await removeEnvFileAsOwner(dest, "third.env", third);
+    expect(existsSync(join(dest, "third.env"))).toBe(false);
+    await removeEnvFileAsOwner(dest, "third.env", third);
   });
 
   test("a worker cancelled before the change starts leaves the file alone", async () => {
@@ -818,10 +408,10 @@ describe("reading an env file as its folder's owner", () => {
     await readEnvFileAsOwner(dest, ".env", 1024);
     expect(sent).toEqual([{ op: "read-env", dir: dest, name: ".env", maxBytes: 1024 }]);
     // A worker its user tampered with, sending more than it was asked for.
-    envWorker.run = async () => ({ path: null, recovery: null, content: "x".repeat(2000) });
+    envWorker.run = async () => ({ path: null, content: "x".repeat(2000) });
     await expect(readEnvFileAsOwner(dest, ".env", 1024)).rejects.toThrow(/more of \.env than was asked/);
     // Counted in bytes, not characters: 1024 of these are 3072 bytes.
-    envWorker.run = async () => ({ path: null, recovery: null, content: "€".repeat(1024) });
+    envWorker.run = async () => ({ path: null, content: "€".repeat(1024) });
     await expect(readEnvFileAsOwner(dest, ".env", 1024)).rejects.toThrow(/more of \.env than was asked/);
   });
 
@@ -834,7 +424,7 @@ describe("reading an env file as its folder's owner", () => {
     expect(await readEnvFileAsOwner(rel, ".env", 1024)).toBe("A=1\n");
     await writeEnvFileAsOwner(rel, ".env", "A=2\n");
     expect(await Bun.file(join(dest, ".env")).text()).toBe("A=2\n");
-    expect(sent.map(r => r.op)).toEqual(["read-env", "write-env", "recover-env"]);
+    expect(sent.map(r => r.op)).toEqual(["read-env", "write-env"]);
     for (const request of sent) expect((request as { dir: string }).dir).toBe(dest);
   });
 });
@@ -856,24 +446,6 @@ describe("a worker that is not given what it needs, or leaves something behind",
     expect(err).toBeInstanceOf(WorkerRefusalError);
     expect((err as Error).message).toMatch(/did nothing/);
     expect(existsSync(join(dest, ".env"))).toBe(false);
-  });
-
-  workerTest("a save a worker refused is not undone by putting back what an earlier, standing save kept", async () => {
-    const path = join(dest, ".env");
-    await Bun.write(path, "OLD=1\n");
-    // An earlier save (a deploy's) that stands, its sidecar kept for the deploy's rollback.
-    await writeEnvFileAsOwner(dest, ".env", "SAVED=1\n", { keepBackup: true });
-    const sent: string[] = [];
-    envWorker.run = async (_who, request) => {
-      sent.push(request.op);
-      throw new WorkerRefusalError("The file worker did nothing: it is not who it was meant to be");
-    };
-    const err = await writeEnvFileAsOwner(dest, ".env", "NEXT=1\n").catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(WorkerRefusalError);
-    // Only the write was tried: forcing the old content back would revert the save that stands.
-    expect(sent).toEqual(["write-env"]);
-    expect(await Bun.file(path).text()).toBe("SAVED=1\n");
-    expect(existsSync(join(dest, envBackupName(".env")))).toBe(true);
   });
 
   /**
@@ -1065,7 +637,8 @@ describe.skipIf(process.geteuid?.() !== 0)("as root, the worker is the folder's 
     chmodSync(path, 0o600);
     const sent: WorkerRequest[] = [];
     envWorker.run = async (who, request, host) => { sent.push(request); return realRun(who, request, host); };
-    await expect(writeEnvFileAsOwner(dest, ".env", "A=1\n")).rejects.toThrow(/permission denied/);
+    // The owner rule: nobody's worker does not replace root's file in nobody's folder.
+    await expect(writeEnvFileAsOwner(dest, ".env", "A=1\n")).rejects.toThrow(/belongs to another user/);
     expect(await Bun.file(path).text()).toBe("ROOT_SECRET=1\n");
     expect(JSON.stringify(sent)).not.toContain("ROOT_SECRET");
     expect(readdirSync(dest)).toEqual([".env"]);
@@ -1089,8 +662,8 @@ describe.skipIf(process.geteuid?.() !== 0)("as root, the worker is the folder's 
     mkdirSync(rootOnly, { mode: 0o755 });
     const who: Identity = await lookupIdentity(NOBODY, NOBODY);
     await expect(runInWorker(who, { op: "write-env", dir: rootOnly, name: ".env", content: "A=1\n" }))
-      // The refusal: the writer cannot even make its backup beside the file in a folder it may not write.
-      .rejects.toThrow(/cannot be written|may not create|permission denied/);
+      // The refusal: the writer cannot make its new file in a folder it may not write.
+      .rejects.toThrow(/permission denied/);
     expect(existsSync(join(rootOnly, ".env"))).toBe(false);
   });
 });

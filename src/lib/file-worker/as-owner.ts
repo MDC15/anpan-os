@@ -19,18 +19,15 @@ import { lstat, open, realpath, stat, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { compressToZip, extractArchive, workspaceOptions, type ArchiveLimits, type ArchiveReporter } from "../archives";
 import {
-  EnvFileError, assertEnvFileName, envBackupName, envContentDigest, envNamesWithBackup, readEnvFileBytes, recoverEnvFile, writeEnvFile,
-  type Recovery,
+  assertEnvFileName, readEnvFileBytes, readEnvFileWithId, removeEnvFile, writeEnvFile, type FileId,
 } from "../env-files";
 import { JobError } from "../jobs";
 import { KeyedLock } from "../keyed-lock";
 import { SYSTEM_PATH } from "../platform";
-import {
-  WorkerRefusalError, WorkerUnavailableError, runInWorker, runWorker, workerIdentityFor, type WorkerHost, type WorkerReply,
-} from "./client";
+import { runInWorker, runWorker, workerIdentityFor, type WorkerHost, type WorkerReply } from "./client";
 import type { Identity, WorkerRequest } from "./protocol";
 
-/** The longest an env file write may take in a worker before it is killed. */
+/** The longest an env file operation may take in a worker before it is killed. */
 const ENV_WRITE_TIMEOUT_MS = 30_000;
 
 /** Serialises changes to one env file; see envAsOwner. */
@@ -190,7 +187,7 @@ export function compressAsOwner(
 }
 
 /** The env file operations, as a worker is asked to do them. */
-type EnvRequest = Extract<WorkerRequest, { op: "write-env" | "recover-env" | "read-env" }>;
+type EnvRequest = Extract<WorkerRequest, { op: "write-env" | "read-env" | "remove-env" }>;
 
 /**
  * How env file requests reach a worker. Changed only by tests, to stand in for a worker
@@ -199,14 +196,14 @@ type EnvRequest = Extract<WorkerRequest, { op: "write-env" | "recover-env" | "re
 export const envWorker: { run(who: Identity, request: WorkerRequest, host?: WorkerHost): Promise<WorkerReply | null> } = { run: runWorker };
 
 /** What an operation that reports nothing reports. */
-const NOTHING: WorkerReply = { path: null, recovery: null, content: null };
+const NOTHING: WorkerReply = { path: null, content: null };
 
 /** One env file, its folder held and its lock taken, for the operations on it. */
 interface LockedEnvFile {
   name: string;
   /** The stack folder, as an absolute path, for requests to a worker (which starts in `/`). */
   dir: string;
-  /** The folder held (see HeldFolder), for this process's own reads. */
+  /** The folder as this process reaches it (see HeldFolder), for its own reads. */
   heldPath: string;
   /** Do `request` as the folder's owner: in a worker, or here for a folder of root's. */
   run(request: EnvRequest): Promise<WorkerReply>;
@@ -218,8 +215,9 @@ async function envHere(request: EnvRequest, dir: string): Promise<WorkerReply> {
     case "write-env":
       await writeEnvFile(dir, request.name, request.content);
       return NOTHING;
-    case "recover-env":
-      return { ...NOTHING, recovery: await recoverEnvFile(dir, request.name, { discard: request.discard, force: request.force, next: request.next }) };
+    case "remove-env":
+      await removeEnvFile(dir, request.name, request.id);
+      return NOTHING;
     case "read-env": {
       const bytes = await readEnvFileBytes(dir, request.name, request.maxBytes);
       return { ...NOTHING, content: bytes === null ? null : bytes.toString("utf8") };
@@ -229,9 +227,9 @@ async function envHere(request: EnvRequest, dir: string): Promise<WorkerReply> {
 
 /**
  * Run `body` on the env file `name` in the stack folder `dir`, holding the file's lock
- * throughout: every write and recovery of one sequence happens in one hold, so no other
- * change to the file comes between them. KeyedLock is not reentrant; `body` uses only what
- * it is given, never the public functions below.
+ * throughout, so a write and the read that checks it are not split by another change made
+ * through anpan-os. KeyedLock is not reentrant; `body` uses only what it is given, never the
+ * public functions below.
  */
 async function withEnvFile<T>(given: string, name: string, body: (file: LockedEnvFile) => Promise<T>): Promise<T> {
   // Refused here too, so a bad name never costs a worker.
@@ -241,17 +239,15 @@ async function withEnvFile<T>(given: string, name: string, body: (file: LockedEn
   const dir = resolve(given);
   const held = await holdFolder(dir);
   try {
-    // One change to a file at a time, from the open to the last byte, worker included (it
-    // has exited, or been killed, when runInWorker returns). A save writes in place, so two
-    // at once could leave the end of one behind the other, or a run of NULs. Keyed by the
-    // folder held rather than its spelling, so two names for one folder share the lock.
+    // Keyed by the folder held rather than its spelling, so two names for one folder share the lock.
     return await envFileLock.run(`${held.stat.dev}:${held.stat.ino}/${name}`, async () => {
       const who = await workerIdentityFor(held.stat);
+      const here = held.path;
       return body({
-        name, dir, heldPath: held.path,
+        name, dir, heldPath: here,
         run: async request => {
           if (who) return (await envWorker.run(who, request, { timeoutMs: ENV_WRITE_TIMEOUT_MS })) ?? NOTHING;
-          return envHere(request, held.path);
+          return envHere(request, here);
         },
       });
     });
@@ -261,140 +257,29 @@ async function withEnvFile<T>(given: string, name: string, body: (file: LockedEn
 }
 
 /**
- * Write `content` to the env file, check it is there, and undo the write if anything went
- * wrong but a refusal. Called with the file's lock held.
+ * {@link writeEnvFile}, done as the stack folder's owner, then checked: this process reads
+ * the file back itself (the GET route's safe opens) and compares it byte for byte. A worker
+ * runs as a user who may tamper with it, so its "done" is not taken as proof. The check shows
+ * the bytes were there when read, not that they stay: the folder's owner can change their
+ * file at any time after.
  *
- * The check is this process's own read (readEnvFileBytes, as the env file routes read),
- * compared byte for byte: a worker runs as a user who may tamper with it, so its "done" is
- * not taken as proof. It shows the bytes were there when read, not that they stay: the
- * folder's owner can change their file at any time after.
- *
- * The writer leaves the sidecar of what the file held (see writeEnvFile), and it stays
- * through the worker's completion and this check: a worker that dies before it answers, or
- * a close that fails, leaves the means to put the file back. Only once the read-back
- * verifies is it done with (unless `keepBackup`: a deploy keeps it until its own checks pass),
- * in the same hold of the lock: marked done, then removed (see recoverEnvFile with `discard`).
- * The save is acknowledged only then. A sidecar that is neither marked nor removed would still
- * describe the write, and could later replay the old bytes over what came after it; so if that
- * fails, the save fails too and is put back like any other failure. If it turns out the
- * sidecar had been marked or removed after all (its worker did that and then died), there is
- * nothing to put back from, the file holds what was verified, and the save stands.
- *
- * A refusal (an EnvFileError), a worker that never started and one that said it did nothing
- * (a WorkerRefusalError) are decided before a byte is written and passed on as they are:
- * putting back then could undo an earlier save that stands. Any other failure may have left
- * the file partly written (a worker killed for overrunning its time cannot undo itself), so
- * the old content is put back from the sidecar by force, whatever the file holds. The force is
- * bound to this write by the digest of its content: a sidecar recording other new bytes was
- * left by an earlier save that this one never got as far as settling, and is only settled.
- * That happens in the folder, as its owner: none of the old content passes through this process.
+ * The write itself is a rename of a whole new file over the old, so whatever fails, the file
+ * is the old one or the new one, never part of each; nothing is undone here. Resolves with
+ * the identity of the file read back (see {@link FileId}), by which a deploy that created it
+ * knows it again for its rollback.
  */
-async function writeChecked(file: LockedEnvFile, content: string, keepBackup: boolean): Promise<void> {
-  const { name } = file;
-  const backupName = envBackupName(name);
-  let failure: unknown;
-  let verified = false;
-  try {
+export function writeEnvFileAsOwner(dir: string, name: string, content: string): Promise<FileId> {
+  return withEnvFile(dir, name, async file => {
     await file.run({ op: "write-env", dir: file.dir, name, content });
-    const now = await readEnvFileBytes(file.heldPath, name, Buffer.byteLength(content, "utf8")).catch((err: unknown) => {
-      throw new Error(`${name} could not be read back after it was written: ${err instanceof Error ? err.message : String(err)}`);
+    const expected = Buffer.from(content, "utf8");
+    // At most the expected length and one byte more is read: anything larger is not it.
+    const now = await readEnvFileWithId(file.heldPath, name, expected.length).catch((err: unknown) => {
+      throw new Error(`${name} could not be read back after it was written: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
     });
-    if (now === null || !now.equals(Buffer.from(content, "utf8"))) {
+    if (now === null || !now.bytes.equals(expected)) {
       throw new Error(`${name} did not hold what was written to it when read back, so it was not saved`);
     }
-    verified = true;
-    if (keepBackup) return;
-    await file.run({ op: "recover-env", dir: file.dir, name, discard: true, force: false }).catch((err: unknown) => {
-      throw new Error(
-        `${name} was written, but ${backupName} could neither be marked as done nor removed (${err instanceof Error ? err.message : String(err)}), `
-        + `so the save could not be made to stand`,
-        { cause: err },
-      );
-    });
-    return;
-  } catch (err) {
-    // A refusal, a worker that never started, or one that did nothing, changed nothing: there
-    // is nothing to put back, and what was kept of an earlier save is not this save's to revert.
-    if (!verified && (err instanceof EnvFileError || err instanceof WorkerUnavailableError || err instanceof WorkerRefusalError)) throw err;
-    failure = err;
-  }
-  let recovery: Recovery | null;
-  try {
-    ({ recovery } = await file.run({ op: "recover-env", dir: file.dir, name, discard: false, force: true, next: envContentDigest(content) }));
-  } catch (again) {
-    const reason = failure instanceof Error ? failure.message : String(failure);
-    const why = again instanceof Error ? again.message : String(again);
-    throw new Error(
-      verified
-        ? `${reason}. ${name} holds what was written, and putting back what it held failed too (${why}); ${backupName} is settled by the file's state before the next change to ${name}.`
-        : `${reason}. ${name} may be left partly written, and putting back what it held failed too (${why}); it is put back from ${backupName} before the next change to ${name}.`,
-      // The write's own failure leads the message; the recovery's is the cause.
-      { cause: again },
-    );
-  }
-  // Verified, and its sidecar found gone or done with: it was marked or removed after all, so
-  // nothing can put the old bytes back over it, and the save stands.
-  if (verified && (recovery === "none" || recovery === "discarded")) {
-    console.warn(`[env-files] ${name} was saved; ${backupName} was done with, though the request for it did not say so`);
-    return;
-  }
-  // Only a file that was really put back is undone: with no sidecar there was nothing to put it
-  // back from, and a deploy's rollback must try again.
-  if (isUndone(recovery) && failure !== null && typeof failure === "object") undone.add(failure);
-  throw failure;
-}
-
-/** Failures of a save whose file was put back from its sidecar: nothing is left for a rollback. */
-const undone = new WeakSet<object>();
-
-/** Whether a forced recovery found a sidecar and did what it says: the file is as it was. */
-function isUndone(recovery: Recovery | null): boolean {
-  // Not `discarded`: that is a sidecar dropped unread (not a whole one, or one already done
-  // with), which put nothing back.
-  return recovery === "restored" || recovery === "removed";
-}
-
-/**
- * Whether `err`, thrown by {@link writeEnvFileAsOwner}, is of a save that failed after
- * writing and was then put back from its sidecar. A deploy leaves such a file out of its
- * rollback: its sidecar is gone, having done its work, and the file is as it was.
- */
-export function writeWasUndone(err: unknown): boolean {
-  return typeof err === "object" && err !== null && undone.has(err);
-}
-
-/**
- * {@link writeEnvFile}, done as the stack folder's owner, checked by reading it back, and
- * undone if it fails part way (see writeChecked). With `keepBackup`, the sidecar of what the
- * file held stays after a successful write, for a deploy to roll back to with
- * {@link rollbackEnvFileAsOwner} or drop with {@link discardEnvBackupAsOwner}.
- */
-export function writeEnvFileAsOwner(dir: string, name: string, content: string, options: { keepBackup?: boolean } = {}): Promise<void> {
-  return withEnvFile(dir, name, file => writeChecked(file, content, options.keepBackup ?? false));
-}
-
-/**
- * Put the env file back as it was before the write that kept a sidecar of it, whatever it
- * holds now: {@link recoverEnvFile} with `force`, done as the stack folder's owner. A
- * deploy's rollback, of a file that deploy wrote.
- *
- * Fails when the sidecar is not there (the folder's owner can remove it): the old content is
- * kept nowhere else, so the file still holds what the deploy wrote and must not be reported
- * as put back.
- */
-export function rollbackEnvFileAsOwner(dir: string, name: string): Promise<void> {
-  return withEnvFile(dir, name, async file => {
-    const { recovery } = await file.run({ op: "recover-env", dir: file.dir, name, discard: false, force: true });
-    if (isUndone(recovery)) return;
-    const backup = envBackupName(name);
-    throw new EnvFileError(
-      recovery === "none"
-        ? `${name} could not be put back: ${backup}, which kept what it held before this deploy, is gone, so it still holds what the deploy wrote`
-        : recovery === "discarded"
-          ? `${name} could not be put back: ${backup}, which kept what it held before this deploy, could not be read as one, so it still holds what the deploy wrote`
-          : `${name} may not have been put back: the file worker did not say it was`,
-      422,
-    );
+    return now.id;
   });
 }
 
@@ -414,31 +299,11 @@ export function readEnvFileAsOwner(dir: string, name: string, maxBytes: number):
   });
 }
 
-/** Drop the sidecar a deploy's write kept, once the deploy has succeeded. */
-export function discardEnvBackupAsOwner(dir: string, name: string): Promise<void> {
-  return withEnvFile(dir, name, async file => { await file.run({ op: "recover-env", dir: file.dir, name, discard: true, force: false }); });
-}
-
 /**
- * Settle every env file in the stack folder `dir` that has a sidecar: whatever an
- * interrupted save left is put right, and a save that finished is left as it is. Run before
- * anything reads the env files (Compose, the editor) or a deploy reads what it is to change,
- * so none of them takes a half-written file for the file. Each is settled under its own lock
- * and by the folder's owner, as any other change to it is (see recoverEnvFile).
- *
- * Only for a stack no job and no save is working on: a deploy keeps its sidecars until its
- * own checks pass, and settling one then would judge a write still under way.
- *
- * With `only`, just those names: a job settles the files its stack uses, so that a sidecar
- * of a name the stack never reads (which anyone who can add names to the folder can make
- * invalid) cannot stop it. Without, every one that shows (the editor shows them all).
- *
- * Throws what the first file that cannot be settled throws (a sidecar anpan-os did not
- * make is refused, for one): the caller must not go on as if the files were whole.
+ * Remove the env file `name` if it is still the file `id`, done as the stack folder's owner
+ * (see removeEnvFile): a deploy's rollback of a file it created. Anything else at the name
+ * is refused and left as it is.
  */
-export async function settleEnvFiles(dir: string, only?: ReadonlySet<string>): Promise<void> {
-  for (const name of await envNamesWithBackup(resolve(dir))) {
-    if (only && !only.has(name)) continue;
-    await withEnvFile(dir, name, async file => { await file.run({ op: "recover-env", dir: file.dir, name, discard: false, force: false }); });
-  }
+export function removeEnvFileAsOwner(dir: string, name: string, id: FileId): Promise<void> {
+  return withEnvFile(dir, name, async file => { await file.run({ op: "remove-env", dir: file.dir, name, id }); });
 }
