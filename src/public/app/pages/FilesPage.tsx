@@ -474,7 +474,10 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
       {/* Nav error */}
       <Dialog open={!!navError} title="Cannot open path" onClose={() => setNavError("")}
         footer={<button onClick={() => setNavError("")} className="px-4 py-2 rounded-lg text-sm font-medium bg-gray-700 hover:bg-gray-600 text-white transition-colors">OK</button>}>
-        <p className="text-sm text-gray-300 font-mono break-all">{navError}</p>
+        {/* whitespace-pre-line: the macOS Full Disk Access message is several lines; every other
+            message is one line and renders as before. break-words, not break-all: a long message
+            wraps at its spaces and splits only a word that cannot fit (a long path still does). */}
+        <p className="text-sm text-gray-300 font-mono break-words whitespace-pre-line">{navError}</p>
       </Dialog>
 
       {/* Delete confirm */}

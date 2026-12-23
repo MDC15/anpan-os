@@ -13,6 +13,9 @@ import type { ComposeSourceReport } from "../lib/compose-source";
 const isTTY  = process.stdout.isTTY;
 const RESET  = isTTY ? "\x1b[0m"  : "";
 const BOLD   = isTTY ? "\x1b[1m"  : "";
+// The anpan icon's bun colour as a dot: a terminal cannot draw the SVG, and the bread emoji
+// it replaced is the old logo. Nothing when output is not a terminal.
+const MARK   = isTTY ? "\x1b[38;5;172m●\x1b[0m " : "";
 const DIM    = isTTY ? "\x1b[2m"  : "";
 const GREEN  = isTTY ? (Bun.color("green",  "ansi") ?? "") : "";
 const RED    = isTTY ? (Bun.color("red",    "ansi") ?? "") : "";
@@ -46,7 +49,7 @@ function printReport(r: ComposeSourceReport): void {
  * Exits 0 when nothing needs repair, 1 otherwise, so it can gate a deploy script.
  */
 export async function runComposeDoctor(showAll: boolean): Promise<never> {
-  console.log(`\n${BOLD}🍞 anpan-os compose doctor${RESET}\n`);
+  console.log(`\n${MARK}${BOLD}anpan-os compose doctor${RESET}\n`);
   console.log(`${DIM}Managed compose folder: ${config.composeFolder}${RESET}\n`);
 
   const reports = await scanComposeSources();
@@ -91,7 +94,7 @@ export async function runComposeRepair(names: string[], all: boolean): Promise<n
     process.exit(1);
   }
 
-  console.log(`\n${BOLD}🍞 anpan-os compose repair${RESET}\n`);
+  console.log(`\n${MARK}${BOLD}anpan-os compose repair${RESET}\n`);
   console.log(`${DIM}Managed compose folder: ${config.composeFolder}${RESET}\n`);
 
   let targets: ComposeSourceReport[];

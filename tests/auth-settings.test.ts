@@ -15,6 +15,7 @@ import { PasskeyStore } from "../src/stores/passkey-store";
 import { TwoFactorStore } from "../src/stores/two-factor-store";
 import { UserStore } from "../src/stores/user-store";
 import { TEST_JWT } from "./helpers";
+import { savedSignInChoices, signInOptionsFor, type AuthSettingsView } from "../src/public/app/lib/sign-in-options";
 
 /**
  * Server settings → Authentication: deciding what counts as the local network, the settings'
@@ -531,5 +532,44 @@ describe("changes made at the same moment", () => {
       await db.delete(passkeys).where(eq(passkeys.userId, userId));
       await db.delete(oidcLinks).where(eq(oidcLinks.userId, userId));
     }
+  });
+});
+
+describe("the settings pages' preview of the sign-in options", () => {
+  // Worked out in the browser from GET /api/settings/auth; it must say what GET
+  // /api/auth/methods says for the same settings, from the same place.
+  test("agrees with the sign-in page for every combination of settings, locks and place", async () => {
+    const issuer = "https://id.example.com";
+    const tested = { issuer, clientId: "c", secret: secretFingerprint(""), at: Date.now() };
+    const lockSets = [[], ["form"], ["passkey"], ["form", "passkey"]];
+    let checked = 0;
+    try {
+      for (const locked of lockSets) {
+        Object.defineProperty(config, "disabledLoginMethods", { value: new Set(locked), configurable: true });
+        for (const passwordScope of ["everywhere", "local"] as const) {
+          for (const passkeysOn of [true, false]) {
+            for (const [enabled, verified] of [[false, false], [true, false], [false, true], [true, true]] as const) {
+              const s = defaultAuthSettings();
+              AuthSettings.save({
+                ...s,
+                passwordScope,
+                passkeys: passkeysOn,
+                oidc: { ...s.oidc, enabled, issuer, clientId: "c", label: "Pocket ID", verified: verified ? tested : null },
+              });
+              for (const host of [undefined, PUBLIC]) {
+                const view = await json(await call("GET", "/api/settings/auth", { host })) as unknown as AuthSettingsView;
+                const methods = await json(await call("GET", "/api/auth/methods", { host }));
+                const preview = signInOptionsFor(savedSignInChoices(view), { local: view.here.local, locks: view.locks });
+                expect(preview).toEqual(methods as unknown as typeof preview);
+                checked++;
+              }
+            }
+          }
+        }
+      }
+    } finally {
+      Reflect.deleteProperty(config, "disabledLoginMethods");
+    }
+    expect(checked).toBe(4 * 2 * 2 * 4 * 2);
   });
 });

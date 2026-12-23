@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { commands } from "../lib/commands";
 import { envConfig } from "../env-config";
 import { service } from "../lib/providers";
+import { terminalFullDiskAccessHint, fullDiskAccessStatus } from "../lib/macos-privacy";
 import { IS_LINUX, IS_MACOS, PLATFORM_LABEL, detectSamba } from "../lib/platform";
 
 /** Purely decorative — the platform is already named beside it. */
@@ -98,13 +99,16 @@ export async function runDoctor(): Promise<never> {
   const isTTY  = process.stdout.isTTY;
   const RESET  = isTTY ? "\x1b[0m"  : "";
   const BOLD   = isTTY ? "\x1b[1m"  : "";
+  // The anpan icon's bun colour as a dot: a terminal cannot draw the SVG, and the bread
+  // emoji it replaced is the old logo. Nothing when output is not a terminal.
+  const MARK   = isTTY ? "\x1b[38;5;172m●\x1b[0m " : "";
   const DIM    = isTTY ? "\x1b[2m"  : "";
   const GREEN  = isTTY ? (Bun.color("green",  "ansi") ?? "") : "";
   const RED    = isTTY ? (Bun.color("red",    "ansi") ?? "") : "";
   const YELLOW = isTTY ? (Bun.color("yellow", "ansi") ?? "") : "";
   const CYAN   = isTTY ? (Bun.color("cyan",   "ansi") ?? "") : "";
 
-  console.log(`\n${BOLD}🍞 anpan-os doctor${RESET}\n`);
+  console.log(`\n${MARK}${BOLD}anpan-os doctor${RESET}\n`);
 
   // ── Host ───────────────────────────────────────────────────────────────────
   //
@@ -177,6 +181,17 @@ export async function runDoctor(): Promise<never> {
   const smb = await detectSamba();
   if (smb.flavor === "apple") {
     console.log(`\n  ${YELLOW}!${RESET}  ${BOLD}SMB${RESET}  ${DIM}${smb.reason}${RESET}`);
+  }
+
+  // macOS only. "unknown" and "not-applicable" print nothing: a warning on a guess is noise.
+  // This is the answer for the program that is running now, which from a terminal is that
+  // terminal's grant; the service has its own, shown by the System Doctor in the web UI.
+  const fda = await fullDiskAccessStatus();
+  if (fda === "denied") {
+    console.log(`\n  ${YELLOW}!${RESET}  ${BOLD}Full Disk Access${RESET}  ${DIM}not granted to this terminal: macOS blocks it from Desktop, Documents and Downloads${RESET}`);
+    for (const line of terminalFullDiskAccessHint().split("\n")) console.log(`     ${DIM}${line}${RESET}`);
+  } else if (fda === "granted") {
+    console.log(`\n  ${GREEN}✔${RESET}  ${BOLD}Full Disk Access${RESET}  ${DIM}granted to this process${RESET}`);
   }
 
   const relevant = results.length - notApplicable;

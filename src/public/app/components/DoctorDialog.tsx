@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import {
   CheckCircle, XCircle, Loader2, RefreshCw, AlertCircle,
   ShieldCheck, ShieldAlert, User, Terminal, FolderOpen, ChevronRight,
@@ -25,6 +25,10 @@ interface EnvInfo {
   user:   string;
   uid:    number;
   isRoot: boolean;
+  /** macOS privacy protection for the server process; the Doctor shows it only on a Mac. */
+  fullDiskAccess?: "granted" | "denied" | "unknown" | "not-applicable";
+  /** How the server was started, which decides whose grant applies; null off macOS. */
+  launchKind?: "service" | "manual" | null;
   /**
    * `installed` means a server anpan-os can actually configure, not merely a binary named
    * smbd — see detectSamba() on the server. `flavor` says which one was found.
@@ -125,6 +129,19 @@ async function runMissingStacksCheck(set: (i: number, patch: Partial<Check>) => 
     set(7, { status: "warn", detail: "Could not compare with Docker" });
   }
 }
+
+/** What to do about a missing Full Disk Access grant; mirrors fullDiskAccessHint() on the server. */
+const FDA_BROAD = "It is a broad permission: it also lets anpan-os read protected data such as Messages and Mail.";
+const FDA_FIX_SERVICE =
+  "macOS blocks anpan-os from Desktop, Documents, Downloads, iCloud Drive and external or " +
+  "network volumes. Open System Settings → Privacy & Security → Full Disk Access, add the " +
+  `anpan-os program, turn it on, then restart the service. A new binary after an update may need it again. ${FDA_BROAD}`;
+/** For a server started from a terminal: macOS counts it as that terminal, so that is what to grant. */
+const FDA_FIX_MANUAL =
+  "macOS blocks anpan-os from Desktop, Documents, Downloads, iCloud Drive and external or " +
+  "network volumes. This server was started from a terminal, so macOS counts it as that terminal: open " +
+  "System Settings → Privacy & Security → Full Disk Access, add your terminal application, turn it on, " +
+  `then quit the terminal, open it again and start anpan-os again. ${FDA_BROAD}`;
 
 function applySambaChecks(env: EnvInfo, set: (i: number, patch: Partial<Check>) => void) {
   // macOS has an smbd — Apple's — that ignores smb.conf entirely. Saying "not found on
@@ -239,8 +256,13 @@ export function DoctorDialog({ open, onClose }: {
   const [checks,    setChecks]    = useState<Check[]>(INITIAL_CHECKS);
   const [running,   setRunning]   = useState(false);
   const [configDir, setConfigDir] = useState<string | null>(null);
+  /** Null off macOS, and on a Mac where the probe could not tell: no row, no guess. */
+  const [fda, setFda] = useState<"granted" | "denied" | null>(null);
+  const [launchKind, setLaunchKind] = useState<"service" | "manual">("service");
   const [sourcesOpen, setSourcesOpen] = useState(false);
   const [missingOpen, setMissingOpen] = useState(false);
+  /** Counts the runs, so an answer to an older one does not overwrite the current one's results. */
+  const runId = useRef(0);
 
   const setCheck = (i: number, patch: Partial<Check>) =>
     setChecks(prev => prev.map((c, idx) => (idx === i ? { ...c, ...patch } : c)));
@@ -249,6 +271,9 @@ export function DoctorDialog({ open, onClose }: {
     setRunning(true);
     setChecks(INITIAL_CHECKS);
     setConfigDir(null);
+    setFda(null);
+
+    const thisRun = ++runId.current;
 
     await Promise.all([
       runComposeSourceCheck(setCheck),
@@ -262,18 +287,24 @@ export function DoctorDialog({ open, onClose }: {
         } catch { /* ignore */ }
       }),
       // reload() fetches env + tools in one shot and updates the store
-      systemStore.reload().then(() => {
-        api.api.system.environment.get().then(({ data }) => {
-          if (data && typeof data === "object" && "samba" in data)
-            applySambaChecks(data as EnvInfo, setCheck);
-        }).catch(() => {
-          setCheck(4, { status: "error", detail: "Could not check" });
-          setCheck(5, { status: "error", detail: "Could not check" });
-        });
-      }),
+      systemStore.reload().then(() => api.api.system.environment.get().then(({ data }) => {
+        // An answer to an earlier run, arriving after a newer one began, is not this run's.
+        if (thisRun !== runId.current) return;
+        if (data && typeof data === "object" && "samba" in data) {
+          const env = data as EnvInfo;
+          applySambaChecks(env, setCheck);
+          setFda(env.fullDiskAccess === "granted" || env.fullDiskAccess === "denied" ? env.fullDiskAccess : null);
+          setLaunchKind(env.launchKind === "manual" ? "manual" : "service");
+        }
+      }).catch(() => {
+        if (thisRun !== runId.current) return;
+        setCheck(4, { status: "error", detail: "Could not check" });
+        setCheck(5, { status: "error", detail: "Could not check" });
+      })),
     ]);
 
-    setRunning(false);
+    // Only the newest run ends the "running" state; an older one finishing late does not.
+    if (thisRun === runId.current) setRunning(false);
   };
 
   useEffect(() => {
@@ -288,7 +319,7 @@ export function DoctorDialog({ open, onClose }: {
   const tools         = systemStore.tools;
   const toolsLoaded   = systemStore.loaded;
 
-  const allOk  = checks.every(c => c.status === "ok");
+  const allOk  = checks.every(c => c.status === "ok") && fda !== "denied";
   const hasErr = checks.some(c => c.status === "error");
 
   const summary = running
@@ -377,6 +408,20 @@ export function DoctorDialog({ open, onClose }: {
               />
             )}
           </Section>
+
+          {/* macOS privacy: a warning, not an error, since only protected folders are affected */}
+          {fda && (
+            <Section label="macOS privacy">
+              <CheckRow check={{
+                label:  "Full Disk Access",
+                status: fda === "granted" ? "ok" : "warn",
+                detail: fda === "granted" ? "Granted to anpan-os" : "Not granted",
+              }} />
+              {fda === "denied" && (
+                <p className="pb-3 text-xs text-yellow-200/80 leading-snug">{launchKind === "manual" ? FDA_FIX_MANUAL : FDA_FIX_SERVICE}</p>
+              )}
+            </Section>
+          )}
 
           {/* Summary */}
           {summary && (

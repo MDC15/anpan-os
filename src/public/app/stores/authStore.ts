@@ -5,16 +5,10 @@ import {
 } from "@simplewebauthn/browser";
 import { api } from "../lib/api";
 import type { View, AuthStatus } from "../types";
+import type { SignInOptions } from "../lib/sign-in-options";
 
 /** What the sign-in page offers, as the server says for where this browser is. */
-export interface LoginMethods {
-  form:    boolean;
-  /** The password works, but only on the local network, and this is not it. */
-  formLocalOnly: boolean;
-  passkey: boolean;
-  /** Sign-in with the identity provider, and its button's text; null when not offered. */
-  oidc:    { label: string } | null;
-}
+export type LoginMethods = SignInOptions;
 
 const DEFAULT_METHODS: LoginMethods = { form: true, formLocalOnly: false, passkey: true, oidc: null };
 
