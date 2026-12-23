@@ -17,6 +17,16 @@ export function extractCookie(res: Response): { cookie: string; jwt: string } {
   return { cookie: `anpan_session=${match[1]}`, jwt: match[1] };
 }
 
+/**
+ * A multipart form as the body and headers a real client sends: with the Content-Length that
+ * `new Request(url, { body: form })` leaves out and that the image upload routes require.
+ */
+export async function formInit(form: FormData, headers: Record<string, string> = {}): Promise<{ headers: Record<string, string>; body: Uint8Array<ArrayBuffer> }> {
+  const encoded = new Response(form);
+  const body = new Uint8Array(await encoded.arrayBuffer());
+  return { headers: { ...headers, "content-type": encoded.headers.get("content-type")!, "content-length": String(body.byteLength) }, body };
+}
+
 /** Extract the `error` string from an Eden Treaty error response value. */
 export function errMsg(value: unknown): string {
   return (value as { error?: string })?.error ?? "(no message)";

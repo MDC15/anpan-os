@@ -1,9 +1,10 @@
-import React, { useLayoutEffect, useRef, useState } from "react";
+import React, { useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { AnpanLogo } from "./AnpanLogo";
 import { ThemeMenu } from "./ThemeMenu";
 import { useBrandingStore } from "../stores/brandingStore";
 import type { Branding } from "../lib/branding";
+import { useImageLoaded } from "../lib/use-image-loaded";
 
 /**
  * The picture behind the screen, and a layer that darkens it.
@@ -17,23 +18,10 @@ import type { Branding } from "../lib/branding";
  * there would cover the whole settings page, or the full-screen dialog the preview opens in.
  */
 function BackgroundLayer({ url, contained }: { url: string; contained: boolean }) {
-  const [loaded, setLoaded] = useState(false);
-  const imgRef = useRef<HTMLImageElement>(null);
-  // A picture already in the browser's cache may have loaded before React attached onLoad.
-  useLayoutEffect(() => {
-    setLoaded(Boolean(imgRef.current?.complete && imgRef.current.naturalWidth > 0));
-  }, [url]);
+  const { loaded, bind } = useImageLoaded(url);
   return (
     <div aria-hidden="true" className={`pointer-events-none ${contained ? "absolute" : "fixed"} inset-0 transition-opacity duration-300 ${loaded ? "opacity-100" : "opacity-0"}`}>
-      <img
-        ref={imgRef}
-        src={url}
-        alt=""
-        draggable={false}
-        onLoad={() => setLoaded(true)}
-        onError={() => setLoaded(false)}
-        className="size-full object-cover"
-      />
+      <img src={url} alt="" draggable={false} {...bind} className="size-full object-cover" />
       <div className="absolute inset-0 bg-black/45" />
     </div>
   );

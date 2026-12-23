@@ -133,17 +133,23 @@ export interface ImageRefusal { status: 413 | 422; error: string }
 const KIND_NAME: Record<BrandingImageKind, string> = { logo: "logo", background: "background image" };
 
 /**
- * Whether `bytes` may be stored as `kind`: a PNG, JPEG or WebP by its own bytes (the client's
- * file name and declared type are whatever it chose to send), within the size limit.
+ * Whether `bytes` may be stored as an image of at most `maxBytes`: a PNG, JPEG or WebP by its
+ * own bytes (the client's file name and declared type are whatever it chose to send), within
+ * the size limit. `noun` names the image in the message ("logo"). Shared with the app's
+ * wallpaper (lib/appearance), which has the same rules and its own limit.
  */
-export function checkImage(kind: BrandingImageKind, bytes: Uint8Array): { ok: true; type: BrandingImageType } | { ok: false; refusal: ImageRefusal } {
-  const max = BRANDING_IMAGE_MAX_BYTES[kind];
-  if (bytes.byteLength > max) {
-    return { ok: false, refusal: { status: 413, error: `The ${KIND_NAME[kind]} is larger than ${max / (1024 * 1024)} MB` } };
+export function checkImageBytes(bytes: Uint8Array, maxBytes: number, noun: string): { ok: true; type: BrandingImageType } | { ok: false; refusal: ImageRefusal } {
+  if (bytes.byteLength > maxBytes) {
+    return { ok: false, refusal: { status: 413, error: `The ${noun} is larger than ${maxBytes / (1024 * 1024)} MB` } };
   }
   const type = sniffAvatarType(bytes);
   if (!type) return { ok: false, refusal: { status: 422, error: "The file is not a PNG, JPEG or WebP image" } };
   return { ok: true, type };
+}
+
+/** Whether `bytes` may be stored as the login screen's `kind`; see {@link checkImageBytes}. */
+export function checkImage(kind: BrandingImageKind, bytes: Uint8Array): { ok: true; type: BrandingImageType } | { ok: false; refusal: ImageRefusal } {
+  return checkImageBytes(bytes, BRANDING_IMAGE_MAX_BYTES[kind], KIND_NAME[kind]);
 }
 
 /** Changes to the record and its files happen one at a time, so the two never disagree. */

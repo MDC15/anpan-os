@@ -8,20 +8,42 @@ import { api } from "../../lib/api";
 
 /** The login-screen view the admin endpoints answer with (what the settings page adopts). */
 export type BrandingView = NonNullable<Awaited<ReturnType<typeof api.api.settings.branding.get>>["data"]>;
+/** The app's appearance as the admin endpoints answer with it. */
+export type AppearanceAdminView = NonNullable<Awaited<ReturnType<typeof api.api.settings.appearance.get>>["data"]>;
 import { shrinkImage, type ShrinkOptions } from "../../lib/image-resize";
 import {
   BACKGROUND_MAX_BYTES, LOGO_MAX_BYTES, type BrandingImageKind,
 } from "../../../../constants/branding";
+import { WALLPAPER_MAX_BYTES, WALLPAPER_MAX_EDGE } from "../../../../constants/appearance";
 
 /** Types the server accepts; the picker offers only these. */
 const ACCEPTED_TYPES = ["image/png", "image/jpeg", "image/webp"];
 
-/** Everything that differs between the logo and the background. */
+/** Everything that differs between one image slot and another. */
+interface SlotSpec {
+  /** What the image is called in sentences: "logo". */
+  noun: string;
+  /** The preview's shape: a small square on a plain panel (a logo), or a wide frame (a picture). */
+  shape: "square" | "wide";
+  /** Whether the preview shows the login screen's darkening layer over a picture. */
+  scrim: boolean;
+  description: string;
+  /** The line shown after a removal. */
+  removed: string;
+  /** The file name's stem, for the upload. */
+  fileName: string;
+  shrink: ShrinkOptions;
+}
+
+/** Everything that differs between the logo, the background and the wallpaper. */
 const KINDS = {
   logo: {
     noun: "logo",
-    title: "Logo",
+    shape: "square",
+    scrim: false,
     description: "Shown above the title in place of the anpan icon. PNG, JPEG or WebP, up to 1 MB; a larger picture is shrunk here to at most 512 px first. Removing it brings the anpan icon back.",
+    removed: "The logo was removed: the anpan icon is shown again.",
+    fileName: "logo",
     shrink: {
       maxEdge: 512,
       keepBelowBytes: LOGO_MAX_BYTES,
@@ -32,8 +54,11 @@ const KINDS = {
   },
   background: {
     noun: "background",
-    title: "Background image",
+    shape: "wide",
+    scrim: true,
     description: "Fills the screen behind the sign-in card, under a dark layer that keeps the card and heading readable in the light and the dark theme. PNG, JPEG or WebP, up to 5 MB; it is shrunk here to at most 1920 px on its longer side first, so a large photo does not slow every sign-in.",
+    removed: "The background was removed.",
+    fileName: "background",
     shrink: {
       maxEdge: 1920,
       // Anything over 1 MB is redrawn even when small in pixels: it loads on every sign-in.
@@ -42,7 +67,33 @@ const KINDS = {
       encodings: [{ type: "image/webp", quality: 0.82 }, { type: "image/jpeg", quality: 0.82 }],
     },
   },
-} as const satisfies Record<BrandingImageKind, { noun: string; title: string; description: string; shrink: ShrinkOptions }>;
+  wallpaper: {
+    noun: "wallpaper",
+    shape: "wide",
+    scrim: false,
+    description: "Fills the window behind Home, Files and the App Store, under the veil set below. Signed-in people only: unlike the login screen's picture, it is never served to anyone without a session. PNG, JPEG or WebP, up to 5 MB; it is shrunk here to at most 1920 px on its longer side first.",
+    removed: "The wallpaper was removed: the plain page colour is back.",
+    fileName: "wallpaper",
+    shrink: {
+      maxEdge: WALLPAPER_MAX_EDGE,
+      keepBelowBytes: 1024 * 1024,
+      maxBytes: WALLPAPER_MAX_BYTES,
+      encodings: [{ type: "image/webp", quality: 0.82 }, { type: "image/jpeg", quality: 0.82 }],
+    },
+  },
+} as const satisfies Record<BrandingImageKind | "wallpaper", SlotSpec>;
+
+/** What an upload or a removal is answered with: the view to adopt, or the server's refusal. */
+interface SlotAnswer<V> {
+  data: V | null;
+  error: { value: unknown } | null;
+}
+
+/** The two requests a slot makes. */
+export interface SlotEndpoint<V> {
+  put: (file: File) => Promise<SlotAnswer<V>>;
+  remove: () => Promise<SlotAnswer<V>>;
+}
 
 /** The darkening layer over a background, so a preview shows what the screen will. */
 function Scrim() {
@@ -67,7 +118,44 @@ export function BrandingImageSlot({ kind, current, onChanged, onPending }: {
   onChanged: (view: BrandingView | undefined) => void;
   onPending?: (url: string | null) => void;
 }) {
-  const spec = KINDS[kind];
+  const endpoint = kind === "logo" ? api.api.settings.branding.logo : api.api.settings.branding.background;
+  return (
+    <ImageSlot
+      spec={KINDS[kind]}
+      current={current}
+      onChanged={onChanged}
+      onPending={onPending}
+      endpoint={{ put: file => endpoint.put({ file }), remove: () => endpoint.delete() }}
+    />
+  );
+}
+
+/** The app's wallpaper: the same slot, with its own limits and its own endpoints. */
+export function WallpaperSlot({ current, onChanged, onPending }: {
+  current: string | null;
+  onChanged: (view: AppearanceAdminView | undefined) => void;
+  onPending?: (url: string | null) => void;
+}) {
+  const endpoint = api.api.settings.appearance.wallpaper;
+  return (
+    <ImageSlot
+      spec={KINDS.wallpaper}
+      current={current}
+      onChanged={onChanged}
+      onPending={onPending}
+      endpoint={{ put: file => endpoint.put({ file }), remove: () => endpoint.delete() }}
+    />
+  );
+}
+
+/** The engine behind both: everything about one image that does not depend on which it is. */
+function ImageSlot<V>({ spec, current, onChanged, onPending, endpoint }: {
+  spec: SlotSpec;
+  current: string | null;
+  onChanged: (view: V | undefined) => void;
+  onPending?: (url: string | null) => void;
+  endpoint: SlotEndpoint<V>;
+}) {
   const [preview, setPreview] = useState<{ blob: Blob; url: string } | null>(null);
   const [busy, setBusy] = useState<"prepare" | "upload" | "remove" | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
@@ -88,8 +176,6 @@ export function BrandingImageSlot({ kind, current, onChanged, onPending }: {
     onPendingRef.current?.(preview?.url ?? null);
   }, [preview]);
   useEffect(() => () => onPendingRef.current?.(null), []);
-
-  const endpoint = kind === "logo" ? api.api.settings.branding.logo : api.api.settings.branding.background;
 
   const onPick = async (file: File | undefined) => {
     // Cleared at once so picking the same file again still fires a change.
@@ -119,8 +205,8 @@ export function BrandingImageSlot({ kind, current, onChanged, onPending }: {
     setError("");
     try {
       const extension = preview.blob.type === "image/jpeg" ? "jpg" : preview.blob.type.replace("image/", "") || "png";
-      const file = new File([preview.blob], `${kind}.${extension}`, { type: preview.blob.type });
-      const { data, error: failed } = await endpoint.put({ file });
+      const file = new File([preview.blob], `${spec.fileName}.${extension}`, { type: preview.blob.type });
+      const { data, error: failed } = await endpoint.put(file);
       if (failed) {
         setError((failed.value as { error?: string } | null)?.error ?? `Could not upload the ${spec.noun}`);
         return;
@@ -140,13 +226,13 @@ export function BrandingImageSlot({ kind, current, onChanged, onPending }: {
     setError("");
     setDone("");
     try {
-      const { data, error: failed } = await endpoint.delete();
+      const { data, error: failed } = await endpoint.remove();
       if (failed) {
         setError((failed.value as { error?: string } | null)?.error ?? `Could not remove the ${spec.noun}`);
         return;
       }
       setConfirmRemove(false);
-      setDone(kind === "logo" ? "The logo was removed: the anpan icon is shown again." : "The background was removed.");
+      setDone(spec.removed);
       onChanged(data ?? undefined);
     } catch (e) {
       setError(e instanceof Error ? e.message : `Could not remove the ${spec.noun}`);
@@ -160,21 +246,21 @@ export function BrandingImageSlot({ kind, current, onChanged, onPending }: {
   return (
     <div className="flex flex-col gap-3">
       <div className="flex items-start gap-4 flex-wrap">
-        {kind === "logo" ? (
+        {spec.shape === "square" ? (
           <div className="size-20 shrink-0 flex items-center justify-center rounded-lg border border-gray-800 bg-gray-950">
             {shown
-              ? <img src={shown} alt={preview ? "Preview of the new logo" : "The current logo"} className="size-16 object-contain" />
+              ? <img src={shown} alt={preview ? `Preview of the new ${spec.noun}` : `The current ${spec.noun}`} className="size-16 object-contain" />
               : <AnpanLogo size={48} label="The anpan icon, shown while there is no logo" />}
           </div>
         ) : (
           <div className="relative w-48 max-w-full aspect-video shrink-0 overflow-hidden rounded-lg border border-gray-800 bg-gray-950 flex items-center justify-center">
             {shown ? (
               <>
-                <img src={shown} alt={preview ? "Preview of the new background" : "The current background"} className="absolute inset-0 size-full object-cover" />
-                <Scrim />
+                <img src={shown} alt={preview ? `Preview of the new ${spec.noun}` : `The current ${spec.noun}`} className="absolute inset-0 size-full object-cover" />
+                {spec.scrim && <Scrim />}
               </>
             ) : (
-              <span className="px-2 text-center text-[11px] text-gray-500">No background: the plain page colour</span>
+              <span className="px-2 text-center text-[11px] text-gray-500">No {spec.noun}: the plain page colour</span>
             )}
           </div>
         )}

@@ -58,7 +58,7 @@ function ClipboardWidget() {
           <p key={p} className="text-[10px] text-gray-600 truncate text-right">{p.split("/").pop()}</p>
         ))}
         {clipboard.paths.length > 4 && (
-          <p className="text-[10px] text-gray-700">+{clipboard.paths.length - 4} more</p>
+          <p className="text-[10px] text-gray-600">+{clipboard.paths.length - 4} more</p>
         )}
       </div>
     </div>
@@ -190,7 +190,7 @@ export function FileInfoPanel({ currentPath, entries, selectedPaths, onOpenSamba
         />
       )}
       {selectedPaths.size === 0 && !clipboard && (
-        <div className="text-[11px] text-gray-700 text-center pt-4">
+        <div className="text-[11px] text-gray-600 text-center pt-4">
           Select a file or folder to see its properties.
         </div>
       )}

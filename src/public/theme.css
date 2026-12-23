@@ -97,6 +97,12 @@
   --color-gray-900: theme(--color-gray-900);
   --color-gray-950: theme(--color-gray-950);
 
+  /* The same two surfaces, kept under a second name. On a page with a wallpaper (wallpaper.css)
+     `--color-gray-900` is redefined as a see-through version of itself, and these are what
+     it, the veil over the picture and the overlays that stay solid are made from. */
+  --solid-gray-900: theme(--color-gray-900);
+  --solid-gray-950: theme(--color-gray-950);
+
   --color-red-900: theme(--color-red-900);
   --color-red-950: theme(--color-red-950);
   --color-amber-900: theme(--color-amber-900);
@@ -187,6 +193,8 @@
   --color-gray-800: #e5e7eb;
   --color-gray-900: #ffffff;
   --color-gray-950: #f3f4f6;
+  --solid-gray-900: #ffffff;
+  --solid-gray-950: #f3f4f6;
 
   /* Dark tints (badges, toasts, the selected file) become pale ones. */
   --color-red-900: theme(--color-red-200);

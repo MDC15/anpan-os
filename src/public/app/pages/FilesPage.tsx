@@ -257,7 +257,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
       />
 
       {/* Toolbar */}
-      <div className="px-3 sm:px-5 py-3 flex flex-wrap items-center gap-2 border-b border-gray-900">
+      <div className="wp-bar px-3 sm:px-5 py-3 flex flex-wrap items-center gap-2 border-b border-gray-900">
         {/* First, above the panel it opens. */}
         <button onClick={togglePanel} title={panelOpen ? "Hide side panel" : "Show side panel"}
           aria-label="Side panel" aria-expanded={panelOpen} aria-controls="files-side"
@@ -437,7 +437,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
           // No top padding under the list: its sticky header has to meet the top edge, as a
           // sticky element stops at the inside of its scroller's padding and rows would show
           // through the gap. The header's own padding keeps the same space before scrolling.
-          className={`flex-1 min-w-0 px-3 sm:px-5 pb-4 overflow-auto ${viewMode === "list" && !loadingDir ? "" : "pt-4"}`}
+          className={`wp-surface flex-1 min-w-0 px-3 sm:px-5 pb-4 overflow-auto ${viewMode === "list" && !loadingDir ? "" : "pt-4"}`}
           onContextMenu={(e) => { e.preventDefault(); setCtxMenu({ x: e.clientX, y: e.clientY, entry: null }); }}
         >
           {loadingDir ? (

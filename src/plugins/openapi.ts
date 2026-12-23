@@ -17,6 +17,7 @@ export const OPENAPI_SPEC_PATH = "/api/openapi.json";
  * - `/api/settings/*` (server settings, the login screen's branding) is refused to every key,
  *   so documenting it would only invite calls that are refused.
  * - `/api/branding/*` is the sign-in page's public read of that branding, for the browser.
+ * - `/api/appearance/*` is the signed-in app's wallpaper, for the browser session only.
  * - `/api/terminal` is a WebSocket for the browser, and takes the browser session only.
  * - `/`, `/*` are the SPA's HTML routes, and `/api/*` is the catch-all 404 for unknown API
  *   paths; none of them is an endpoint.
@@ -26,6 +27,7 @@ const EXCLUDED_PATHS: (string | RegExp)[] = [
   /^\/api\/api-keys(\/|$)/,
   /^\/api\/settings(\/|$)/,
   /^\/api\/branding(\/|$)/,
+  /^\/api\/appearance(\/|$)/,
   /^\/api\/terminal(\/|$)/,
   "/",
   "/*",

@@ -97,3 +97,19 @@ function originRefusal(origin: string, request: Request, allowedOrigins: readonl
   return `Request refused: it came from ${origin}, which is not this server. `
     + "If that is an address you use for anpan-os, add it to server.allowed_origins.";
 }
+
+/**
+ * Why a READ must be refused as cross-site, or null to let it through.
+ *
+ * {@link crossSiteRefusal} lets GET and HEAD through: they change nothing. A private picture
+ * is another matter: an off-site page can embed it (`<img src>`) and the browser sends the
+ * session cookie along when the cookie's SameSite policy allows. Browsers state where a request
+ * came from in `Sec-Fetch-Site`, which page scripts cannot forge: `cross-site` is refused;
+ * `same-origin`, `same-site` and `none` (the address bar, a bookmark) pass, and so does a
+ * request without the header (curl, a script, an older browser), which is no browser page
+ * carrying someone's cookie out of its own site.
+ */
+export function crossSiteReadRefusal(request: Request): string | null {
+  if (request.headers.get("sec-fetch-site")?.trim().toLowerCase() !== "cross-site") return null;
+  return "Request refused: another site may not read this";
+}

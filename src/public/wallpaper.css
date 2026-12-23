@@ -1,0 +1,49 @@
+/*
+ * The wallpaper behind Home, Files and the App Store, and the panels that become see-through
+ * on it.
+ *
+ * The scope is `data-wallpaper`, set by <WallpaperScope> (components/Wallpaper.tsx) on a
+ * wrapper around a page while that page shows the wallpaper, together with two custom
+ * properties it sets there: `--panel-opacity` (a percentage) and `--panel-blur`
+ * (`blur(…)` or `none`). Nothing here applies anywhere else, and no component carries a
+ * conditional class for it.
+ *
+ * How it works, and what it leaves alone:
+ *
+ *  - Panels are see-through by redefining the surface token. Every card, tile and widget is
+ *    `bg-gray-900`, which reads `--color-gray-900`; inside the scope that token is the theme's
+ *    own value mixed with transparent (`--solid-gray-900` is the untouched copy, theme.css).
+ *    Both themes follow, and so does anything that mixes it (`bg-gray-900/60`). Borders and
+ *    text have tokens of their own and stay solid.
+ *  - The page's own colour is dropped from the page root only (`> .bg-gray-950`, the wrapper's
+ *    child): the wallpaper shows through where there is no panel.
+ *  - Regions that have no background of their own but carry text (the top bar, Files' toolbar
+ *    and listing, the App Store's toolbar) opt in with `wp-surface`, or `wp-bar` for a bar
+ *    that holds fixed-position menus: a backdrop blur makes its element the containing block
+ *    of fixed descendants, so a bar must not get one.
+ *  - Overlays stay solid: whatever is `fixed` (dialog backdrops, menus, toasts), a native
+ *    <dialog> (the narrow screen's drawers), role dialog / menu / listbox, and anything marked
+ *    `solid-surface` takes the solid token and no blur back, for itself and everything inside.
+ *    Menus rendered in a portal and the Music Player are outside the scope to begin with.
+ */
+
+[data-wallpaper] {
+  --color-gray-900: color-mix(in srgb, var(--solid-gray-900) var(--panel-opacity, 100%), transparent);
+}
+
+[data-wallpaper] > .bg-gray-950 {
+  background-color: transparent;
+}
+
+[data-wallpaper] :is(.wp-surface, .wp-bar) {
+  background-color: var(--color-gray-900);
+}
+
+[data-wallpaper] :is(.bg-gray-900, .wp-surface) {
+  backdrop-filter: var(--panel-blur, none);
+}
+
+[data-wallpaper] :is(.fixed, dialog, [role="dialog"], [role="menu"], [role="listbox"], .solid-surface) {
+  --color-gray-900: var(--solid-gray-900);
+  --panel-blur: none;
+}

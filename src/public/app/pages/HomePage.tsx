@@ -210,7 +210,7 @@ export function HomePage({ onNavigate }: {
             </div>
             {/* Dragging is the mouse's: touch screens do not drag these tiles. */}
             {sortMode === "custom" && (
-              <span className="text-[10px] text-gray-700 no-hover:hidden">drag tiles to reorder</span>
+              <span className="text-[10px] text-gray-600 no-hover:hidden">drag tiles to reorder</span>
             )}
             <div className="ml-auto relative">
               <input

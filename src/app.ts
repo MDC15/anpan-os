@@ -24,6 +24,8 @@ import { twoFactorPlugin }  from "./plugins/routeTwoFactor";
 import { oidcPlugin }       from "./plugins/routeOidc";
 import { serverSettingsPlugin } from "./plugins/routeServerSettings";
 import { brandingPlugin }   from "./plugins/routeBranding";
+import { appearancePlugin } from "./plugins/routeAppearance";
+import { uploadRefusalResponse } from "./plugins/uploadGuard";
 import { INSTANCE_ID }      from "./lib/instance";
 import { openapiPlugin }    from "./plugins/openapi";
 
@@ -65,6 +67,9 @@ export function createApp(jwtSecret: string) {
   let handle: (request: Request) => Promise<Response> = () => Promise.reject(new Error("app not ready"));
   const app = new Elysia()
     .onError(({ error, code, request }) => {
+      // An image upload turned away before its body was read; see plugins/uploadGuard.
+      const refusal = uploadRefusalResponse(code, error);
+      if (refusal) return refusal;
       // A status thrown on purpose -- `throw status(403, …)`, as the cross-site guard does --
       // is an answer, not a failure. Without this it fell through to the 500 below, so a
       // refusal was reported as a server crash.
@@ -109,6 +114,9 @@ export function createApp(jwtSecret: string) {
     // The login screen's title, logo and background, readable before anyone signs in: the one
     // public plugin that is not under /api/auth. See plugins/routeBranding.ts.
     .use(brandingPlugin)
+    // The signed-in app's wallpaper: the opposite of the branding above, readable by a browser
+    // session only. See plugins/routeAppearance.ts.
+    .use(appearancePlugin(jwtSecret))
     .use(apiPlugin(jwtSecret))
     .use(dockerPlugin(jwtSecret))
     .use(composePlugin(jwtSecret))
