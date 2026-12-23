@@ -33,7 +33,7 @@ import { invalidateOriginCache } from "../plugins/routeDocker";
 import { buildComposeSourceReport, adoptComposeFile, findOrphanServices } from "./compose-source";
 import { updateChecker } from "./update-checker";
 import { EnvFileError, envBackupName, readEnvFile } from "./env-files";
-import { discardEnvBackupAsOwner, recoverEnvFileAsOwner, writeEnvFileAsOwner } from "./file-worker/as-owner";
+import { discardEnvBackupAsOwner, rollbackEnvFileAsOwner, settleEnvFiles, writeEnvFileAsOwner } from "./file-worker/as-owner";
 import { DEFAULT_ENV_FILE, isEnvFileName } from "../constants/env-file";
 import { WorkerUnavailableError } from "./file-worker/client";
 
@@ -127,14 +127,17 @@ function asJobError(err: unknown): never {
 /**
  * Write the env file `name` for a deploy, recorded in `wrote` before it is tried.
  *
- * With `keepBackup` (a redeploy, which may have to roll back), the write leaves its backup of
- * what the file held beside it, and the deploy's rollback puts that back (see
- * restoreFiles), or drops it once the deploy has passed its checks (see discardBackups).
- * A write that fails has already been undone from that backup where it could be, and stays
- * in `wrote` all the same, so the rollback tries again where it could not. Only a refusal is
- * taken out again: an EnvFileError (a link, not a regular file, another hard link, no
- * permission) is decided before a byte is written, and a rollback must not then touch what
- * the deploy never changed.
+ * With `keepBackup` (a redeploy, which may have to roll back), the write leaves its sidecar of
+ * what the file held beside it, and the deploy's rollback puts that back (see restoreFiles),
+ * or drops it once the deploy has passed its checks (see discardBackups). A write that fails
+ * has already been undone from that sidecar where it could be, and stays in `wrote` all the
+ * same, so the rollback tries again where it could not. Only a refusal is taken out again:
+ * an EnvFileError (a link, not a regular file, another hard link, no permission) is decided
+ * before a byte is written, and a rollback must not then touch what the deploy never changed.
+ *
+ * A file the deploy leaves alone because its content is unchanged is never in `wrote`, so a
+ * rollback leaves it alone too; any sidecar an earlier interrupted save left for it was
+ * settled before the deploy read it (see settleForJob).
  */
 async function writeForDeploy(dir: string, name: string, content: string, wrote: string[], keepBackup: boolean): Promise<void> {
   wrote.push(name);
@@ -144,6 +147,22 @@ async function writeForDeploy(dir: string, name: string, content: string, wrote:
     // A refusal, or a worker that could not start, never touched the file: a rollback must not.
     if (err instanceof EnvFileError || err instanceof WorkerUnavailableError) wrote.splice(wrote.lastIndexOf(name), 1);
     asJobError(err);
+  }
+}
+
+/**
+ * Put right the env files of the stack folder `dir` before a job reads them, as Compose
+ * will: a save that was interrupted (its worker killed, the machine gone) leaves a partly
+ * written file, which Compose would otherwise start the stack on. A save that finished and
+ * could not remove its sidecar is only cleaned up. Called by a job that holds the stack, so
+ * no save is under way; and it fails the job rather than going on, since a file that cannot be
+ * put right is not one to start containers from.
+ */
+async function settleForJob(dir: string): Promise<void> {
+  try {
+    await settleEnvFiles(dir);
+  } catch (err) {
+    throw new JobError(`An env file of this stack was left partly written by a save that was interrupted, and could not be put right: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
   }
 }
 
@@ -412,6 +431,11 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
     if (refused) throw new JobError(refused.error);
   }
 
+  // Before anything of the stack's is read: a file an interrupted save left partly written
+  // is put back first, so `previous` (and the rollback built on it) is what the stack really
+  // had, and no stale sidecar outlives this deploy for files it leaves unchanged.
+  if (mode === "redeploy") await settleForJob(dir);
+
   const previous = mode === "redeploy"
     ? { compose: await readIfExists(composePath), env: await readIfExists(envPath) }
     : null;
@@ -499,8 +523,8 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
 /**
  * Put a redeploy's files back as they were before it wrote them: `compose` (null: there was
  * none to put back), and the env files in `wrote`, each from the backup its write kept
- * beside it (see recoverEnvFile): the old content put back in place, or a file the deploy
- * created removed. That is done as the folder's owner, so no old content passes through
+ * beside it (see recoverEnvFile, forced): the old content put back in place, or a file the
+ * deploy created removed. That is done as the folder's owner, so no old content passes through
  * this process, and it is safe to repeat for a file whose failed write was undone already.
  *
  * Every file is attempted whatever happened to the others, as one that cannot be put back
@@ -522,7 +546,7 @@ async function restoreFiles(
     }
   };
 
-  for (const name of wrote) await attempt(name, () => recoverEnvFileAsOwner(dir, name));
+  for (const name of wrote) await attempt(name, () => rollbackEnvFileAsOwner(dir, name));
   if (compose !== null) await attempt(COMPOSE_FILE, () => Bun.write(join(dir, COMPOSE_FILE), compose));
 
   if (failures.length > 0) {
@@ -610,6 +634,8 @@ export async function updatableDir(name: string): Promise<string | null> {
  */
 export async function runStart(ctx: JobContext, name: string, dir: string): Promise<void> {
   ctx.step(`Starting ${name}`);
+  // Compose reads the env files as they are: not one an interrupted save left half-written.
+  await settleForJob(dir);
   // The folders it mounts are held while it starts, as a deploy holds them: a restore of
   // another app replacing one of them must not have this app mount it halfway through.
   const release = await holdBindPaths(name, "start", await resolveConfig(ctx, name, dir));
@@ -643,6 +669,8 @@ async function holdBindPaths(stack: string, what: string, resolved: unknown): Pr
  */
 export async function runUpdate(ctx: JobContext, name: string, dir: string): Promise<void> {
   ctx.step(`Pulling images for ${name}`);
+  // `up` recreates containers from the env files as they are on disk.
+  await settleForJob(dir);
   await ctx.exec([...compose(name, dir), "pull"], dir, "docker compose pull");
   ctx.step(`Restarting ${name} on the new images`);
   await composeUp(ctx, name, dir);

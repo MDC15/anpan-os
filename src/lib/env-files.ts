@@ -15,10 +15,12 @@
  * ACLs, and a new one is 0600, owned by the stack folder's owner.
  *
  * A write in place that stops part way (its worker killed, the machine gone) leaves new bytes
- * over the start of the old. So before it touches the file, a write keeps what the file held
- * in a hidden backup beside it ({@link envBackupName}), made by the writer under its own
- * rights, and removes it once done; {@link recoverEnvFile} puts a backup that is still there
- * back. Nothing of the old content ever leaves the folder or the writer.
+ * over the start of the old. So before it touches the file, a write keeps both what the file
+ * held and what it is about to hold in a hidden sidecar beside it ({@link envBackupName}),
+ * made by the writer under its own rights. The writer never removes it: whoever asked for the
+ * write does, once the write is verified (or {@link recoverEnvFile} puts the old content back).
+ * The sidecar says what the file was, what it should become, and so what state it is in
+ * ({@link classifyEnvBackup}). Nothing of it ever leaves the folder or the writer.
  *
  * Writes and removals in a folder that belongs to another user run in a file worker as that
  * user (see file-worker/as-owner), so the kernel holds them to that user's rights. These
@@ -68,7 +70,11 @@ export async function readEnvFile(dir: string, name: string): Promise<string | n
   return bytes === null ? null : bytes.toString("utf8");
 }
 
-/** {@link readEnvFile}, as the bytes on disk: for comparing with what was written. */
+/**
+ * {@link readEnvFile}, as the bytes on disk: for comparing with what was written. With
+ * `maxBytes`, a file that holds more is refused, and at most `maxBytes + 1` bytes are ever
+ * read from it.
+ */
 export async function readEnvFileBytes(dir: string, name: string, maxBytes?: number): Promise<Buffer | null> {
   assertEnvFileName(name);
   let handle;
@@ -83,23 +89,37 @@ export async function readEnvFileBytes(dir: string, name: string, maxBytes?: num
   try {
     const info = await handle.stat();
     if (!info.isFile()) throw notRegular(name);
-    // A read-back only needs what was written: a file grown beyond it (by its owner, who
-    // controls the worker) is refused by its size, before anything is loaded.
-    if (maxBytes !== undefined && info.size > maxBytes) throw new Error(`${name} is larger than what was written to it`);
-    return await handle.readFile();
+    if (maxBytes === undefined) return await handle.readFile();
+    const bytes = await readBounded(handle, maxBytes);
+    if (bytes === null) throw new Error(`${name} is larger than what was written to it`);
+    return bytes;
   } finally {
     await handle.close();
   }
 }
 
-/** What {@link writeEnvFile} is asked to do beyond the write itself. */
-export interface EnvWriteOptions {
-  /**
-   * Leave the backup of what the file held in place after a successful write, for a deploy
-   * to roll back with {@link recoverEnvFile} or drop once it has succeeded. A plain save
-   * removes it as soon as the write is done.
-   */
-  keepBackup?: boolean;
+/** How much of a file is asked of the kernel at a time by {@link readBounded}. */
+const READ_CHUNK = 64 * 1024;
+
+/**
+ * The whole content of the file open as `handle`, or null when it holds more than
+ * `maxBytes`. The limit applies to the reads themselves, not to a size looked at first: the
+ * file's owner may grow it at any moment, and what is asked for is never more than
+ * `maxBytes + 1` bytes in all, so nothing larger is loaded.
+ */
+async function readBounded(handle: FileHandle, maxBytes: number): Promise<Buffer | null> {
+  const limit = maxBytes + 1;
+  const chunks: Buffer[] = [];
+  let total = 0;
+  while (total < limit) {
+    const want = Math.min(READ_CHUNK, limit - total);
+    const chunk = Buffer.allocUnsafe(want);
+    const { bytesRead } = await handle.read(chunk, 0, want, total);
+    if (bytesRead === 0) break;
+    chunks.push(chunk.subarray(0, bytesRead));
+    total += bytesRead;
+  }
+  return total > maxBytes ? null : Buffer.concat(chunks, total);
 }
 
 /**
@@ -112,24 +132,26 @@ export interface EnvWriteOptions {
  * O_NOFOLLOW refuses a link even one swapped in a moment ago, and a second hard link,
  * which a link to a file elsewhere would be, is refused: writing through it would change
  * that other file. The new content is written over the old and the file cut to its length,
- * then synced; should that fail midway, the old content is put back.
+ * then synced.
  *
  * A new file is created with O_CREAT|O_EXCL|O_NOFOLLOW, which fails on anything already at
  * that name, a link included, so the handle is on a file this call made. It is 0600, and
  * given to the stack folder's owner where this process may do that (see giveOwner).
  *
- * Before the file is touched, what it held (or that there was none) is kept in its backup
- * beside it (see makeBackup), so a write that cannot finish, or put the old content back
- * itself, can still be undone by {@link recoverEnvFile}. A backup already there is left from
- * a write that was never acknowledged, and is recovered first.
+ * Before the file is touched, what it held (or that there was none) and what it is to hold
+ * are kept in its sidecar beside it (see makeBackup). The sidecar is always left: a write
+ * that fails part way does not try to undo itself (its own failed undo would leave the file
+ * in a state nothing could tell from a hand edit), and one that succeeds is not yet known to
+ * have, until its caller has checked it. The caller removes the sidecar once it has
+ * ({@link recoverEnvFile} with `discard`), or puts the old content back with `force`. One
+ * already there is from a write whose caller never got to either, and is settled first.
  *
  * In a folder of another user's this runs in a file worker as that user (see
  * file-worker/as-owner), so whatever a trick in the folder could make it do, its author
  * could have done.
  */
-export async function writeEnvFile(dir: string, name: string, content: string, options: EnvWriteOptions = {}): Promise<void> {
+export async function writeEnvFile(dir: string, name: string, content: string): Promise<void> {
   assertEnvFileName(name);
-  const keep = options.keepBackup ?? false;
   await recoverEnvFile(dir, name);
   const target = join(dir, name);
   const bytes = Buffer.from(content, "utf8");
@@ -137,49 +159,54 @@ export async function writeEnvFile(dir: string, name: string, content: string, o
   // times; a folder where that keeps happening is someone's doing, and the save gives up.
   for (let attempt = 0; attempt < 3; attempt++) {
     const existing = await openExisting(target, name);
-    if (existing) return replaceInPlace(existing, dir, name, bytes, keep);
-    // Recorded before the file exists, so a write stopped after creating it removes it again.
-    const backup = await makeBackup(dir, name, null);
+    if (existing) return replaceInPlace(existing, dir, name, bytes);
+    // Recorded before the file exists, so a write stopped after creating it can remove it again.
+    const backup = await makeBackup(dir, name, null, bytes);
     let created: FileHandle | null;
     try {
       created = await createNew(dir, target, name);
     } catch (err) {
-      await dropBackup(backup).catch(() => {});
+      // Nothing was written. Dropped unless the new file may still be there: then the sidecar
+      // is what removes it.
+      const left = await lstat(target).then(() => true, (e: unknown) => errnoOf(e) !== "ENOENT");
+      if (left) await backup.handle.close().catch(() => {});
+      else await dropBackup(backup).catch(() => {});
       throw err;
     }
-    if (created) return fillNew(created, target, bytes, backup, keep);
+    if (created) return fillNew(created, bytes, backup);
     await dropBackup(backup);
   }
   throw new EnvFileError(`${name} kept changing while it was saved; it was not saved`, 422);
 }
 
-/** The hidden file in which a write keeps what the env file `name` held until it is done. */
+/** The hidden file in which a write keeps what the env file `name` held, and will hold, until it is checked. */
 export function envBackupName(name: string): string {
   // Not ending in .env, so it is never listed, read or written as an env file itself.
   return `.${name}.anpan-backup`;
 }
 
 /**
- * First line of a backup: this tag, then `present <length>` with the old bytes after it, or
- * `absent 0` for a file that did not exist. The length tells a whole backup from one cut
- * short while it was made, which is safe to drop: the env file is not touched until its
- * backup is whole and synced.
+ * First line of a sidecar: this tag, then `present <old length> <new length>`, with the old
+ * bytes and then the new after it; or `absent 0 <new length>` and the new bytes, for a file
+ * that did not exist. The lengths tell a whole sidecar from one cut short while it was made,
+ * which is safe to drop: the env file is not touched until its sidecar is whole and synced.
  */
-const BACKUP_TAG = "anpan-env-backup/1";
+const BACKUP_TAG = "anpan-env-backup/2";
 
-/** A backup this call made, still open, so it is removed only while it is still the same file. */
+/** A sidecar this call made, still open, so it is removed only while it is still the same file. */
 interface Backup {
   path: string;
   handle: FileHandle;
 }
 
 /**
- * Make the backup of the env file `name` in `dir`: `before`, its bytes, or null when there
- * is no such file yet. O_CREAT|O_EXCL|O_NOFOLLOW, so it is a regular file this call made,
- * never anything already at that name; 0600 and the writer's own, whoever the env file's
- * owner is. Written whole, synced, and its folder entry synced, before it is returned.
+ * Make the sidecar of the env file `name` in `dir`: `before`, its bytes (null when there
+ * is no such file yet), and `next`, what the write is about to make it. O_CREAT|O_EXCL|
+ * O_NOFOLLOW, so it is a regular file this call made, never anything already at that name;
+ * 0600 and the writer's own, whoever the env file's owner is. Written whole, synced, and its
+ * folder entry synced, before it is returned.
  */
-async function makeBackup(dir: string, name: string, before: Buffer | null): Promise<Backup> {
+async function makeBackup(dir: string, name: string, before: Buffer | null, next: Buffer): Promise<Backup> {
   const backupName = envBackupName(name);
   const path = join(dir, backupName);
   let handle: FileHandle;
@@ -199,8 +226,8 @@ async function makeBackup(dir: string, name: string, before: Buffer | null): Pro
   const backup = { path, handle };
   try {
     await handle.chmod(NEW_FILE_MODE);
-    const header = Buffer.from(`${BACKUP_TAG} ${before === null ? "absent 0" : `present ${before.length}`}\n`, "latin1");
-    const bytes = before === null ? header : Buffer.concat([header, before]);
+    const header = Buffer.from(`${BACKUP_TAG} ${before === null ? "absent 0" : `present ${before.length}`} ${next.length}\n`, "latin1");
+    const bytes = Buffer.concat(before === null ? [header, next] : [header, before, next]);
     for (let done = 0; done < bytes.length;) {
       const { bytesWritten } = await handle.write(bytes, done, bytes.length - done, done);
       done += bytesWritten;
@@ -214,7 +241,10 @@ async function makeBackup(dir: string, name: string, before: Buffer | null): Pro
   }
 }
 
-/** Remove a backup this call made, if it is still the file it made, and close it. */
+/**
+ * Remove a sidecar this call made, if it is still the file it made, and close it. A sidecar
+ * that cannot be removed is an error, not a removal: callers must not report it gone.
+ */
 async function dropBackup(backup: Backup): Promise<void> {
   try {
     await removeIfOurs(backup.path, backup.handle);
@@ -224,8 +254,8 @@ async function dropBackup(backup: Backup): Promise<void> {
 }
 
 /**
- * Sync the folder `dir`, so a backup's name outlasts a power cut along with its content.
- * Best effort: some filesystems refuse to sync a folder, and the backup is there for the
+ * Sync the folder `dir`, so a sidecar's name outlasts a power cut along with its content.
+ * Best effort: some filesystems refuse to sync a folder, and the sidecar is there for the
  * far likelier case of a writer killed with the machine still up.
  */
 async function syncFolder(dir: string): Promise<void> {
@@ -238,36 +268,98 @@ async function syncFolder(dir: string): Promise<void> {
   }
 }
 
-/** A backup's content: the bytes the env file held (null: it did not exist), or null when it was never finished. */
-function parseBackup(bytes: Buffer): { before: Buffer | null } | null {
-  const end = bytes.indexOf(0x0a);
-  if (end < 0 || end > 64) return null;
-  const [tag, kind, length, ...rest] = bytes.subarray(0, end).toString("latin1").split(" ");
-  if (tag !== BACKUP_TAG || rest.length > 0 || length === undefined || !/^\d+$/.test(length)) return null;
-  const body = bytes.subarray(end + 1);
-  if (body.length !== Number(length)) return null;
-  if (kind === "absent") return body.length === 0 ? { before: null } : null;
-  return kind === "present" ? { before: body } : null;
+/** What a whole sidecar holds: the bytes the env file held (null: it did not exist), and what it was to hold. */
+interface BackupContent {
+  old: Buffer | null;
+  next: Buffer;
 }
 
-/** What {@link recoverEnvFile} found and did. */
-export type Recovery = "none" | "restored" | "removed" | "discarded";
+/** A sidecar's content, or null when it is not a whole one (cut short while it was made, or not one at all). */
+function parseBackup(bytes: Buffer): BackupContent | null {
+  const end = bytes.indexOf(0x0a);
+  if (end < 0 || end > 96) return null;
+  const [tag, kind, oldLength, newLength, ...rest] = bytes.subarray(0, end).toString("latin1").split(" ");
+  if (tag !== BACKUP_TAG || rest.length > 0 || oldLength === undefined || newLength === undefined) return null;
+  if (!/^\d+$/.test(oldLength) || !/^\d+$/.test(newLength)) return null;
+  const body = bytes.subarray(end + 1);
+  const oldN = Number(oldLength);
+  const newN = Number(newLength);
+  if (body.length !== oldN + newN) return null;
+  if (kind === "absent") return oldN === 0 ? { old: null, next: body } : null;
+  return kind === "present" ? { old: body.subarray(0, oldN), next: body.subarray(oldN) } : null;
+}
 
 /**
- * Undo an unfinished write of the env file `name` in `dir` from the backup it kept beside
- * it: put back the bytes it held, in place, or remove the file it was creating. Then remove
- * the backup. Nothing to do when there is no backup. With `discard`, the backup is removed
- * without being used: a deploy that kept it has succeeded.
+ * What an env file's state is, given the sidecar of the write that last touched it: the
+ * bytes it held before (`old`, null when the write was creating it) and was to hold after
+ * (`next`), and the file as found (`file`, null when there is none).
+ *
+ * - `finished`: the file is `next`; the write was done, and only its sidecar was left.
+ * - `interrupted`: the file is what an in-place write that stopped part way leaves, and only
+ *   that: `next`'s first bytes over the rest of `old` (so it includes "not begun" and
+ *   "written, not yet cut to length"). For a created file, nothing or a start of `next`.
+ * - `changed`: anything else. Someone changed the file since, and it is not this write's to
+ *   undo.
+ *
+ * Pure, so that every state can be tried; see recoverEnvFile for what is done about each.
+ */
+export function classifyEnvBackup(file: Buffer | null, old: Buffer | null, next: Buffer): "finished" | "interrupted" | "changed" {
+  if (file !== null && file.equals(next)) return "finished";
+  if (old === null) {
+    if (file === null) return "interrupted";
+    return next.subarray(0, file.length).equals(file) ? "interrupted" : "changed";
+  }
+  if (file === null) return "changed";
+  // `next` was written from the start: the file holds it as far as the two agree, and the
+  // rest must be exactly what was there before.
+  let agree = 0;
+  const shared = Math.min(file.length, next.length);
+  while (agree < shared && file[agree] === next[agree]) agree++;
+  return file.subarray(agree).equals(old.subarray(agree)) ? "interrupted" : "changed";
+}
+
+/**
+ * What {@link recoverEnvFile} found and did: nothing to do (`none`), the old content put back
+ * or the created file removed (`restored`, `removed`), the write found finished (`finished`),
+ * the file found changed since and left alone (`changed`), or the sidecar only dropped
+ * (`discarded`).
+ */
+export type Recovery = "none" | "restored" | "removed" | "finished" | "changed" | "discarded";
+
+/** What {@link recoverEnvFile} may be asked to do beyond settling. */
+export interface RecoverOptions {
+  /** Remove the sidecar without touching the file: the write it kept has been checked. */
+  discard?: boolean;
+  /**
+   * Put the old content back whatever the file holds now (or remove the file the write
+   * created), for a write that failed, or a deploy that is rolled back. Not used to settle
+   * what an interrupted write left: that goes by what the file holds (see classifyEnvBackup).
+   */
+  force?: boolean;
+}
+
+/**
+ * Settle the sidecar of the env file `name` in `dir`, if there is one, and remove it.
+ *
+ * Without `force`, by the state the file is in (see {@link classifyEnvBackup}):
+ * - finished: nothing is touched; only the sidecar goes. A redeploy that succeeded but could
+ *   not remove its sidecar is not undone by it later.
+ * - interrupted: the old bytes are put back in place (or the created file removed).
+ * - changed: left alone, with a warning, and the sidecar goes: it describes a write that is
+ *   not the file's latest.
+ *
+ * With `force`, the old bytes are put back whatever the file holds. With `discard`, only the
+ * sidecar is removed.
  *
  * Every byte is read and written by this process with its own rights (the folder owner's,
- * in a worker), so a backup tells nobody anything its reader could not read already. The
- * backup must be what a write made: a regular file with no other hard link, owned by this
- * process's user. Anything else at that name is refused, never read or followed. A backup
- * cut short while it was made is dropped: the file was not touched yet.
+ * in a worker), so a sidecar tells nobody anything its reader could not read already. It
+ * must be what a write made: a regular file with no other hard link, owned by this
+ * process's user. Anything else at that name is refused, never read or followed. One cut
+ * short while it was made is dropped: the file was not touched yet.
  *
- * Safe to repeat: stopped part way, the backup is still there for the next attempt.
+ * Safe to repeat: stopped part way, the sidecar is still there for the next attempt.
  */
-export async function recoverEnvFile(dir: string, name: string, options: { discard?: boolean } = {}): Promise<Recovery> {
+export async function recoverEnvFile(dir: string, name: string, options: RecoverOptions = {}): Promise<Recovery> {
   assertEnvFileName(name);
   const backupName = envBackupName(name);
   const path = join(dir, backupName);
@@ -290,21 +382,80 @@ export async function recoverEnvFile(dir: string, name: string, options: { disca
     if (!info.isFile() || info.nlink > 1 || info.uid !== process.geteuid?.()) throw stray();
     const backup = parseBackup(await handle.readFile());
     let outcome: Recovery = "discarded";
-    if (backup && !options.discard) {
-      if (backup.before === null) {
-        // rm acts on the entry itself: whatever is at the name now is removed, not followed.
-        await rm(join(dir, name), { force: true });
-        outcome = "removed";
-      } else {
-        await restoreBytes(dir, name, backup.before);
-        outcome = "restored";
-      }
-    }
+    if (backup && !options.discard) outcome = options.force ? await putBack(dir, name, backup) : await settle(dir, name, backup);
     await removeIfOurs(path, handle);
     return outcome;
   } finally {
     await handle.close().catch(() => {});
   }
+}
+
+/** Make the env file what a write found it before (or remove what it created). */
+async function putBack(dir: string, name: string, backup: BackupContent): Promise<Recovery> {
+  if (backup.old === null) {
+    // rm acts on the entry itself: whatever is at the name now is removed, not followed.
+    await rm(join(dir, name), { force: true });
+    return "removed";
+  }
+  await restoreBytes(dir, name, backup.old);
+  return "restored";
+}
+
+/** Do what the state of the env file `name` calls for, given the sidecar of its last write. */
+async function settle(dir: string, name: string, backup: BackupContent): Promise<Recovery> {
+  const { old, next } = backup;
+  // The file can only be `next`, or a mixture of `next` and `old`, so nothing longer is
+  // either; it is not loaded.
+  const current = await readCurrent(dir, name, Math.max(old?.length ?? 0, next.length));
+  const verdict = current === "other" ? "changed" : classifyEnvBackup(current, old, next);
+  if (verdict === "finished") return "finished";
+  if (verdict === "changed") {
+    console.warn(`[env-files] ${name} changed since an earlier save of it was interrupted: it was left as it is`);
+    return "changed";
+  }
+  if (old !== null && current !== "other" && current?.equals(old)) return "restored";
+  return putBack(dir, name, backup);
+}
+
+/**
+ * The env file `name` as it is, for judging its state: its bytes, null when it is not there,
+ * or `other` when it is a link, not a regular file, or larger than `maxBytes` (then it is not
+ * anything a write of ours leaves).
+ */
+async function readCurrent(dir: string, name: string, maxBytes: number): Promise<Buffer | null | "other"> {
+  let handle: FileHandle;
+  try {
+    handle = await open(join(dir, name), constants.O_RDONLY | SAFE_OPEN);
+  } catch (err) {
+    const code = errnoOf(err);
+    if (code === "ENOENT") return null;
+    if (code === "ELOOP" || code === "EMLINK" || code === "EISDIR" || code === "ENXIO") return "other";
+    throw err;
+  }
+  try {
+    if (!(await handle.stat()).isFile()) return "other";
+    return (await readBounded(handle, maxBytes)) ?? "other";
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+/**
+ * The env files in `dir` that have a sidecar beside them, by the env file's name: a write of
+ * them that nobody has settled. Found by the sidecar's name, so a created file that is gone
+ * is named too.
+ */
+export async function envNamesWithBackup(dir: string): Promise<string[]> {
+  const entries = await readdir(dir).catch((err: unknown) => {
+    if (errnoOf(err) === "ENOENT" || errnoOf(err) === "ENOTDIR") return [] as string[];
+    throw err;
+  });
+  const names: string[] = [];
+  for (const entry of entries) {
+    const name = /^\.(.+)\.anpan-backup$/.exec(entry)?.[1];
+    if (name !== undefined && isEnvFileName(name)) names.push(name);
+  }
+  return sortEnvFiles(names);
 }
 
 /** Make `bytes` the content of the env file `name` in `dir` again, in place, or as a new file if it is gone. */
@@ -370,25 +521,20 @@ async function assertWritableInPlace(handle: FileHandle, name: string): Promise<
 }
 
 /**
- * Write `bytes` over the file open as `handle`, which is closed after, keeping what it held
- * in its backup until done (see writeEnvFile).
+ * Write `bytes` over the file open as `handle`, which is closed after, with what it held and
+ * what it is to hold kept in its sidecar first (see writeEnvFile). A failure leaves both.
  */
-async function replaceInPlace(handle: FileHandle, dir: string, name: string, bytes: Buffer, keep: boolean): Promise<void> {
+async function replaceInPlace(handle: FileHandle, dir: string, name: string, bytes: Buffer): Promise<void> {
   try {
     await assertWritableInPlace(handle, name);
     const before = await handle.readFile();
-    const backup = await makeBackup(dir, name, before);
+    const backup = await makeBackup(dir, name, before, bytes);
+    // Closed, not removed, whatever happens: see writeEnvFile.
     try {
       await writeAll(handle, bytes);
-    } catch (err) {
-      // Put back here when possible. When not, the backup stays, for recoverEnvFile.
-      const putBack = await writeAll(handle, before).then(() => true, () => false);
-      if (putBack) await dropBackup(backup).catch(() => {});
-      else await backup.handle.close().catch(() => {});
-      throw err;
+    } finally {
+      await backup.handle.close().catch(() => {});
     }
-    if (keep) await backup.handle.close().catch(() => {});
-    else await dropBackup(backup);
   } finally {
     await handle.close();
   }
@@ -426,41 +572,42 @@ async function createNew(dir: string, target: string, name: string): Promise<Fil
     await handle.chmod(NEW_FILE_MODE);
     return handle;
   } catch (err) {
-    await removeIfOurs(target, handle);
+    // The original failure is what is reported; a file that stays is dealt with by the
+    // sidecar of the write that asked for it.
+    await removeIfOurs(target, handle).catch(() => {});
     await handle.close().catch(() => {});
     throw err;
   }
 }
 
 /**
- * Fill the new file open as `handle` with `bytes`; on failure, remove it again. `backup`
- * records that it did not exist, and goes with it (or stays, when `keep`).
+ * Fill the new file open as `handle` with `bytes`. Its sidecar, which records that it did not
+ * exist, stays whatever happens, and with it the means to remove the file again.
  */
-async function fillNew(handle: FileHandle, target: string, bytes: Buffer, backup: Backup, keep: boolean): Promise<void> {
+async function fillNew(handle: FileHandle, bytes: Buffer, backup: Backup): Promise<void> {
   try {
     await writeAll(handle, bytes);
-  } catch (err) {
-    // Removed here when possible. When not, the backup stays, for recoverEnvFile.
-    const removed = await removeIfOurs(target, handle).then(() => true, () => false);
-    if (removed) await dropBackup(backup).catch(() => {});
-    else await backup.handle.close().catch(() => {});
-    throw err;
   } finally {
     await handle.close().catch(() => {});
+    await backup.handle.close().catch(() => {});
   }
-  if (keep) await backup.handle.close().catch(() => {});
-  else await dropBackup(backup);
 }
 
 /**
  * Remove `target` if it is still the file open as `handle`. Once the handle is closed its
- * stat is gone, so this is called with it open, or after a failed close, when it may no
- * longer answer: then nothing is removed.
+ * stat is gone, so this is called with it open.
+ *
+ * Only a name that is not there is taken as removed: any other failure to look (an error
+ * from either stat, or from the removal itself) is thrown, so that a caller reporting a
+ * clean-up does not report one that did not happen.
  */
 async function removeIfOurs(target: string, handle: FileHandle): Promise<void> {
-  const mine = await handle.stat().catch(() => null);
-  const now = await lstat(target).catch(() => null);
-  if (mine && now && mine.dev === now.dev && mine.ino === now.ino) await rm(target, { force: true });
+  const mine = await handle.stat();
+  const now = await lstat(target).catch((err: unknown) => {
+    if (errnoOf(err) === "ENOENT") return null;
+    throw err;
+  });
+  if (now && mine.dev === now.dev && mine.ino === now.ino) await rm(target, { force: true });
 }
 
 /**

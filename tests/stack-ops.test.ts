@@ -9,7 +9,8 @@ import { test, expect, describe, afterEach, afterAll, beforeEach, spyOn } from "
 import { join } from "node:path";
 import { rm, stat, readdir } from "node:fs/promises";
 import { JobManager, processRunner, type JobContext, type JobSummary } from "../src/lib/jobs";
-import { runDeploy, checkInstall, checkRedeploy, runUpdate, runUpdateAll, runMigrate, runRepair, stackDir, ownerFor, type DeployRequest } from "../src/lib/stack-ops";
+import { runDeploy, checkInstall, checkRedeploy, runStart, runUpdate, runUpdateAll, runMigrate, runRepair, stackDir, ownerFor, type DeployRequest } from "../src/lib/stack-ops";
+import { envBackupName, writeEnvFile } from "../src/lib/env-files";
 import { chmod, mkdir, symlink, writeFile } from "node:fs/promises";
 import * as composeSource from "../src/lib/compose-source";
 import { StackStore } from "../src/stores/stack-store";
@@ -23,7 +24,7 @@ afterEach(() => { while (spies.length) spies.pop()!.mockRestore(); });
 
 // The stack folders these tests write live in the test runtime directory, which persists.
 afterAll(async () => {
-  for (const name of ["ops-install", "ops-redeploy", "ops-u1", "ops-u2", "ops-migrate"]) {
+  for (const name of ["ops-install", "ops-redeploy", "ops-u1", "ops-u2", "ops-migrate", "ops-settle"]) {
     await rm(stackDir(name), { recursive: true, force: true });
     await StackStore.delete(name);
   }
@@ -519,6 +520,138 @@ describe("update-all", () => {
     expect(job.status).toBe("failed");
     expect((await UpdateCheckStore.outdated()).map(r => r.stack)).toEqual(["ops-u1"]);
     await UpdateCheckStore.purge();
+  });
+});
+
+/**
+ * A save that was interrupted: the file as a worker killed `written` bytes into writing
+ * `next` over `old` leaves it, with the sidecar the write made beside it.
+ */
+async function interruptedSave(dir: string, name: string, old: string, next: string, written = 4): Promise<void> {
+  await Bun.write(join(dir, name), old);
+  await writeEnvFile(dir, name, next);
+  await Bun.write(join(dir, name), next.slice(0, written) + old.slice(written));
+}
+
+describe("env files an interrupted save left half-written are put right before anything uses them", () => {
+  const name = "ops-settle";
+  const dir = stackDir(name);
+  const OLD = "OLD=1\nKEEP=2\nAND=a longer tail\n";
+  const NEXT = "NEW=1\nHALF=written\n";
+  beforeEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+    await Bun.write(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
+    await interruptedSave(dir, ".env", OLD, NEXT);
+  });
+
+  /** What .env holds at each Compose command the job runs, with the command. */
+  function watchEnv(): string[] {
+    const seen: string[] = [];
+    const look = async (argv: string[], cwd: string) => { seen.push(`${record(argv)} <- ${JSON.stringify(await Bun.file(join(cwd, ".env")).text())}`); };
+    spies.push(spyOn(processRunner, "capture").mockImplementation(async (argv, opts) => {
+      await look(argv, opts.cwd);
+      return { code: 0, stdout: JSON.stringify(resolved), stderr: "" };
+    }));
+    spies.push(spyOn(processRunner, "run").mockImplementation(async (argv, opts) => {
+      await look(argv, opts.cwd);
+      return 0;
+    }));
+    return seen;
+  }
+
+  test("a start settles them before Compose reads the files", async () => {
+    const seen = watchEnv();
+    const { job } = await runJob(ctx => runStart(ctx, name, dir));
+    expect(job.status).toBe("done");
+    expect(seen).toEqual([
+      `compose -p ${name} config --format json <- ${JSON.stringify(OLD)}`,
+      `compose -p ${name} up -d <- ${JSON.stringify(OLD)}`,
+    ]);
+    expect(await readdir(dir)).not.toContain(envBackupName(".env"));
+  });
+
+  test("an update settles them before it pulls and recreates", async () => {
+    const seen = watchEnv();
+    const { job } = await runJob(ctx => runUpdate(ctx, name, dir));
+    expect(job.status).toBe("done");
+    expect(seen).toEqual([
+      `compose -p ${name} pull <- ${JSON.stringify(OLD)}`,
+      `compose -p ${name} up -d <- ${JSON.stringify(OLD)}`,
+    ]);
+  });
+
+  test("an update of several settles each stack's", async () => {
+    const seen = watchEnv();
+    const { job } = await runJob(ctx => runUpdateAll(ctx, [name]));
+    expect(job.status).toBe("done");
+    expect(seen[0]).toBe(`compose -p ${name} pull <- ${JSON.stringify(OLD)}`);
+  });
+
+  test("a redeploy settles them before it reads what it is to change, and keeps nothing stale", async () => {
+    await interruptedSave(dir, "oidc.env", "A=1\nB=2\n", "A=9\nC=3\n", 3);
+    const seen = watchEnv();
+    // Sends neither .env nor oidc.env: both stay as they are, which is what they held before the save.
+    const { job } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: COMPOSE }));
+    expect(job.status).toBe("done");
+    // (anpan-os adds its platform defaults to .env, after what it held.)
+    expect(seen[0]).toStartWith(`compose -p ${name} config --format json <- ${JSON.stringify(OLD).slice(0, -1)}`);
+    expect(await Bun.file(join(dir, "oidc.env")).text()).toBe("A=1\nB=2\n");
+    expect((await readdir(dir)).sort()).toEqual([".env", "docker-compose.yml", "oidc.env"]);
+  });
+
+  test("a sidecar anpan-os did not make stops a start, and an update, before any command runs", async () => {
+    await rm(join(dir, envBackupName(".env")));
+    await symlink(join(dir, ".env"), join(dir, envBackupName(".env")));
+    for (const body of [(ctx: JobContext) => runStart(ctx, name, dir), (ctx: JobContext) => runUpdate(ctx, name, dir)]) {
+      const { job } = await runJob(body);
+      expect(job.status).toBe("failed");
+      expect(job.error).toMatch(/could not be put right.*not a backup anpan-os made/);
+    }
+    expect(ran).toEqual([]);
+    expect(await Bun.file(join(dir, ".env")).text()).toBe(NEXT.slice(0, 4) + OLD.slice(4));
+  });
+
+  test("a redeploy whose .env matches what the file now holds leaves no stale sidecar to undo it later", async () => {
+    // The scenario: an interrupted save, a redeploy that sends exactly the bytes in the file,
+    // then a second redeploy that fails and rolls back. The file must be what the second one
+    // started with, not an older generation a stale sidecar remembers.
+    const partial = NEXT.slice(0, 4) + OLD.slice(4);
+    // No variable in it, so no platform default is added to .env and the write really is skipped.
+    const plain = "services:\n  web:\n    image: nginx\n";
+    const first = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: plain, env: partial }));
+    expect(first.job.status).toBe("done");
+    const afterFirst = await Bun.file(join(dir, ".env")).text();
+    expect(afterFirst).toBe(partial);
+    expect(await readdir(dir)).not.toContain(envBackupName(".env"));
+
+    spies.push(spyOn(processRunner, "capture").mockResolvedValue({ code: 1, stdout: "", stderr: "rejected" }));
+    const second = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: plain, env: "OTHER=1\n" }));
+    expect(second.job.status).toBe("failed");
+    expect(await Bun.file(join(dir, ".env")).text()).toBe(afterFirst);
+    expect(await readdir(dir)).not.toContain(envBackupName(".env"));
+  });
+
+  test("a save that finished but could not remove its sidecar: a redeploy leaving the file unchanged cleans it up, and a later rollback keeps the file", async () => {
+    const plain = "services:\n  web:\n    image: nginx\n";
+    await Bun.write(join(dir, ".env"), OLD);
+    await writeEnvFile(dir, ".env", NEXT);   // done, sidecar left
+    expect(await readdir(dir)).toContain(envBackupName(".env"));
+    const first = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: plain, env: NEXT }));
+    expect(first.job.status).toBe("done");
+    expect(await readdir(dir)).not.toContain(envBackupName(".env"));
+    spies.push(spyOn(processRunner, "capture").mockResolvedValue({ code: 1, stdout: "", stderr: "rejected" }));
+    const second = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: plain, env: "OTHER=1\n" }));
+    expect(second.job.status).toBe("failed");
+    expect(await Bun.file(join(dir, ".env")).text()).toBe(NEXT);
+  });
+
+  test("a redeploy that sends nothing for a file keeps it as settled, even when a later one fails", async () => {
+    spies.push(spyOn(processRunner, "capture").mockResolvedValue({ code: 1, stdout: "", stderr: "rejected" }));
+    const { job } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: COMPOSE, envFiles: { "x.env": "A=1\n" } }));
+    expect(job.status).toBe("failed");
+    // Settled first, so the rollback has nothing of .env's to put anywhere else.
+    expect(await Bun.file(join(dir, ".env")).text()).toBe(OLD);
+    expect(await exists(join(dir, "x.env"))).toBe(false);
   });
 });
 

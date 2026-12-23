@@ -153,13 +153,22 @@ function asError(message: Extract<WorkerMessage, { type: "error" }>): Error {
 export async function runInWorker(who: Identity, request: WorkerRequest, host: WorkerHost = {}): Promise<string | null> {
   const { argv, cwd, drop } = launchCommand(who);
   const hello: WorkerHello = { as: who, drop, request };
-  const proc = Bun.spawn(argv, {
-    cwd,
-    env: workerEnv(),
-    stdin: "pipe",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const proc = (() => {
+    try {
+      return Bun.spawn(argv, {
+        cwd,
+        env: workerEnv(),
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+    } catch (err) {
+      // Thrown before any process exists (out of file descriptors, a command that cannot be
+      // run): nothing was asked of any file. A worker that started and then failed is
+      // another matter, as it may have changed the file before it did.
+      throw new WorkerUnavailableError(`The file worker could not be started: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+    }
+  })();
 
   const send = (message: ParentMessage) => {
     // The worker may have exited already; nothing is waiting for the message then.

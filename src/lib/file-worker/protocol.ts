@@ -27,10 +27,13 @@ export interface Identity {
 export type WorkerRequest =
   | { op: "extract"; archive: string; destDir: string; limits: ArchiveLimits; root: string }
   | { op: "compress"; sources: string[]; destDir: string; limits: ArchiveLimits; root: string }
-  /** Write an env file; `keepBackup` leaves its backup for a deploy (see writeEnvFile). */
-  | { op: "write-env"; dir: string; name: string; content: string; keepBackup: boolean }
-  /** Put an env file back from its backup, or with `discard` only drop the backup (see recoverEnvFile). */
-  | { op: "recover-env"; dir: string; name: string; discard: boolean };
+  /** Write an env file, keeping its sidecar (see writeEnvFile). */
+  | { op: "write-env"; dir: string; name: string; content: string }
+  /**
+   * Settle an env file's sidecar by the file's state; with `force` put the old content back
+   * whatever the file holds, with `discard` only drop the sidecar (see recoverEnvFile).
+   */
+  | { op: "recover-env"; dir: string; name: string; discard: boolean; force: boolean };
 
 /** The first line the server sends. */
 export interface WorkerHello {
@@ -65,7 +68,7 @@ export type WorkerMessage =
 
 /**
  * The longest line either side accepts. A request carries at most the new content of an env
- * file; old content never crosses, as a backup stays in the folder (see recoverEnvFile).
+ * file; old content never crosses, as a sidecar stays in the folder (see recoverEnvFile).
  */
 export const MAX_LINE_BYTES = 8 * 1024 * 1024;
 
@@ -101,9 +104,9 @@ function isRequest(value: unknown): value is WorkerRequest {
       return Array.isArray(value.sources) && value.sources.every(isString)
         && isString(value.destDir) && isLimits(value.limits) && isString(value.root);
     case "write-env":
-      return isString(value.dir) && isString(value.name) && isString(value.content) && typeof value.keepBackup === "boolean";
+      return isString(value.dir) && isString(value.name) && isString(value.content);
     case "recover-env":
-      return isString(value.dir) && isString(value.name) && typeof value.discard === "boolean";
+      return isString(value.dir) && isString(value.name) && typeof value.discard === "boolean" && typeof value.force === "boolean";
     default:
       return false;
   }

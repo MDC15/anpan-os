@@ -13,7 +13,9 @@ import { chown, link, lstat, mkdir, open, readdir, rm, stat, symlink, chmod, typ
 import { createApp } from "../src/app";
 import { TEST_JWT, loginAs } from "./helpers";
 import { DEFAULT_ENV_FILE, envFileRefs, isEnvFileName, sortEnvFiles } from "../src/constants/env-file";
-import { EnvFileError, envBackupName, listEnvFiles, readEnvFile, readEnvFileBytes, recoverEnvFile, writeEnvFile } from "../src/lib/env-files";
+import {
+  EnvFileError, classifyEnvBackup, envBackupName, envNamesWithBackup, listEnvFiles, readEnvFile, readEnvFileBytes, recoverEnvFile, writeEnvFile,
+} from "../src/lib/env-files";
 import { writeEnvFileAsOwner } from "../src/lib/file-worker/as-owner";
 import { stackDir } from "../src/lib/stack-ops";
 import { config } from "../src/config";
@@ -182,8 +184,8 @@ describe("writing", () => {
   });
 
   test("leaves no temporary file behind", async () => {
-    await writeEnvFile(dir, ".env", "A=1\n");
-    await writeEnvFile(dir, ".env", "A=2\n");
+    await writeEnvFileAsOwner(dir, ".env", "A=1\n");
+    await writeEnvFileAsOwner(dir, ".env", "A=2\n");
     expect(await readdir(dir)).toEqual([".env"]);
   });
 
@@ -192,7 +194,7 @@ describe("writing", () => {
     await Bun.write(path, "OLD=1\nLONGER=old content\n");
     await chmod(path, 0o640);
     const before = await stat(path);
-    await writeEnvFile(dir, "shared.env", "NEW=1\n");
+    await writeEnvFileAsOwner(dir, "shared.env", "NEW=1\n");
     const after = await stat(path);
     expect(await Bun.file(path).text()).toBe("NEW=1\n");
     expect([after.dev, after.ino]).toEqual([before.dev, before.ino]);
@@ -208,7 +210,25 @@ describe("writing", () => {
     expect(await Bun.file(outside).text()).toBe("SECRET=outside\n");
   });
 
-  test("a write that fails midway puts the old content back", async () => {
+  test("a save that fails midway puts the old content back", async () => {
+    const path = join(dir, "half.env");
+    await Bun.write(path, "OLD=1\n");
+    const realTruncate = fileHandleProto.truncate;
+    let calls = 0;
+    const spy = spyOn(fileHandleProto, "truncate").mockImplementation(async function (this: FileHandle, len?: number) {
+      if (calls++ === 0) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+      return realTruncate.call(this, len);
+    });
+    try {
+      await expect(writeEnvFileAsOwner(dir, "half.env", "NEW=a longer value\n")).rejects.toThrow("ENOSPC");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await Bun.file(path).text()).toBe("OLD=1\n");
+    expect(await readdir(dir)).toEqual(["half.env"]);
+  });
+
+  test("the writer itself does not undo a failed write: the file and its sidecar are left for whoever asked", async () => {
     const path = join(dir, "half.env");
     await Bun.write(path, "OLD=1\n");
     const realTruncate = fileHandleProto.truncate;
@@ -222,8 +242,11 @@ describe("writing", () => {
     } finally {
       spy.mockRestore();
     }
+    expect(await Bun.file(path).text()).toBe("NEW=a longer value\n");
+    expect((await readdir(dir)).sort()).toEqual([envBackupName("half.env"), "half.env"]);
+    // Only a state recovery can tell: put back by the next change to it.
+    expect(await recoverEnvFile(dir, "half.env", { force: true })).toBe("restored");
     expect(await Bun.file(path).text()).toBe("OLD=1\n");
-    expect(await readdir(dir)).toEqual(["half.env"]);
   });
 
   test("saves of one file at once are taken one at a time, so it ends as one whole value", async () => {
@@ -239,11 +262,14 @@ describe("writing", () => {
   });
 
   test("a new file that cannot be written is removed again", async () => {
-    const spy = spyOn(fileHandleProto, "write").mockImplementation(async function () {
+    // The sidecar's own write works; the env file's does not.
+    const realWrite = fileHandleProto.write as (...a: Parameters<FileHandle["write"]>) => ReturnType<FileHandle["write"]>;
+    const spy = spyOn(fileHandleProto, "write").mockImplementation(async function (this: FileHandle, ...args: Parameters<FileHandle["write"]>) {
+      if (Buffer.isBuffer(args[0]) && args[0].toString("latin1").startsWith("anpan-env-backup/")) return realWrite.apply(this, args);
       throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
     } as FileHandle["write"]);
     try {
-      await expect(writeEnvFile(dir, "fresh.env", "A=1\n")).rejects.toThrow("ENOSPC");
+      await expect(writeEnvFileAsOwner(dir, "fresh.env", "A=1\n")).rejects.toThrow("ENOSPC");
     } finally {
       spy.mockRestore();
     }
@@ -275,7 +301,7 @@ describe("writing", () => {
     }
     expect(await Bun.file(join(dir, "fresh.env")).text()).toBe("A=1\n");
     expect(await modeOf(join(dir, "fresh.env"))).toBe(0o600);
-    expect(await readdir(dir)).toEqual(["fresh.env"]);
+    expect((await readdir(dir)).sort()).toEqual([envBackupName("fresh.env"), "fresh.env"]);
   });
 
   test("a file already owned as a new one would be is saved without a chown", async () => {
@@ -291,71 +317,233 @@ describe("writing", () => {
   });
 });
 
-describe("the backup a write keeps beside the file", () => {
+/** What an in-place write of `next` over `old` leaves when it stops after `written` bytes. */
+function spliced(old: string, next: string, written: number): Buffer {
+  const o = Buffer.from(old);
+  const n = Buffer.from(next);
+  return written <= o.length ? Buffer.concat([n.subarray(0, written), o.subarray(written)]) : n.subarray(0, written);
+}
+
+describe("telling what a sidecar's write left (classifyEnvBackup)", () => {
+  const pairs: [string, string][] = [
+    ["OLD=1\nKEEP=2\n", "NEW=1\n"],                 // shorter: the file is cut to length at the end
+    ["OLD=1\n", "NEW=1\nMORE=a longer value\n"],    // longer
+    ["AAAA=1\n", "BBBB=2\n"],                       // same length
+    ["A=1\nB=2\n", "A=1\nB=3\n"],                   // a shared start: the splice point is not unique
+    ["A=1\nB=2\n", "A=1\nB=2\n"],                   // unchanged
+    ["", "NEW=1\n"],                                // an empty file to fill
+    ["OLD=1\n", ""],                                // emptied
+  ];
+
+  test("every state an in-place write passes through is the write's own, and nothing else is", () => {
+    for (const [old, next] of pairs) {
+      const o = Buffer.from(old);
+      const n = Buffer.from(next);
+      // Every point it can stop at, "written nothing" and "written all, not yet cut" included.
+      for (let written = 0; written <= n.length; written++) {
+        const file = spliced(old, next, written);
+        const verdict = classifyEnvBackup(file, o, n);
+        expect(verdict).toBe(file.equals(n) ? "finished" : "interrupted");
+      }
+      // The write done: cut to length, whatever it was.
+      expect(classifyEnvBackup(n, o, n)).toBe("finished");
+      // Not a state of this write: a byte changed anywhere in any of them, or text added or cut.
+      for (let written = 0; written <= n.length; written++) {
+        const file = spliced(old, next, written);
+        if (file.equals(n)) continue;
+        for (const edited of [
+          Buffer.concat([file, Buffer.from("#")]),
+          file.subarray(0, Math.max(0, file.length - 1)),
+          ...(file.length > 0 ? [Buffer.concat([Buffer.from([file[0]! ^ 0xff]), file.subarray(1)]), Buffer.concat([file.subarray(0, -1), Buffer.from([file.at(-1)! ^ 0xff])])] : []),
+        ]) {
+          // A hand edit can happen to be another state of the same write: only claim what is not.
+          const another = Array.from({ length: n.length + 1 }, (_, w) => spliced(old, next, w)).some(s => s.equals(edited));
+          if (!another) expect(classifyEnvBackup(edited, o, n)).toBe("changed");
+        }
+      }
+    }
+  });
+
+  test("a file that is gone, or something else, is changed when there was a file before", () => {
+    const old = Buffer.from("OLD=1\n");
+    const next = Buffer.from("NEW=1\n");
+    expect(classifyEnvBackup(null, old, next)).toBe("changed");
+    expect(classifyEnvBackup(Buffer.from("HAND=edited\n"), old, next)).toBe("changed");
+    // Another save's content entirely, longer than either.
+    expect(classifyEnvBackup(Buffer.from("SOMEONE=else wrote this longer text\n"), old, next)).toBe("changed");
+    // The new content with something added: no write leaves that.
+    expect(classifyEnvBackup(Buffer.from("NEW=1\nAND=more\n"), old, next)).toBe("changed");
+  });
+
+  test("a file the write was creating: nothing, or a start of the new content", () => {
+    const next = Buffer.from("NEW=1\nTWO=2\n");
+    for (let written = 0; written < next.length; written++) {
+      expect(classifyEnvBackup(next.subarray(0, written), null, next)).toBe("interrupted");
+    }
+    expect(classifyEnvBackup(null, null, next)).toBe("interrupted");
+    expect(classifyEnvBackup(next, null, next)).toBe("finished");
+    expect(classifyEnvBackup(Buffer.from("OTHER=1\n"), null, next)).toBe("changed");
+    expect(classifyEnvBackup(Buffer.concat([next, Buffer.from("x")]), null, next)).toBe("changed");
+    // Empty new content: an empty file is finished.
+    expect(classifyEnvBackup(Buffer.alloc(0), null, Buffer.alloc(0))).toBe("finished");
+  });
+});
+
+describe("the sidecar a write keeps beside the file", () => {
   const backupOf = (name: string) => join(dir, envBackupName(name));
 
-  test("is hidden, never taken for an env file, and gone once the write is done", async () => {
+  test("is hidden, never taken for an env file, and left by the writer until someone removes it", async () => {
     expect(envBackupName(".env")).toBe("..env.anpan-backup");
     expect(isEnvFileName(envBackupName("gopeed.env"))).toBe(false);
-    await writeEnvFile(dir, "gopeed.env", "A=1\n", { keepBackup: true });
+    await writeEnvFile(dir, "gopeed.env", "A=1\n");
     expect((await listEnvFiles(dir))?.files).toEqual(["gopeed.env"]);
     expect(await modeOf(backupOf("gopeed.env"))).toBe(0o600);
+    expect(await envNamesWithBackup(dir)).toEqual(["gopeed.env"]);
     expect(await recoverEnvFile(dir, "gopeed.env", { discard: true })).toBe("discarded");
     expect(await readdir(dir)).toEqual(["gopeed.env"]);
+    expect(await envNamesWithBackup(dir)).toEqual([]);
   });
 
-  test("a write that could not put the old content back itself leaves the backup, and recovery uses it", async () => {
-    const path = join(dir, "half.env");
+  test("holds a header with both lengths, the old bytes, then the new", async () => {
+    await Bun.write(join(dir, "fmt.env"), "OLD=1\n");
+    await writeEnvFile(dir, "fmt.env", "NEW=22\n");
+    expect(await Bun.file(backupOf("fmt.env")).text()).toBe("anpan-env-backup/2 present 6 7\nOLD=1\nNEW=22\n");
+    await writeEnvFile(dir, "made.env", "X=1\n");
+    expect(await Bun.file(backupOf("made.env")).text()).toBe("anpan-env-backup/2 absent 0 4\nX=1\n");
+  });
+
+  test("one left by a save that finished is only removed: the file is not undone", async () => {
+    const path = join(dir, "done.env");
     await Bun.write(path, "OLD=1\n");
-    // The write lands, then fails, and so does its own attempt to undo itself.
-    const realTruncate = fileHandleProto.truncate;
-    let calls = 0;
-    const spy = spyOn(fileHandleProto, "truncate").mockImplementation(async function (this: FileHandle, len?: number) {
-      if (calls++ < 2) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
-      return realTruncate.call(this, len);
-    });
-    try {
-      await expect(writeEnvFile(dir, "half.env", "NEW=a longer value\n")).rejects.toThrow("EIO");
-      expect(await Bun.file(path).text()).not.toBe("OLD=1\n");
-      expect(await recoverEnvFile(dir, "half.env")).toBe("restored");
-    } finally {
-      spy.mockRestore();
+    await writeEnvFile(dir, "done.env", "NEW=1\n");
+    const ino = (await stat(path)).ino;
+    expect(await recoverEnvFile(dir, "done.env")).toBe("finished");
+    expect(await Bun.file(path).text()).toBe("NEW=1\n");
+    expect((await stat(path)).ino).toBe(ino);
+    expect(await readdir(dir)).toEqual(["done.env"]);
+    expect(await recoverEnvFile(dir, "done.env")).toBe("none");
+  });
+
+  test("one left by a save that stopped part way puts the old content back, at every point it can stop", async () => {
+    const old = "OLD=1\nKEEP=2\nAND=a longer tail\n";
+    const next = "NEW=1\nHALF=written\n";
+    for (let written = 0; written <= next.length; written++) {
+      const path = join(dir, "half.env");
+      await Bun.write(path, old);
+      await writeEnvFile(dir, "half.env", next);
+      await Bun.write(path, spliced(old, next, written));
+      const outcome = await recoverEnvFile(dir, "half.env");
+      // The last point is the save done but for being cut to length: it is the new content.
+      const finished = written === next.length && next.length >= old.length;
+      expect(outcome).toBe(finished ? "finished" : "restored");
+      expect(await Bun.file(path).text()).toBe(finished ? next : old);
+      expect(await readdir(dir)).toEqual(["half.env"]);
     }
-    expect(await Bun.file(path).text()).toBe("OLD=1\n");
-    expect(await readdir(dir)).toEqual(["half.env"]);
-    expect(await recoverEnvFile(dir, "half.env")).toBe("none");
   });
 
-  test("one left by a write that was never acknowledged is put back before the next write", async () => {
-    const path = join(dir, "stale.env");
+  test("a file written, but not yet cut to length, is put back too", async () => {
+    const path = join(dir, "long.env");
+    await Bun.write(path, "OLD=1\nKEEP=2\nAND=a longer tail\n");
+    await writeEnvFile(dir, "long.env", "NEW=1\n");
+    await Bun.write(path, "NEW=1\n" + "OLD=1\nKEEP=2\nAND=a longer tail\n".slice(6));
+    expect(await recoverEnvFile(dir, "long.env")).toBe("restored");
+    expect(await Bun.file(path).text()).toBe("OLD=1\nKEEP=2\nAND=a longer tail\n");
+  });
+
+  test("one whose file was edited by hand since is left alone: the file is kept as it is, the sidecar removed", async () => {
+    const path = join(dir, "hand.env");
     await Bun.write(path, "OLD=1\n");
-    await writeEnvFile(dir, "stale.env", "HALF", { keepBackup: true });
-    await writeEnvFile(dir, "stale.env", "NEXT=1\n", { keepBackup: true });
-    expect(await Bun.file(path).text()).toBe("NEXT=1\n");
-    // Its backup was made from the content put back, not from the unacknowledged write.
-    await recoverEnvFile(dir, "stale.env");
-    expect(await Bun.file(path).text()).toBe("OLD=1\n");
+    await writeEnvFile(dir, "hand.env", "NEW=1\n");
+    await Bun.write(path, "HAND=edited by someone\n");
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await recoverEnvFile(dir, "hand.env")).toBe("changed");
+      expect(warn).toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+    expect(await Bun.file(path).text()).toBe("HAND=edited by someone\n");
+    expect(await readdir(dir)).toEqual(["hand.env"]);
   });
 
-  test("one recording that there was no file removes the file", async () => {
-    await writeEnvFile(dir, "made.env", "NEW=1\n", { keepBackup: true });
+  test("the file a save was creating: kept when finished, removed when stopped part way, left when something else", async () => {
+    const next = "NEW=1\nTWO=2\n";
+    // Finished.
+    await writeEnvFile(dir, "made.env", next);
+    expect(await recoverEnvFile(dir, "made.env")).toBe("finished");
+    expect(await Bun.file(join(dir, "made.env")).text()).toBe(next);
+    // Stopped after creating it, or part way through filling it.
+    for (const written of [0, 4, next.length - 1]) {
+      await rm(join(dir, "made.env"), { force: true });
+      await writeEnvFile(dir, "made.env", next);
+      await Bun.write(join(dir, "made.env"), next.slice(0, written));
+      expect(await recoverEnvFile(dir, "made.env")).toBe("removed");
+      expect(await readdir(dir)).toEqual([]);
+    }
+    // Stopped before it was even created.
+    await writeEnvFile(dir, "made.env", next);
+    await rm(join(dir, "made.env"));
     expect(await recoverEnvFile(dir, "made.env")).toBe("removed");
     expect(await readdir(dir)).toEqual([]);
+    // Something else there now.
+    await writeEnvFile(dir, "made.env", next);
+    await Bun.write(join(dir, "made.env"), "OTHER=1\n");
+    expect(await recoverEnvFile(dir, "made.env")).toBe("changed");
+    expect(await Bun.file(join(dir, "made.env")).text()).toBe("OTHER=1\n");
+    expect(await readdir(dir)).toEqual(["made.env"]);
+  });
+
+  test("a link or a folder at the file's name is not a state of its write: left alone, not followed", async () => {
+    await writeEnvFile(dir, "l.env", "NEW=1\n");
+    await rm(join(dir, "l.env"));
+    await symlink(outside, join(dir, "l.env"));
+    expect(await recoverEnvFile(dir, "l.env")).toBe("changed");
+    expect((await lstat(join(dir, "l.env"))).isSymbolicLink()).toBe(true);
+    expect(await Bun.file(outside).text()).toBe("SECRET=outside\n");
+  });
+
+  test("force puts the old content back whatever the file holds, or removes what the save created", async () => {
+    const path = join(dir, "forced.env");
+    await Bun.write(path, "OLD=1\n");
+    await writeEnvFile(dir, "forced.env", "NEW=1\n");
+    // A finished save, and a hand edit after it: a rollback undoes the deploy regardless.
+    await Bun.write(path, "SOMETHING=else\n");
+    expect(await recoverEnvFile(dir, "forced.env", { force: true })).toBe("restored");
+    expect(await Bun.file(path).text()).toBe("OLD=1\n");
+    expect(await readdir(dir)).toEqual(["forced.env"]);
+
+    await writeEnvFile(dir, "created.env", "NEW=1\n");
+    expect(await recoverEnvFile(dir, "created.env", { force: true })).toBe("removed");
+    expect(await readdir(dir)).toEqual(["forced.env"]);
+    expect(await recoverEnvFile(dir, "created.env", { force: true })).toBe("none");
   });
 
   test("one cut short while it was made is dropped, and the file left alone: it was not touched yet", async () => {
     const path = join(dir, "cut.env");
     await Bun.write(path, "CURRENT=1\n");
-    await Bun.write(backupOf("cut.env"), "anpan-env-backup/1 present 40\nOLD=");
-    expect(await recoverEnvFile(dir, "cut.env")).toBe("discarded");
-    expect(await Bun.file(path).text()).toBe("CURRENT=1\n");
-    expect(await readdir(dir)).toEqual(["cut.env"]);
+    for (const cut of ["anpan-env-backup/2 present 40 6\nOLD=", "anpan-env-backup/2 present 4 6\nOLD=NEW=", "anpan-env-backup/2 present 4", "anpan-env-backup/1 present 4\nOLD="]) {
+      await Bun.write(backupOf("cut.env"), cut);
+      expect(await recoverEnvFile(dir, "cut.env", { force: true })).toBe("discarded");
+      expect(await Bun.file(path).text()).toBe("CURRENT=1\n");
+      expect(await readdir(dir)).toEqual(["cut.env"]);
+    }
+  });
+
+  test("a write finds a stale sidecar and settles it first: it never builds on a half-written file", async () => {
+    const path = join(dir, "stale.env");
+    await Bun.write(path, "OLD=1\n");
+    await writeEnvFile(dir, "stale.env", "HALF=a longer value\n");
+    await Bun.write(path, spliced("OLD=1\n", "HALF=a longer value\n", 7));
+    await writeEnvFile(dir, "stale.env", "NEXT=1\n");
+    expect(await Bun.file(path).text()).toBe("NEXT=1\n");
+    // Its sidecar was made from the content put back, not from the half-written file.
+    expect(await Bun.file(backupOf("stale.env")).text()).toBe("anpan-env-backup/2 present 6 7\nOLD=1\nNEXT=1\n");
   });
 
   test("anything at its name that a write did not make is refused, never followed, and nothing written", async () => {
     const path = join(dir, "x.env");
     await Bun.write(path, "CURRENT=1\n");
-    await Bun.write(outside, "anpan-env-backup/1 present 7\nPWNED=1");
+    await Bun.write(outside, "anpan-env-backup/2 present 7 0\nPWNED=1");
     // A link to a file elsewhere: not followed, so its content never reaches the env file.
     await symlink(outside, backupOf("x.env"));
     await expect(recoverEnvFile(dir, "x.env")).rejects.toThrow(/not a backup anpan-os made/);
@@ -369,13 +557,13 @@ describe("the backup a write keeps beside the file", () => {
     await mkdir(backupOf("x.env"));
     await expect(recoverEnvFile(dir, "x.env")).rejects.toThrow(/not a backup anpan-os made/);
     expect(await Bun.file(path).text()).toBe("CURRENT=1\n");
-    expect(await Bun.file(outside).text()).toBe("anpan-env-backup/1 present 7\nPWNED=1");
+    expect(await Bun.file(outside).text()).toBe("anpan-env-backup/2 present 7 0\nPWNED=1");
   });
 
-  test("a backup someone else's (another uid) is refused", async () => {
+  test("a sidecar someone else's (another uid) is refused", async () => {
     const path = join(dir, "y.env");
     await Bun.write(path, "CURRENT=1\n");
-    await writeEnvFile(dir, "y.env", "NEW=1\n", { keepBackup: true });
+    await writeEnvFile(dir, "y.env", "NEW=1\n");
     const real = fileHandleProto.stat as (this: FileHandle) => Promise<Stats>;
     const spy = spyOn(fileHandleProto, "stat").mockImplementation(async function (this: FileHandle) {
       const s = await real.call(this);
@@ -387,6 +575,102 @@ describe("the backup a write keeps beside the file", () => {
       spy.mockRestore();
     }
     expect(await Bun.file(path).text()).toBe("NEW=1\n");
+  });
+
+  test("a sidecar that cannot be removed is an error, not a clean-up that did not happen", async () => {
+    await writeEnvFile(dir, "stuck.env", "A=1\n");
+    // The first stat is the checks on the sidecar; the next is the removal's look at it.
+    const real = fileHandleProto.stat as (this: FileHandle) => Promise<Stats>;
+    let calls = 0;
+    const spy = spyOn(fileHandleProto, "stat").mockImplementation(async function (this: FileHandle) {
+      if (calls++ >= 1) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+      return real.call(this);
+    } as FileHandle["stat"]);
+    try {
+      await expect(recoverEnvFile(dir, "stuck.env", { discard: true })).rejects.toThrow("EIO");
+    } finally {
+      spy.mockRestore();
+    }
+    // Still there, and said to be.
+    expect(await readdir(dir)).toContain(envBackupName("stuck.env"));
+    expect(await recoverEnvFile(dir, "stuck.env", { discard: true })).toBe("discarded");
+    expect(await readdir(dir)).toEqual(["stuck.env"]);
+  });
+
+  test("a failure to look at the name (anything but its absence) is an error too", async () => {
+    await writeEnvFile(dir, "stuck2.env", "A=1\n");
+    const fsPromises = await import("node:fs/promises");
+    const realLstat = fsPromises.lstat;
+    let calls = 0;
+    const spy = spyOn(fsPromises, "lstat").mockImplementation((async (...args: Parameters<typeof realLstat>) => {
+      if (String(args[0]).endsWith(".anpan-backup") && calls++ === 0) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+      return realLstat(...args);
+    }) as typeof realLstat);
+    try {
+      await expect(recoverEnvFile(dir, "stuck2.env", { discard: true })).rejects.toThrow("EIO");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await readdir(dir)).toContain(envBackupName("stuck2.env"));
+  });
+
+  test("the sidecars in a folder are found by their names, a created file that is gone included", async () => {
+    await writeEnvFile(dir, ".env", "A=1\n");
+    await writeEnvFile(dir, "b.env", "A=1\n");
+    await rm(join(dir, "b.env"));
+    await Bun.write(join(dir, ".x.anpan-backup"), "not an env file's");   // no env file of that name
+    await Bun.write(join(dir, "plain.txt"), "x");
+    expect(await envNamesWithBackup(dir)).toEqual([".env", "b.env"]);
+    expect(await envNamesWithBackup(join(dir, "nowhere"))).toEqual([]);
+  });
+});
+
+describe("reading back", () => {
+  test("a larger file is refused after reading at most the limit and one byte more", async () => {
+    await Bun.write(join(dir, ".env"), "A=".padEnd(1_000_000, "x"));
+    const reads: number[] = [];
+    const realRead = fileHandleProto.read as (...a: unknown[]) => Promise<{ bytesRead: number }>;
+    const readSpy = spyOn(fileHandleProto, "read").mockImplementation((async function (this: FileHandle, ...args: unknown[]) {
+      reads.push(args[2] as number);
+      return realRead.apply(this, args);
+    }) as unknown as FileHandle["read"]);
+    const readFileSpy = spyOn(fileHandleProto, "readFile");
+    try {
+      await expect(readEnvFileBytes(dir, ".env", 10)).rejects.toThrow(/larger than/);
+      expect(reads.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(11);
+      expect(readFileSpy).not.toHaveBeenCalled();
+      // Across several chunks too: never more than the limit and one byte asked for.
+      reads.length = 0;
+      await expect(readEnvFileBytes(dir, ".env", 200_000)).rejects.toThrow(/larger than/);
+      expect(reads.reduce((a, b) => a + b, 0)).toBe(200_001);
+      expect(readFileSpy).not.toHaveBeenCalled();
+    } finally {
+      readSpy.mockRestore();
+      readFileSpy.mockRestore();
+    }
+    // At the limit exactly is fine, and so is nothing.
+    expect((await readEnvFileBytes(dir, ".env", 1_000_000))?.length).toBe(1_000_000);
+    await Bun.write(join(dir, "empty.env"), "");
+    expect((await readEnvFileBytes(dir, "empty.env", 0))?.length).toBe(0);
+  });
+
+  test("a file that grows after it was looked at is still never loaded past the limit", async () => {
+    await Bun.write(join(dir, ".env"), "A=1\n");
+    // As if its owner grew it right after the stat: the stat still says it is small.
+    const realStat = fileHandleProto.stat as (this: FileHandle) => Promise<Stats>;
+    const statSpy = spyOn(fileHandleProto, "stat").mockImplementation(async function (this: FileHandle) {
+      const s = await realStat.call(this);
+      await Bun.write(join(dir, ".env"), "A=".padEnd(300_000, "x"));
+      return s;
+    } as FileHandle["stat"]);
+    const readFileSpy = spyOn(fileHandleProto, "readFile");
+    try {
+      await expect(readEnvFileBytes(dir, ".env", 10)).rejects.toThrow(/larger than/);
+      expect(readFileSpy).not.toHaveBeenCalled();
+    } finally {
+      statSpy.mockRestore();
+      readFileSpy.mockRestore();
+    }
   });
 });
 
@@ -453,6 +737,62 @@ describe("routes", () => {
     expect((await call("GET", `${base}/envfiles/linked.env`)).status).toBe(422);
     expect((await call("PUT", `${base}/envfiles/linked.env`, { content: "PWNED=1\n" })).status).toBe(422);
     expect(await Bun.file(outside).text()).toBe("SECRET=outside\n");
+  });
+
+  describe("a file an interrupted save left half-written", () => {
+    const OLD = "OLD=1\nKEEP=2\nAND=a longer tail\n";
+    const NEXT = "NEW=1\nHALF=written\n";
+    async function interrupt(name: string) {
+      await Bun.write(join(dir, name), OLD);
+      await writeEnvFile(dir, name, NEXT);
+      await Bun.write(join(dir, name), spliced(OLD, NEXT, 7));
+    }
+
+    test("is put back before GET shows it", async () => {
+      await interrupt(".env");
+      await interrupt("gopeed.env");
+      expect((await call("GET", `${base}/envfile`)).body).toEqual({ content: OLD });
+      expect((await call("GET", `${base}/envfiles/gopeed.env`)).body).toEqual({ content: OLD });
+      expect((await readdir(dir)).sort()).toEqual([".env", "gopeed.env"]);
+    });
+
+    test("and the listing never offers a file that a save was only part way into creating", async () => {
+      await writeEnvFile(dir, "made.env", NEXT);
+      await Bun.write(join(dir, "made.env"), NEXT.slice(0, 5));
+      const res = await call("GET", `${base}/envfiles`);
+      expect(res.body.files).toEqual([]);
+      expect(await readdir(dir)).toEqual([]);
+    });
+
+    test("is left as it is while a job holds the stack: the job's own sidecars are not for the editor to judge", async () => {
+      await interrupt(".env");
+      let release!: () => void;
+      const gate = new Promise<void>(r => { release = r; });
+      const job = jobs.start({ kind: "redeploy", title: `Redeploy ${STACK}`, stack: STACK }, () => gate);
+      if (!job.ok) throw new Error("not started");
+      try {
+        expect((await call("GET", `${base}/envfile`)).body).toEqual({ content: spliced(OLD, NEXT, 7).toString() });
+        expect(await readdir(dir)).toContain(envBackupName(".env"));
+      } finally {
+        release();
+      }
+    });
+
+    test("a sidecar that cannot be settled does not hide the file: it is shown as it is, and a write refuses", async () => {
+      await interrupt(".env");
+      await rm(join(dir, envBackupName(".env")));
+      await symlink(outside, join(dir, envBackupName(".env")));
+      const warn = spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        expect((await call("GET", `${base}/envfile`)).status).toBe(200);
+        expect(warn).toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+      const put = await call("PUT", `${base}/envfile`, { content: "X=1\n" });
+      expect(put.status).toBe(422);
+      expect(put.body.error).toMatch(/not a backup anpan-os made/);
+    });
   });
 
   test("PUT is refused with the job while a job holds the stack", async () => {
@@ -551,8 +891,8 @@ describe("routes", () => {
   test("a redeploy whose env write fails midway still puts that file back as it was", async () => {
     await Bun.write(join(dir, "docker-compose.yml"), "services:\n  web:\n    image: nginx\n");
     await Bun.write(join(dir, "oidc.env"), "OLD=1\n");
-    // The write lands, then fails, and so does its own attempt to undo itself: what a worker
-    // killed midway leaves. Later truncates (the rollback's) work.
+    // The write lands, then fails, and so does the save's own attempt to put it back: what a
+    // worker killed midway leaves. Later truncates (the rollback's) work.
     const realTruncate = fileHandleProto.truncate;
     let calls = 0;
     const spies = [
