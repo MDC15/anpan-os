@@ -621,44 +621,118 @@ describe("the sidecar a write keeps beside the file", () => {
     const path = join(dir, "kept.env");
     await Bun.write(path, "OLD=1\n");
     await writeEnvFile(dir, "kept.env", "NEW=a much longer value\n");
-    // The restoration completes; removing the sidecar then fails.
+    // The restoration completes; removing the sidecar then fails. It is done with, so that is
+    // logged, not thrown.
     const spy = failRemovingSidecars();
-    try {
-      await expect(recoverEnvFile(dir, "kept.env", { force: true })).rejects.toThrow("EIO");
-    } finally {
-      spy.mockRestore();
-    }
-    expect(await Bun.file(path).text()).toBe("OLD=1\n");
-    // No longer "being put back": the kind word is lowercase again.
-    expect(await Bun.file(backupOf("kept.env")).text()).toStartWith("anpan-env-backup/2 present 6 ");
-    // The file is edited by hand. The next settle judges the file, and keeps the edit.
-    await Bun.write(path, "HAND=edited\n");
     const warn = spyOn(console, "warn").mockImplementation(() => {});
     try {
-      expect(await recoverEnvFile(dir, "kept.env")).toBe("changed");
+      expect(await recoverEnvFile(dir, "kept.env", { force: true })).toBe("restored");
+      expect(String(warn.mock.calls.at(-1)?.[0])).toContain("could not be removed");
     } finally {
+      spy.mockRestore();
       warn.mockRestore();
     }
-    expect(await Bun.file(path).text()).toBe("HAND=edited\n");
+    expect(await Bun.file(path).text()).toBe("OLD=1\n");
+    // Marked done: the first letter of the kind word is the done mark.
+    expect(await Bun.file(backupOf("kept.env")).text()).toStartWith("anpan-env-backup/2 -resent 6 ");
+    // The file is edited by hand, even into what an interrupted write would leave. The next
+    // settle, and a forced recovery, only remove the sidecar, and keep the edit.
+    const lookalike = spliced("OLD=1\n", "NEW=a much longer value\n", 4).toString();
+    await Bun.write(path, lookalike);
+    expect(await recoverEnvFile(dir, "kept.env", { force: true })).toBe("discarded");
+    expect(await Bun.file(path).text()).toBe(lookalike);
     expect(await readdir(dir)).toEqual(["kept.env"]);
 
     // The same for a file the save created, and that the restoration removed.
     await writeEnvFile(dir, "born.env", "NEW=1\nTWO=2\n");
     const again = failRemovingSidecars();
-    try {
-      await expect(recoverEnvFile(dir, "born.env", { force: true })).rejects.toThrow("EIO");
-    } finally {
-      again.mockRestore();
-    }
-    expect(await readdir(dir)).not.toContain("born.env");
-    await Bun.write(join(dir, "born.env"), "HAND=made\n");
     const warn2 = spyOn(console, "warn").mockImplementation(() => {});
     try {
-      expect(await recoverEnvFile(dir, "born.env")).toBe("changed");
+      expect(await recoverEnvFile(dir, "born.env", { force: true })).toBe("removed");
     } finally {
+      again.mockRestore();
       warn2.mockRestore();
     }
-    expect(await Bun.file(join(dir, "born.env")).text()).toBe("HAND=made\n");
+    expect(await readdir(dir)).not.toContain("born.env");
+    await Bun.write(join(dir, "born.env"), "NEW");
+    expect(await recoverEnvFile(dir, "born.env")).toBe("discarded");
+    expect(await Bun.file(join(dir, "born.env")).text()).toBe("NEW");
+  });
+
+  test("a sidecar left by an acknowledged save is marked done: a later edit that looks like an interrupted write is kept", async () => {
+    const path = join(dir, "ack.env");
+    const old = "OLD=1\nKEEP=2\nAND=a longer tail\n";
+    const next = "NEW=1\nHALF=written\n";
+    await Bun.write(path, old);
+    await writeEnvFile(dir, "ack.env", next);
+    // Acknowledged: done with (discard), but the removal fails.
+    const spy = failRemovingSidecars();
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await recoverEnvFile(dir, "ack.env", { discard: true })).toBe("discarded");
+    } finally {
+      spy.mockRestore();
+      warn.mockRestore();
+    }
+    expect(await Bun.file(backupOf("ack.env")).text()).toStartWith("anpan-env-backup/2 -resent ");
+    // An edit made since that is, byte for byte, what a write of `next` stopped part way leaves.
+    const edit = spliced(old, next, 9);
+    await Bun.write(path, edit);
+    expect(await recoverEnvFile(dir, "ack.env")).toBe("discarded");
+    expect(await Bun.file(path).text()).toBe(edit.toString());
+    expect(await readdir(dir)).toEqual(["ack.env"]);
+  });
+
+  test("a sidecar that could be neither marked done nor removed is an error: it may still act", async () => {
+    await writeEnvFile(dir, "both.env", "A=1\n");
+    const rmSpy = failRemovingSidecars();
+    const realWrite = fileHandleProto.write as (...a: unknown[]) => Promise<{ bytesWritten: number }>;
+    const writeSpy = spyOn(fileHandleProto, "write").mockImplementation((async function (this: FileHandle, ...args: unknown[]) {
+      if (args[2] === 1) throw Object.assign(new Error("EROFS: read-only file system"), { code: "EROFS" });
+      return realWrite.apply(this, args);
+    }) as unknown as FileHandle["write"]);
+    try {
+      await expect(recoverEnvFile(dir, "both.env", { discard: true })).rejects.toThrow(/could neither be marked as done.*EROFS.*nor removed.*EIO/);
+    } finally {
+      rmSpy.mockRestore();
+      writeSpy.mockRestore();
+    }
+    expect(await Bun.file(backupOf("both.env")).text()).toStartWith("anpan-env-backup/2 absent ");
+  });
+
+  test("a restoration resumed writes its note again before it touches the file, and is refused if it cannot", async () => {
+    const path = join(dir, "retry.env");
+    await Bun.write(path, "OLD=1\n");
+    await writeEnvFile(dir, "retry.env", "NEW=a much longer value\n");
+    // Already noted as begun, by an attempt whose sync may not have reached the disk.
+    const sidecar = await open(backupOf("retry.env"), "r+");
+    await sidecar.write("P", "anpan-env-backup/2 ".length, "latin1");
+    await sidecar.close();
+    const realWrite = fileHandleProto.write as (...a: unknown[]) => Promise<{ bytesWritten: number }>;
+    const notes: string[] = [];
+    const spy = spyOn(fileHandleProto, "write").mockImplementation((async function (this: FileHandle, ...args: unknown[]) {
+      if (args[2] === 1 && args[3] === "anpan-env-backup/2 ".length) notes.push((args[0] as Buffer).toString("latin1"));
+      return realWrite.apply(this, args);
+    }) as unknown as FileHandle["write"]);
+    try {
+      expect(await recoverEnvFile(dir, "retry.env")).toBe("restored");
+    } finally {
+      spy.mockRestore();
+    }
+    // Written again ("P"), then marked done ("-").
+    expect(notes).toEqual(["P", "-"]);
+    expect(await Bun.file(path).text()).toBe("OLD=1\n");
+
+    // One its owner may only read is refused, as a first attempt would be. (Root writes through any mode.)
+    if (process.getuid?.() === 0) return;
+    await writeEnvFile(dir, "retry.env", "NEW=a much longer value\n");
+    const again = await open(backupOf("retry.env"), "r+");
+    await again.write("P", "anpan-env-backup/2 ".length, "latin1");
+    await again.close();
+    await chmod(backupOf("retry.env"), 0o400);
+    await expect(recoverEnvFile(dir, "retry.env")).rejects.toThrow(/cannot be written.*chmod u\+w/s);
+    expect(await Bun.file(path).text()).toBe("NEW=a much longer value\n");
+    await chmod(backupOf("retry.env"), 0o600);
   });
 
   test("a restoration that fails part way is not noted as done", async () => {
@@ -780,6 +854,76 @@ describe("the sidecar a write keeps beside the file", () => {
       expect(await readdir(dir)).toEqual(["made.env"]);
     });
 
+    test("a link or a special file at the name is never removed nor written into, forced or not", async () => {
+      // A file the save created, whose name is now a link: a removal would take the link.
+      await writeEnvFile(dir, "made.env", "NEW=1\n");
+      await rm(join(dir, "made.env"));
+      await symlink(outside, join(dir, "made.env"));
+      await expect(recoverEnvFile(dir, "made.env", { force: true })).rejects.toThrow(/not the file the save changed.*not a regular file/);
+      expect((await lstat(join(dir, "made.env"))).isSymbolicLink()).toBe(true);
+      // A restoration marked as begun, resumed by a settle: the link is left, the sidecar goes.
+      const handle = await open(backupOf("made.env"), "r+");
+      await handle.write("A", "anpan-env-backup/2 ".length, "latin1");
+      await handle.close();
+      const warn = spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        expect(await recoverEnvFile(dir, "made.env")).toBe("changed");
+      } finally {
+        warn.mockRestore();
+      }
+      expect((await lstat(join(dir, "made.env"))).isSymbolicLink()).toBe(true);
+      expect(await readdir(dir)).toEqual(["made.env"]);
+      // A FIFO, where the system has mkfifo.
+      const mkfifo = Bun.which("mkfifo");
+      if (!mkfifo) return;
+      await rm(join(dir, "made.env"));
+      await writeEnvFile(dir, "made.env", "NEW=1\n");
+      await rm(join(dir, "made.env"));
+      expect(Bun.spawnSync([mkfifo, join(dir, "made.env")]).exitCode).toBe(0);
+      await expect(recoverEnvFile(dir, "made.env", { force: true })).rejects.toThrow(/not the file the save changed/);
+      expect((await lstat(join(dir, "made.env"))).isFIFO()).toBe(true);
+      expect(await Bun.file(outside).text()).toBe("SECRET=outside\n");
+    });
+
+    test("a file made again by a restoration is named in the sidecar, so a restoration stopped while filling it is finished", async () => {
+      const path = join(dir, "again.env");
+      await Bun.write(path, OLD);
+      await writeEnvFile(dir, "again.env", NEXT);
+      // Gone from the folder, but kept elsewhere so that the file made again cannot be given
+      // its inode number.
+      const moved = join(dir, "..", "envf-moved-away.tmp");
+      await rename(path, moved);
+      // The restoration makes the file again and is killed while it fills it: part of the old
+      // bytes are written, and nothing cleans up after it.
+      const realWrite = fileHandleProto.write as (...a: unknown[]) => Promise<{ bytesWritten: number }>;
+      const writeSpy = spyOn(fileHandleProto, "write").mockImplementation((async function (this: FileHandle, ...args: unknown[]) {
+        if (args[2] === OLD.length) {
+          await realWrite.call(this, args[0], 0, 5, 0);
+          throw Object.assign(new Error("EIO: killed"), { code: "EIO" });
+        }
+        return realWrite.apply(this, args);
+      }) as unknown as FileHandle["write"]);
+      const realRm = fsPromises.rm;
+      const rmSpy = spyOn(fsPromises, "rm").mockImplementation((async (...args: Parameters<typeof realRm>) => {
+        if (String(args[0]) === path) throw Object.assign(new Error("EIO: killed"), { code: "EIO" });
+        return realRm(...args);
+      }) as typeof realRm);
+      try {
+        await expect(recoverEnvFile(dir, "again.env", { force: true })).rejects.toThrow("EIO");
+      } finally {
+        writeSpy.mockRestore();
+        rmSpy.mockRestore();
+      }
+      expect(await Bun.file(path).text()).toBe(OLD.slice(0, 5));
+      // The sidecar names the file made again, not the one that is gone.
+      expect((await Bun.file(backupOf("again.env")).text()).split("\n")[0]).toEndWith(` ${await idOf(path)}`);
+      // So the next settle finishes the restoration, rather than taking the file for another's.
+      expect(await recoverEnvFile(dir, "again.env")).toBe("restored");
+      expect(await Bun.file(path).text()).toBe(OLD);
+      expect(await readdir(dir)).toEqual(["again.env"]);
+      await rm(moved, { force: true });
+    });
+
     test("a name that is empty now, or holds no file, is still put back: only another file is refused", async () => {
       await Bun.write(join(dir, "gone.env"), OLD);
       await writeEnvFile(dir, "gone.env", NEXT);
@@ -853,7 +997,7 @@ describe("the sidecar a write keeps beside the file", () => {
     expect(await Bun.file(path).text()).toBe("NEW=1\n");
   });
 
-  test("a sidecar that cannot be removed is an error, not a clean-up that did not happen", async () => {
+  test("a sidecar that cannot be removed is not reported gone: it is marked done first, and the failure logged", async () => {
     await writeEnvFile(dir, "stuck.env", "A=1\n");
     // The first stat is the checks on the sidecar; the next is the removal's look at it.
     const real = fileHandleProto.stat as (this: FileHandle) => Promise<Stats>;
@@ -862,18 +1006,21 @@ describe("the sidecar a write keeps beside the file", () => {
       if (calls++ >= 1) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
       return real.call(this);
     } as FileHandle["stat"]);
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
     try {
-      await expect(recoverEnvFile(dir, "stuck.env", { discard: true })).rejects.toThrow("EIO");
+      expect(await recoverEnvFile(dir, "stuck.env", { discard: true })).toBe("discarded");
+      expect(String(warn.mock.calls.at(-1)?.[0])).toMatch(/could not be removed \(EIO/);
     } finally {
       spy.mockRestore();
+      warn.mockRestore();
     }
-    // Still there, and said to be.
-    expect(await readdir(dir)).toContain(envBackupName("stuck.env"));
-    expect(await recoverEnvFile(dir, "stuck.env", { discard: true })).toBe("discarded");
+    // Still there, and marked so that nothing acts on it; the next look removes it.
+    expect(await Bun.file(backupOf("stuck.env")).text()).toStartWith("anpan-env-backup/2 -bsent ");
+    expect(await recoverEnvFile(dir, "stuck.env")).toBe("discarded");
     expect(await readdir(dir)).toEqual(["stuck.env"]);
   });
 
-  test("a failure to look at the name (anything but its absence) is an error too", async () => {
+  test("a failure to look at the name (anything but its absence) is not taken for its absence", async () => {
     await writeEnvFile(dir, "stuck2.env", "A=1\n");
     const fsPromises = await import("node:fs/promises");
     const realLstat = fsPromises.lstat;
@@ -882,10 +1029,13 @@ describe("the sidecar a write keeps beside the file", () => {
       if (String(args[0]).endsWith(".anpan-backup") && calls++ === 0) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
       return realLstat(...args);
     }) as typeof realLstat);
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
     try {
-      await expect(recoverEnvFile(dir, "stuck2.env", { discard: true })).rejects.toThrow("EIO");
+      await recoverEnvFile(dir, "stuck2.env", { discard: true });
+      expect(String(warn.mock.calls.at(-1)?.[0])).toMatch(/could not be removed \(EIO/);
     } finally {
       spy.mockRestore();
+      warn.mockRestore();
     }
     expect(await readdir(dir)).toContain(envBackupName("stuck2.env"));
   });

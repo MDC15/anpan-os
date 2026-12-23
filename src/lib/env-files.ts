@@ -217,6 +217,39 @@ const BACKUP_TAG_V1 = "anpan-env-backup/1";
  */
 const RESTORING_KIND = { present: "Present", absent: "Absent" } as const;
 
+/**
+ * What the first letter of a sidecar's kind word becomes once the sidecar is done with: its
+ * save was checked and acknowledged (`-resent`, `-bsent`), or a restoration from it finished.
+ * One byte in place, like the restoring note. A done sidecar is never put back and never
+ * judged by the file: every reader only removes it. So a save is acknowledged only once its
+ * sidecar is marked done or gone, and one that then cannot be removed is harmless; neither a
+ * later settle nor a forced recovery of another save can replay it over what came after.
+ * Builds that do not know the mark read the word as no kind at all, a sidecar that is not a
+ * whole one, and drop it without touching the file: the same thing.
+ */
+const DONE_MARK = "-";
+
+/** The kind words a sidecar's header may hold, and what each says. */
+const KINDS: Record<string, { existed: boolean; state: "written" | "restoring" | "done" }> = {
+  present: { existed: true, state: "written" },
+  [RESTORING_KIND.present]: { existed: true, state: "restoring" },
+  [`${DONE_MARK}resent`]: { existed: true, state: "done" },
+  absent: { existed: false, state: "written" },
+  [RESTORING_KIND.absent]: { existed: false, state: "restoring" },
+  [`${DONE_MARK}bsent`]: { existed: false, state: "done" },
+};
+
+/** Where in a sidecar the first letter of its kind word is: after the tag (both versions' are as long) and a space. */
+const KIND_OFFSET = BACKUP_TAG.length + 1;
+
+/**
+ * A digest of an env file's new content, by which a forced recovery is bound to the write that
+ * asked for it (see {@link RecoverOptions.next}). SHA-256, as hex.
+ */
+export function envContentDigest(content: string | Buffer): string {
+  return new Bun.CryptoHasher("sha256").update(content).digest("hex");
+}
+
 /** A sidecar this call made, still open, so it is removed only while it is still the same file. */
 interface Backup {
   path: string;
@@ -278,7 +311,9 @@ async function makeBackup(dir: string, name: string, before: Buffer | null, next
     handle = await open(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | SAFE_OPEN, NEW_FILE_MODE);
   } catch (err) {
     const code = errnoOf(err);
-    if (code === "EEXIST") throw new EnvFileError(`${backupName} appeared beside ${name} while it was saved; it was not saved`, 422);
+    if (code === "EEXIST") {
+      throw new EnvFileError(`${backupName} is beside ${name} (it could not be removed, or appeared while it was saved); ${name} was not saved. Remove ${backupName}`, 422);
+    }
     if (code === "EACCES" || code === "EPERM") {
       throw new EnvFileError(
         `${name} cannot be written: anpan-os keeps its previous content beside it while it writes, and may not create ${backupName} in this folder`,
@@ -311,10 +346,15 @@ async function makeBackup(dir: string, name: string, before: Buffer | null, next
  * file just made is left to its sidecar like any other write that stops part way.
  */
 async function recordCreated(backup: Backup, created: FileHandle): Promise<void> {
-  const token = Buffer.from(idToken(await fileIdOf(created)), "latin1");
-  const { bytesWritten } = await backup.handle.write(token, 0, token.length, backup.idOffset);
-  if (bytesWritten !== token.length) throw new Error("the sidecar took only part of the new file's identity");
-  await backup.handle.sync();
+  await writeId(backup.handle, backup.idOffset, await fileIdOf(created));
+}
+
+/** Write `id` (null: not known, zeros) into the sidecar open as `handle` at `offset`, in place, and sync it. */
+async function writeId(handle: FileHandle, offset: number, id: FileId | null): Promise<void> {
+  const token = Buffer.from(idToken(id), "latin1");
+  const { bytesWritten } = await handle.write(token, 0, token.length, offset);
+  if (bytesWritten !== token.length) throw new Error("the sidecar took only part of the file's identity");
+  await handle.sync();
 }
 
 /**
@@ -347,39 +387,47 @@ async function syncFolder(dir: string): Promise<void> {
 /**
  * What a whole sidecar holds: the bytes the env file held (null: it did not exist), what it
  * was to hold (null in a first-version sidecar, which does not say), the file the write
- * changed (null: not known), and whether putting the old bytes back has begun (always, for a
- * first-version one).
+ * changed (null: not known), whether putting the old bytes back has begun (always, for a
+ * first-version one), and whether it is done with (see DONE_MARK).
  */
 interface BackupContent {
   old: Buffer | null;
   next: Buffer | null;
   id: FileId | null;
   restoring: boolean;
+  done: boolean;
+  /** Where in the sidecar the file's identity is written; null when it has no such field. */
+  idOffset: number | null;
 }
 
 /** A sidecar's content, or null when it is not a whole one (cut short while it was made, or not one at all). */
 function parseBackup(bytes: Buffer): BackupContent | null {
   const end = bytes.indexOf(0x0a);
   if (end < 0 || end > 160) return null;
-  const [tag, kind, ...fields] = bytes.subarray(0, end).toString("latin1").split(" ");
+  const [tag, kindWord = "", ...fields] = bytes.subarray(0, end).toString("latin1").split(" ");
+  const kind = Object.hasOwn(KINDS, kindWord) ? KINDS[kindWord] : undefined;
+  if (!kind) return null;
+  const done = kind.state === "done";
   // Two lengths, then (in this version) the file; one length in the first version.
   const lengths = fields.slice(0, tag === BACKUP_TAG_V1 ? 1 : 2);
   if (lengths.length === 0 || !lengths.every(n => /^\d+$/.test(n))) return null;
   const body = bytes.subarray(end + 1);
   const oldN = Number(lengths[0]);
   if (tag === BACKUP_TAG_V1) {
-    if (fields.length !== 1 || body.length !== oldN) return null;
-    if (kind === "absent") return oldN === 0 ? { old: null, next: null, id: null, restoring: true } : null;
-    return kind === "present" ? { old: body, next: null, id: null, restoring: true } : null;
+    // The first version only ever wrote the lowercase words; it is marked done like any other.
+    if (fields.length !== 1 || body.length !== oldN || kind.state === "restoring") return null;
+    if (!kind.existed) return oldN === 0 ? { old: null, next: null, id: null, restoring: true, done, idOffset: null } : null;
+    return { old: body, next: null, id: null, restoring: true, done, idOffset: null };
   }
   if (tag !== BACKUP_TAG || lengths.length !== 2 || fields.length > 3) return null;
   const id = fields[2] === undefined ? null : parseIdToken(fields[2]);
   if (id === undefined) return null;
+  const idOffset = fields[2] === undefined ? null : end - (2 * ID_DIGITS + 1);
   const newN = Number(lengths[1]);
   if (body.length !== oldN + newN) return null;
-  const restoring = kind === RESTORING_KIND.present || kind === RESTORING_KIND.absent;
-  if (kind === "absent" || kind === RESTORING_KIND.absent) return oldN === 0 ? { old: null, next: body, id, restoring } : null;
-  return kind === "present" || restoring ? { old: body.subarray(0, oldN), next: body.subarray(oldN), id, restoring } : null;
+  const restoring = kind.state === "restoring";
+  if (!kind.existed) return oldN === 0 ? { old: null, next: body, id, restoring, done, idOffset } : null;
+  return { old: body.subarray(0, oldN), next: body.subarray(oldN), id, restoring, done, idOffset };
 }
 
 /**
@@ -389,12 +437,17 @@ function parseBackup(bytes: Buffer): BackupContent | null {
  * only copy of the old bytes for. So a sidecar that cannot be written (it is read-only to its
  * owner, say) refuses the restoration, with the file and the sidecar as they were. A sidecar
  * of the first version has no such word: it is always put back, so there is nothing to note.
+ *
+ * Written again when the sidecar already says so (a restoration being resumed): that note may
+ * be in the page cache only, from an attempt whose sync failed, and a second sync after a
+ * failed one need not write what the first did not. Writing the byte makes it dirty again, so
+ * the sync that follows covers it; and a sidecar that cannot be written still refuses.
  */
 async function markRestoring(handle: FileHandle, backup: BackupContent, name: string): Promise<void> {
-  if (backup.restoring || backup.next === null) return;
+  if (backup.next === null) return;
   const letter = Buffer.from(RESTORING_KIND[backup.old === null ? "absent" : "present"].slice(0, 1), "latin1");
   try {
-    const { bytesWritten } = await handle.write(letter, 0, 1, BACKUP_TAG.length + 1);
+    const { bytesWritten } = await handle.write(letter, 0, 1, KIND_OFFSET);
     if (bytesWritten !== 1) throw new Error("the sidecar took no byte");
     await handle.sync();
   } catch (err) {
@@ -410,18 +463,15 @@ async function markRestoring(handle: FileHandle, backup: BackupContent, name: st
 }
 
 /**
- * Note in the sidecar open as `handle` that the restoration it began is done, so that if the
- * sidecar then cannot be removed, the next settle judges the file by its state (and keeps a
- * hand edit made since) instead of putting the old bytes over it again. The kind word goes
- * back to lowercase: one byte in place, synced, as {@link markRestoring} wrote it.
+ * Note in the sidecar open as `handle` that it is done with (see DONE_MARK), before it is
+ * removed: so that if it then cannot be removed, nothing ever acts on it again. Not a
+ * restoration that would put the old bytes over a later edit, nor a settle that would take a
+ * later edit for an interrupted write. One byte in place, synced, as {@link markRestoring}.
  */
-async function clearRestoring(handle: FileHandle, backup: BackupContent): Promise<void> {
-  if (!backup.restoring || backup.next === null) return;
-  const letter = Buffer.from(RESTORING_KIND[backup.old === null ? "absent" : "present"].slice(0, 1).toLowerCase(), "latin1");
-  const { bytesWritten } = await handle.write(letter, 0, 1, BACKUP_TAG.length + 1);
+async function markDone(handle: FileHandle): Promise<void> {
+  const { bytesWritten } = await handle.write(Buffer.from(DONE_MARK, "latin1"), 0, 1, KIND_OFFSET);
   if (bytesWritten !== 1) throw new Error("the sidecar took no byte");
   await handle.sync();
-  backup.restoring = false;
 }
 
 /**
@@ -471,6 +521,13 @@ export interface RecoverOptions {
    * what an interrupted write left: that goes by what the file holds (see classifyEnvBackup).
    */
   force?: boolean;
+  /**
+   * With `force`: the {@link envContentDigest} of what the write that failed was writing. A
+   * sidecar that records other new bytes was not made by that write (it is one an earlier save
+   * left, which the failed write never got as far as settling), so it is settled by the file's
+   * state instead of put back by force: a failed save never undoes one that came before it.
+   */
+  next?: string;
 }
 
 /**
@@ -483,8 +540,13 @@ export interface RecoverOptions {
  * - changed: left alone, with a warning, and the sidecar goes: it describes a write that is
  *   not the file's latest.
  *
- * With `force`, the old bytes are put back whatever the file holds. With `discard`, only the
- * sidecar is removed.
+ * With `force`, the old bytes are put back whatever the file holds (bound to one write by
+ * `next`). With `discard`, only the sidecar is removed. A sidecar marked done (see DONE_MARK)
+ * is only removed, whatever is asked.
+ *
+ * Whatever was found, the sidecar is marked done before it is removed. One that then cannot be
+ * removed is harmless, and is logged, not thrown; only one that could be neither marked nor
+ * removed (and so might still act) is an error.
  *
  * Every byte is read and written by this process with its own rights (the folder owner's,
  * in a worker), so a sidecar tells nobody anything its reader could not read already. It
@@ -521,29 +583,35 @@ export async function recoverEnvFile(dir: string, name: string, options: Recover
     if (!info.isFile() || info.nlink > 1 || info.uid !== process.geteuid?.()) throw stray();
     const backup = parseBackup(await handle.readFile());
     let outcome: Recovery = "discarded";
-    if (backup && !options.discard) {
-      outcome = options.force || backup.restoring
-        ? await restore(dir, name, backup, handle, options.force === true)
+    if (backup && !options.discard && !backup.done) {
+      // Forced only for the write it was asked for: a sidecar recording other new bytes is an
+      // earlier save's, and is settled like any other.
+      const force = options.force === true
+        && (options.next === undefined || (backup.next !== null && envContentDigest(backup.next) === options.next));
+      outcome = force || backup.restoring
+        ? await restore(dir, name, backup, handle, force)
         : await settle(dir, name, backup, handle);
     }
-    // A restoration that is done is noted as done before the sidecar goes. Were the sidecar
-    // then to stay, it would otherwise still say "being put back", and the next settle would
-    // put the old bytes over whatever has been written to the file since.
+    // Done with, and noted so before it goes. Were the sidecar then to stay, it would otherwise
+    // still describe a write: the next settle would judge a later edit by it (and might take it
+    // for an interrupted write), and one still marked as being put back would put the old bytes
+    // over it. One that is not whole is never acted on anyway.
     let unnoted: unknown = null;
-    if (backup?.restoring && (outcome === "restored" || outcome === "removed")) {
-      await clearRestoring(handle, backup).catch((err: unknown) => { unnoted = err; });
-    }
+    if (backup && !backup.done) await markDone(handle).catch((err: unknown) => { unnoted = err; });
     try {
       await removeIfOurs(path, handle);
     } catch (err) {
-      if (unnoted === null) throw err;
+      const why = err instanceof Error ? err.message : String(err);
+      if (unnoted === null) {
+        console.warn(`[env-files] ${backupName} is done with but could not be removed (${why}); nothing acts on it again, and it is removed when ${name} is next settled`);
+        return outcome;
+      }
       throw new EnvFileError(
-        `${name} was put back, but ${backupName} could neither be marked as finished (${unnoted instanceof Error ? unnoted.message : String(unnoted)}) `
-        + `nor removed (${err instanceof Error ? err.message : String(err)}); remove it by hand before ${name} is next changed`,
+        `${backupName} beside ${name} could neither be marked as done (${unnoted instanceof Error ? unnoted.message : String(unnoted)}) `
+        + `nor removed (${why}); remove it by hand before ${name} is next changed`,
         422, { cause: err },
       );
     }
-    if (unnoted !== null) console.warn(`[env-files] ${backupName} could not be marked as finished, and was removed: ${unnoted instanceof Error ? unnoted.message : String(unnoted)}`);
     return outcome;
   } finally {
     await handle.close().catch(() => {});
@@ -558,14 +626,18 @@ export async function recoverEnvFile(dir: string, name: string, options: Recover
  *
  * A file another file has replaced since (see {@link FileId}) is not the write's to undo: its
  * old bytes would go into a stranger's file, possibly one its owner meant to keep or another
- * user may read. Forced, that is refused and the sidecar kept; otherwise it is `changed`,
- * like any edit made since, and the file is left as it is.
+ * user may read. So is anything at the name that is not a regular file (a link, a FIFO): no
+ * write of ours leaves one. Forced, that is refused and the sidecar kept; otherwise it is
+ * `changed`, like any edit made since, and the entry is left as it is, never removed.
  */
 async function restore(dir: string, name: string, backup: BackupContent, sidecar: FileHandle, force: boolean): Promise<Recovery> {
   const goal = backup.old;
   const now = await readCurrent(dir, name, goal?.length ?? 0);
-  if (replaced(backup.id, now.id)) {
-    if (force) throw replacedError(name);
+  // `other` with no identity: a link or not a regular file (a regular file merely larger than
+  // asked for still has its identity, and is judged by it).
+  const notAFile = now.content === "other" && now.id === null;
+  if (notAFile || replaced(backup.id, now.id)) {
+    if (force) throw replacedError(name, notAFile);
     console.warn(`[env-files] ${name} is no longer the file an earlier save of it changed: it was left as it is`);
     return "changed";
   }
@@ -573,19 +645,20 @@ async function restore(dir: string, name: string, backup: BackupContent, sidecar
   if (!alreadyThere) {
     await markRestoring(sidecar, backup, name);
     if (goal === null) {
-      // rm acts on the entry itself: whatever is at the name now is removed, not followed.
+      // rm acts on the entry itself, and it is a regular file of the save's (checked above).
       await rm(join(dir, name), { force: true });
     } else {
-      await restoreBytes(dir, name, goal, backup.id);
+      await restoreBytes(dir, name, goal, backup, sidecar);
     }
   }
   return goal === null ? "removed" : "restored";
 }
 
-/** The refusal to put old bytes into a file that is not the one the save changed. */
-function replacedError(name: string): EnvFileError {
+/** The refusal to put old bytes into (or remove) what is not the file the save changed. */
+function replacedError(name: string, notAFile = false): EnvFileError {
+  const what = notAFile ? "a link or not a regular file is at its name now" : "another file has taken its name since";
   return new EnvFileError(
-    `${name} is not the file the save changed: another file has taken its name since. anpan-os did not put the old content into it, and left it as it is`,
+    `${name} is not the file the save changed: ${what}. anpan-os did not put the old content into it, and left it as it is`,
     422,
   );
 }
@@ -657,25 +730,41 @@ export async function envNamesWithBackup(dir: string): Promise<string[]> {
 
 /**
  * Make `bytes` the content of the env file `name` in `dir` again, in place, or as a new file
- * if it is gone. In place only into the file `id` (when known): see {@link restore}.
+ * if it is gone. In place only into the file the sidecar `backup` names (when known): see
+ * {@link restore}.
+ *
+ * A file made again is a new file, which the sidecar (open as `sidecar`) must name from then
+ * on: otherwise a restoration stopped while it fills it would be found next time in a file
+ * that is not the one recorded, taken for another's, and the old bytes dropped. So the
+ * identity is set to "not known" (synced) before the file is made, and to the new file's
+ * (synced) once it exists, as a save that creates a file does.
  */
-async function restoreBytes(dir: string, name: string, bytes: Buffer, id: FileId | null): Promise<void> {
+async function restoreBytes(dir: string, name: string, bytes: Buffer, backup: BackupContent, sidecar: FileHandle): Promise<void> {
   const target = join(dir, name);
   const existing = await openExisting(target, name);
   if (existing) {
     try {
       await assertWritableInPlace(existing, name);
       // Judged on the handle that is written through, so no swap after a look can get past it.
-      if (replaced(id, await fileIdOf(existing))) throw replacedError(name);
+      if (replaced(backup.id, await fileIdOf(existing))) throw replacedError(name);
       await writeAll(existing, bytes);
     } finally {
       await existing.close();
     }
     return;
   }
+  // A sidecar without the field (the first builds of this version) knows no file anyway.
+  if (backup.idOffset !== null && backup.id !== null) {
+    await writeId(sidecar, backup.idOffset, null);
+    backup.id = null;
+  }
   const created = await createNew(dir, target, name);
   if (!created) throw new EnvFileError(`${name} kept changing while it was put back; it was not`, 422);
   try {
+    if (backup.idOffset !== null) {
+      backup.id = await fileIdOf(created);
+      await writeId(sidecar, backup.idOffset, backup.id);
+    }
     await writeAll(created, bytes);
   } catch (err) {
     await removeIfOurs(target, created).catch(() => {});
