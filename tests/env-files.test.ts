@@ -7,7 +7,7 @@
  */
 import { test, expect, describe, beforeAll, beforeEach, afterAll, spyOn } from "bun:test";
 import { join, resolve } from "node:path";
-import { mkdtempSync, type Stats } from "node:fs";
+import { constants, mkdtempSync, type Stats } from "node:fs";
 import { tmpdir } from "node:os";
 import { chown, link, lstat, mkdir, open, readdir, rename, rm, stat, symlink, chmod, type FileHandle } from "node:fs/promises";
 import * as fsPromises from "node:fs/promises";
@@ -920,6 +920,42 @@ describe("the sidecar a write keeps beside the file", () => {
       // So the next settle finishes the restoration, rather than taking the file for another's.
       expect(await recoverEnvFile(dir, "again.env")).toBe("restored");
       expect(await Bun.file(path).text()).toBe(OLD);
+      expect(await readdir(dir)).toEqual(["again.env"]);
+      await rm(moved, { force: true });
+    });
+
+    test("a restoration that cannot make the file again keeps the identity it had: a file made there by hand is not filled with the old bytes", async () => {
+      const path = join(dir, "again.env");
+      await Bun.write(path, OLD);
+      await writeEnvFile(dir, "again.env", NEXT);
+      const before = (await Bun.file(backupOf("again.env")).text()).split("\n")[0]!;
+      // Gone from the folder, but kept elsewhere so that a file made later cannot reuse its inode.
+      const moved = join(dir, "..", "envf-moved-away-2.tmp");
+      await rename(path, moved);
+      // The file cannot be made again (a full disk, say).
+      const realOpen = fsPromises.open;
+      const openSpy = spyOn(fsPromises, "open").mockImplementation((async (...args: Parameters<typeof realOpen>) => {
+        if (String(args[0]) === path && typeof args[1] === "number" && (args[1] & constants.O_CREAT)) {
+          throw Object.assign(new Error("ENOSPC: no space left"), { code: "ENOSPC" });
+        }
+        return realOpen(...args);
+      }) as typeof realOpen);
+      try {
+        await expect(recoverEnvFile(dir, "again.env", { force: true })).rejects.toThrow("ENOSPC");
+      } finally {
+        openSpy.mockRestore();
+      }
+      // Still the identity of the file the save changed, not "not known".
+      expect((await Bun.file(backupOf("again.env")).text()).split("\n")[0]!.split(" ").at(-1)).toBe(before.split(" ").at(-1));
+      // Someone makes the file by hand before the next try: it is theirs, and kept as it is.
+      await Bun.write(path, "MINE=by hand\n");
+      const warn = spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        expect(await recoverEnvFile(dir, "again.env")).toBe("changed");
+      } finally {
+        warn.mockRestore();
+      }
+      expect(await Bun.file(path).text()).toBe("MINE=by hand\n");
       expect(await readdir(dir)).toEqual(["again.env"]);
       await rm(moved, { force: true });
     });

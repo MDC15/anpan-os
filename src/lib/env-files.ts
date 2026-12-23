@@ -754,12 +754,27 @@ async function restoreBytes(dir: string, name: string, bytes: Buffer, backup: Ba
     return;
   }
   // A sidecar without the field (the first builds of this version) knows no file anyway.
-  if (backup.idOffset !== null && backup.id !== null) {
+  const recorded = backup.id;
+  if (backup.idOffset !== null && recorded !== null) {
     await writeId(sidecar, backup.idOffset, null);
     backup.id = null;
   }
-  const created = await createNew(dir, target, name);
-  if (!created) throw new EnvFileError(`${name} kept changing while it was put back; it was not`, 422);
+  let created: FileHandle | null;
+  try {
+    created = await createNew(dir, target, name);
+  } catch (err) {
+    // Nothing of ours left at the name: the identity goes back, so a file someone makes there
+    // before the next try is taken for theirs, not filled with the old bytes. If an empty file
+    // of ours could not be removed, "not known" stays, and the next try fills that file.
+    const left = await lstat(target).then(() => true, (e: unknown) => errnoOf(e) !== "ENOENT");
+    if (!left) await putIdBack(sidecar, backup, recorded);
+    throw err;
+  }
+  if (!created) {
+    // Someone else's file took the name first: it is not the one the sidecar names.
+    await putIdBack(sidecar, backup, recorded);
+    throw new EnvFileError(`${name} kept changing while it was put back; it was not`, 422);
+  }
   try {
     if (backup.idOffset !== null) {
       backup.id = await fileIdOf(created);
@@ -771,6 +786,21 @@ async function restoreBytes(dir: string, name: string, bytes: Buffer, backup: Ba
     throw err;
   } finally {
     await created.close().catch(() => {});
+  }
+}
+
+/**
+ * Write the identity `id` the sidecar named before a restoration set it to "not known", when
+ * that restoration made no file after all. Best effort: the restoration's own failure is what
+ * is reported, and a sidecar left saying "not known" is judged by content, as before.
+ */
+async function putIdBack(sidecar: FileHandle, backup: BackupContent, id: FileId | null): Promise<void> {
+  if (backup.idOffset === null || id === null || backup.id !== null) return;
+  try {
+    await writeId(sidecar, backup.idOffset, id);
+    backup.id = id;
+  } catch {
+    // Left "not known"; see above.
   }
 }
 
