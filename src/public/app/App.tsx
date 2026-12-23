@@ -18,6 +18,8 @@ import { ServerSettingsPage } from "./pages/ServerSettingsPage";
 import { MusicShell }       from "./pages/music/MusicShell";
 import { useMusicStore }    from "./stores/musicStore";
 import { useBrandingStore } from "./stores/brandingStore";
+import { useAppearanceStore } from "./stores/appearanceStore";
+import { WallpaperScope }  from "./components/Wallpaper";
 
 /**
  * The app: the current page, and over any of them a restart or shutdown in progress. The
@@ -49,6 +51,9 @@ function CurrentPage() {
   useEffect(() => {
     if (view === "app" && prevViewRef.current !== "app") {
       void useSystemStore.getState().reload();
+      // Behind the sign-in, so it can only be asked for now. The cached copy has been showing
+      // the wallpaper since the first paint; this brings it up to date.
+      void useAppearanceStore.getState().load();
     }
     prevViewRef.current = view;
   }, [view]);
@@ -73,15 +78,18 @@ function CurrentPage() {
   if (view === "passkeySetup") return <PasskeySetupPage />;
   if (view === "login")        return <LoginPage onSuccess={(u) => login(u)} />; // login is async, returns Promise
 
-  if (path.startsWith("/files"))  return <><FilesPage onNavigate={navigate} /><ToastContainer /></>;
-  if (path.startsWith("/store"))  return <><AppStorePage onNavigate={navigate} /><ToastContainer /></>;
+  // Home, Files and the App Store can show the wallpaper; WallpaperScope decides from the
+  // address whether this one does. One element type at one place in the tree, so it stays
+  // mounted (and its picture loaded) as one of these replaces another.
+  if (path.startsWith("/files"))  return <><WallpaperScope><FilesPage onNavigate={navigate} /></WallpaperScope><ToastContainer /></>;
+  if (path.startsWith("/store"))  return <><WallpaperScope><AppStorePage onNavigate={navigate} /></WallpaperScope><ToastContainer /></>;
   if (path.startsWith("/account")) return <><AccountPage onNavigate={navigate} /><ToastContainer /></>;
   if (path === "/settings" || path.startsWith("/settings/")) return <><ServerSettingsPage onNavigate={navigate} /><ToastContainer /></>;
   if (path.startsWith("/terminal")) return <><TerminalPage onNavigate={navigate} /><ToastContainer /></>;
   if (path.startsWith("/backups")) return <><BackupsPage onNavigate={navigate} /><ToastContainer /></>;
   if (path === "/music" || path.startsWith("/music/")) return <MusicRedirect />;
 
-  return <><HomePage onNavigate={navigate} /><ToastContainer /></>;
+  return <><WallpaperScope><HomePage onNavigate={navigate} /></WallpaperScope><ToastContainer /></>;
 }
 
 /**

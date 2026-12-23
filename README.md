@@ -59,6 +59,7 @@ Manage Docker Compose stacks, browse files, monitor system resources, and instal
 - **OpenID Connect sign-in** — sign in through any OpenID Connect (OIDC) provider, such as Pocket ID, Authelia, Authentik or Keycloak, once your identity there is linked to your account. See [Authentication settings](#authentication-settings)
 - **Server settings** — how people sign in, changed in the browser without a restart: password everywhere or only on the local network, passkeys, requiring two-factor sign-in, OpenID Connect. See [Authentication settings](#authentication-settings)
 - **Login screen** — a title, logo and background image of your own on the sign-in, setup and passkey screens, and in the browser tab, so two machines are told apart. A theme switcher sits in the corner of those screens. See [Login screen](#login-screen)
+- **Wallpaper** — a personal picture behind Home, Files and the App Store, with a veil over it and see-through panels, each page switched on or off. See [Wallpaper](#wallpaper)
 - **Account page** — avatar, password, two-factor sign-in, passkeys, Docker Hub sign-in and API keys in one place, opened from your name in the top bar
 - **API keys** — scoped Bearer tokens so scripts and AI agents can manage stacks through anpan-os, with an OpenAPI description of every route. See [API access](#api-access)
 - **MCP for AI agents** — Claude Code and other MCP clients manage apps through anpan-os at `/api/mcp`, with tools limited by the API key's scope. See [MCP access](#mcp-access)
@@ -364,7 +365,7 @@ A request outside the key's scope gets **403**; a wrong, revoked or expired key 
 Things to know:
 
 - **Treat any `operate` or `full` key like a root password.** A key that can deploy a compose file can mount any host path into a container.
-- **Keys cannot manage keys, change the password, touch the avatar, or change server settings** (authentication, the login screen). Those routes accept only a signed-in browser.
+- **Keys cannot manage keys, change the password, touch the avatar, or change server settings** (authentication, the login screen, the app's wallpaper). Those routes accept only a signed-in browser; a key cannot even read the wallpaper.
 - **Changing your password revokes every API key**, the same way it signs out every browser.
 - Each key shows when and from which address it was last used. Every write made with a key is logged as `[api-key] <name> (<id>) <METHOD> <path>` in the service log (`journalctl -u anpan-os`).
 - **Installs, deploys, updates, repairs and CasaOS migrations start a job** and answer `202` with it (`409` with the job in the way when that stack is busy). Follow it with `GET /api/jobs/<id>` (status and log so far) or the event stream `GET /api/jobs/stream` (`curl -N`); stop it with `POST /api/jobs/<id>/cancel`. Compress and extract jobs name files in their titles and logs, so only a `full` key sees them: to a `read` or `operate` key they are not listed, not streamed, and answer `404`. Container logs still stream as Server-Sent Events.
@@ -440,6 +441,18 @@ A provider that runs on this same machine behind the reverse proxy, as Pocket ID
 - **Background image**, behind the sign-in card under a dark layer, so the card and heading stay readable in the light and dark theme: PNG, JPEG or WebP, up to 5 MB (the browser shrinks it to at most 1920 px on its longer side first). SVG is not accepted.
 
 Remove an image and the anpan icon or the plain background comes back. The title, logo and background are **public**: anyone who can reach the server sees them with no sign-in, so put nothing private in them. The images are kept in `branding/` under the runtime directory. They are not part of a system backup (the title is): after a restore, upload them again.
+
+---
+
+## Wallpaper
+
+**Server settings → Appearance → Main app** puts a picture of your own behind the pages of the app you see once signed in. One wallpaper, with a switch for each of **Home**, **Files** and the **App Store** (all on once a picture is set); Settings, Account, the Terminal and Backups always stay plain.
+
+- **Wallpaper**: PNG, JPEG or WebP, up to 5 MB (the browser shrinks it to at most 1920 px on its longer side first). SVG is not accepted.
+- **Veil**, 0 to 80 %: a layer over the picture in the page's own colour (dark in the dark theme, pale in the light one), so text that sits straight on the picture stays readable.
+- **Panel opacity**, 0 to 100 %, and **blur**: the cards, tiles and bars on the page let the picture show through by this much, with the picture behind them blurred if you like. 100 % is the solid panel the app has without a wallpaper. Menus, dialogs, drawers, notifications and the Music Player always stay solid. The page warns when the opacity is low enough that small text could be hard to read over a very bright or very dark picture, in either theme.
+
+The preview beside the settings shows a sketch of the app in the light or dark theme with whatever is on the page, saved or not. Unlike the login screen's background, the wallpaper is **private**: it is served only to a signed-in browser (never without a session, and never to an API key, whatever its scope), and it is not offered to MCP or the OpenAPI document. The picture is kept in `appearance/` under the runtime directory. It is not part of a system backup (the settings are): after a restore, upload it again.
 
 ---
 

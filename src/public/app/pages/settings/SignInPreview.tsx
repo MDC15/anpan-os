@@ -1,16 +1,17 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Globe, House, Monitor, Moon, Smartphone, Sun, type LucideIcon } from "lucide-react";
 import { AuthCard } from "../../components/AuthCard";
 import { SignInMethods } from "../../components/SignInMethods";
 import { TARGET } from "../account/styles";
 import type { Branding } from "../../lib/branding";
-import { fitPreview, PREVIEW_SCREENS, type PreviewScreen, type Size } from "../../lib/preview-fit";
+import { fitPreview, PREVIEW_SCREENS, type PreviewScreen } from "../../lib/preview-fit";
+import { usePreviewSpace } from "./usePreviewSpace";
 import { signInOptionsFor, type SignInChoices, type SignInPlace } from "../../lib/sign-in-options";
 import { useAuthStore } from "../../stores/authStore";
 import { useThemeStore, type ResolvedTheme } from "../../stores/themeStore";
 
 /** A row of buttons of which one is on, such as Dark / Light. */
-function Toggle<T extends string>({ label, value, options, onChange }: {
+export function Toggle<T extends string>({ label, value, options, onChange }: {
   label: string;
   value: T;
   options: readonly { value: T; label: string; icon: LucideIcon }[];
@@ -35,12 +36,12 @@ function Toggle<T extends string>({ label, value, options, onChange }: {
   );
 }
 
-const THEMES = [
+export const THEMES = [
   { value: "dark", label: "Dark", icon: Moon },
   { value: "light", label: "Light", icon: Sun },
 ] as const satisfies readonly { value: ResolvedTheme; label: string; icon: LucideIcon }[];
 
-const SCREENS = [
+export const SCREENS = [
   { value: "desktop", label: "Desktop", icon: Monitor },
   { value: "phone", label: "Phone", icon: Smartphone },
 ] as const satisfies readonly { value: PreviewScreen; label: string; icon: LucideIcon }[];
@@ -81,17 +82,7 @@ export function SignInPreview({ branding, signIn, note }: {
   const [seenFrom, setSeenFrom] = useState<"local" | "away" | null>(null);
   const storedOptions = useAuthStore(s => s.loginMethods);
 
-  const stageRef = useRef<HTMLDivElement>(null);
-  const [space, setSpace] = useState<Size>({ width: 0, height: 0 });
-  useLayoutEffect(() => {
-    const stage = stageRef.current;
-    if (!stage) return;
-    const observer = new ResizeObserver(([entry]) => {
-      if (entry) setSpace({ width: entry.contentRect.width, height: entry.contentRect.height });
-    });
-    observer.observe(stage);
-    return () => observer.disconnect();
-  }, []);
+  const { stageRef, space } = usePreviewSpace();
 
   const screen = PREVIEW_SCREENS[device];
   const fit = fitPreview(screen, space);

@@ -76,7 +76,7 @@ export function UpdatesMenu() {
       )}
 
       {open && (
-        <div className="absolute left-0 top-full mt-1.5 w-52 max-w-[calc(100vw-2rem)] bg-gray-900 border border-gray-700 rounded-xl shadow-2xl py-1 z-50">
+        <div className="solid-surface absolute left-0 top-full mt-1.5 w-52 max-w-[calc(100vw-2rem)] bg-gray-900 border border-gray-700 rounded-xl shadow-2xl py-1 z-50">
           <MenuItem
             icon={<RefreshCw size={13} />}
             label={running ? "Check running…" : "Check all"}
@@ -106,7 +106,7 @@ export function UpdatesMenu() {
       {/* A manual check that collided with a running one — ask rather than silently
           doing nothing, since the user explicitly asked for a fresh check. */}
       {blocked && (
-        <div className="absolute left-0 top-full mt-1.5 w-72 max-w-[calc(100vw-6rem)] bg-gray-900 border border-gray-700 rounded-xl shadow-2xl p-3 z-50">
+        <div className="solid-surface absolute left-0 top-full mt-1.5 w-72 max-w-[calc(100vw-6rem)] bg-gray-900 border border-gray-700 rounded-xl shadow-2xl p-3 z-50">
           <p className="text-xs text-gray-300 leading-relaxed">
             {blocked.reason === "running"
               ? <>A check is already running — {blocked.run.completed}/{blocked.run.total} done.</>

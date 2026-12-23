@@ -159,7 +159,7 @@ export function TopBar({ version, onNavigate, currentPath = "/", showUpdates = t
 
   return (
     <>
-    <header className="h-12 border-b border-gray-800 px-3 sm:px-5 flex items-center gap-0 shrink-0 bg-gray-950">
+    <header className="wp-bar h-12 border-b border-gray-800 px-3 sm:px-5 flex items-center gap-0 shrink-0 bg-gray-950">
 
       {/* Branding */}
       <button
