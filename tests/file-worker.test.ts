@@ -364,7 +364,9 @@ describe("env files through the worker", () => {
 
   test("a root folder this process cannot hold through /proc is worked in only through a path nobody else can change", async () => {
     // As root sees it on a system without /proc/self/fd (macOS), in a folder of root's: this
-    // process does the work, by name. dest's folders above are this user's, not root's.
+    // process does the work, by name. dest's folders above are this user's, not root's —
+    // run as root they are root's, the path is trusted, and there is nothing to refuse.
+    if (process.getuid?.() === 0) return;
     workspaceOptions.viaProc = false;
     const euid = spyOn(process, "geteuid").mockReturnValue(0);
     const who = spyOn(client, "workerIdentityFor").mockResolvedValue(null);
