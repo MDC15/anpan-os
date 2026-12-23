@@ -21,7 +21,7 @@
  * worker, and the server in a folder of root's, run.
  */
 import { constants, type BigIntStats, type Stats } from "node:fs";
-import { lstat, open, readdir, rename, rm, stat, unlink, type FileHandle } from "node:fs/promises";
+import { access, lstat, open, readdir, rename, rm, stat, unlink, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { parse } from "yaml";
 import { COMPOSE_FILE } from "./compose-cmd";
@@ -29,6 +29,15 @@ import { envFileRefs, isEnvFileName, sortEnvFiles } from "../constants/env-file"
 
 /** Mode of an env file anpan-os creates: owner only, as it may hold passwords. */
 const NEW_FILE_MODE = 0o600;
+
+/**
+ * The most an env file saved through anpan-os may hold, in bytes of UTF-8: 1 MiB. A redeploy
+ * keeps what each env file it changes held, to put back if it fails, and reads at most this
+ * much for it; a save may not make a file a redeploy could then never replace. The owner's
+ * worker sends the content as one line of its protocol, which caps at 8 MiB even for text
+ * the JSON has to escape. A real env file is a few kilobytes.
+ */
+export const MAX_ENV_FILE_BYTES = 1024 * 1024;
 
 /** A refusal with the status a route should answer with. */
 export class EnvFileError extends Error {
@@ -181,8 +190,9 @@ function permissionDenied(name: string, err: unknown): EnvFileError {
  * at the name after the look below is replaced, not written through.
  *
  * What may be at the name: nothing (the file is created), or a regular file with no other
- * hard link (replaced; the other name would silently keep the old content). A link, a folder,
- * a FIFO or anything else is refused, with nothing written.
+ * hard link (replaced; the other name would silently keep the old content) that the writer may
+ * write to (a read-only file is refused, as a write in place would be). A link, a folder, a
+ * FIFO or anything else is refused, with nothing written.
  *
  * **The owner rule.** The new file is made by whoever does the write, so it is theirs. In a
  * folder of another user's that is a worker running as that user (see file-worker/as-owner),
@@ -220,6 +230,16 @@ export async function writeEnvFile(dir: string, name: string, content: string): 
     if (me !== undefined && me !== 0 && current.uid !== me) {
       throw new EnvFileError(`${name} belongs to another user; change its owner first. It was not saved`, 422);
     }
+    // The rename would replace a file its owner made read-only (0400, say) as easily as any
+    // other, since it needs only the folder's rights. A save is a write to the file, so the
+    // file's own rights decide. Asked as the writer: the worker runs as the owner, real uid
+    // and all; root, the server in a folder of root's, may write any file and saves as before.
+    await access(target, constants.W_OK).catch((err: unknown) => {
+      if (errnoOf(err) === "EACCES" || errnoOf(err) === "EPERM") {
+        throw new EnvFileError(`${name} is read-only; it was not saved`, 422, { cause: err });
+      }
+      throw err;
+    });
   }
   // A new file's owner comes from the folder. stat, not lstat: `dir` is the stack folder
   // anpan-os itself resolved (or holds), and only its owner's ids are read from it.

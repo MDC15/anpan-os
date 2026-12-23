@@ -14,7 +14,7 @@ import * as fsPromises from "node:fs/promises";
 import { createApp } from "../src/app";
 import { TEST_JWT, loginAs } from "./helpers";
 import { DEFAULT_ENV_FILE, envFileRefs, isEnvFileName, sortEnvFiles } from "../src/constants/env-file";
-import { EnvFileError, envTempName, listEnvFiles, readEnvFile, readEnvFileBytes, writeEnvFile } from "../src/lib/env-files";
+import { EnvFileError, MAX_ENV_FILE_BYTES, envTempName, listEnvFiles, readEnvFile, readEnvFileBytes, writeEnvFile } from "../src/lib/env-files";
 import { envWorker, writeEnvFileAsOwner } from "../src/lib/file-worker/as-owner";
 import { stackDir } from "../src/lib/stack-ops";
 import { config } from "../src/config";
@@ -228,6 +228,56 @@ describe("writing", () => {
     }
     expect(await Bun.file(path).text()).toBe("OLD=1\n");
     expect(await readdir(dir)).toEqual(["theirs.env"]);
+  });
+
+  // Root may write any file, so a read-only one is saved as before: nothing to refuse.
+  const userTest = process.geteuid?.() === 0 ? test.skip : test;
+
+  userTest("a read-only file is refused before anything is written, as a write to it would be", async () => {
+    const path = join(dir, "locked.env");
+    await Bun.write(path, "OLD=1\n");
+    await chmod(path, 0o400);
+    const before = await stat(path);
+    const err = await writeEnvFile(dir, "locked.env", "NEW=1\n").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(EnvFileError);
+    expect(err).toMatchObject({ status: 422, message: "locked.env is read-only; it was not saved" });
+    // Not replaced by a rename either: the same file, as it was, and no temporary one beside it.
+    expect((await stat(path)).ino).toBe(before.ino);
+    expect(await Bun.file(path).text()).toBe("OLD=1\n");
+    expect(await readdir(dir)).toEqual(["locked.env"]);
+  });
+
+  test("content over the limit is refused before anything is asked of anyone, counted in bytes", async () => {
+    const worker = spyOn(envWorker, "run");
+    try {
+      // Fewer characters than the limit, but more bytes: ü is two in UTF-8.
+      const wide = "ü".repeat(MAX_ENV_FILE_BYTES / 2 + 1);
+      for (const content of ["A=".padEnd(MAX_ENV_FILE_BYTES + 1, "x"), wide]) {
+        const err = await writeEnvFileAsOwner(dir, "big.env", content).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(EnvFileError);
+        expect(err).toMatchObject({ status: 422 });
+        expect((err as Error).message).toContain(`at most ${MAX_ENV_FILE_BYTES} (1 MiB)`);
+      }
+      expect(worker).not.toHaveBeenCalled();
+      expect(await readdir(dir)).toEqual([]);
+      // At the limit exactly is saved.
+      await writeEnvFileAsOwner(dir, "big.env", "A=".padEnd(MAX_ENV_FILE_BYTES, "x"));
+      expect(Bun.file(join(dir, "big.env")).size).toBe(MAX_ENV_FILE_BYTES);
+    } finally {
+      worker.mockRestore();
+    }
+  });
+
+  test("a write bound to the owner it was read as is refused once the folder is someone else's", async () => {
+    await Bun.write(join(dir, ".env"), "NOW=1\n");
+    const owner = (await stat(dir)).uid;
+    const err = await writeEnvFileAsOwner(dir, ".env", "OLD=1\n", owner + 1).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(EnvFileError);
+    expect((err as Error).message).toContain(`read as the stack folder's owner, uid ${owner + 1}, and the folder now belongs to uid ${owner}`);
+    expect(await Bun.file(join(dir, ".env")).text()).toBe("NOW=1\n");
+    // The owner it was read as gets it.
+    await writeEnvFileAsOwner(dir, ".env", "OLD=1\n", owner);
+    expect(await Bun.file(join(dir, ".env")).text()).toBe("OLD=1\n");
   });
 
   test("a write that fails before its rename leaves the old file byte for byte, and no temporary file", async () => {
@@ -468,6 +518,19 @@ describe("routes", () => {
     expect((await call("PUT", `${base}/envfiles/oidc.env`, { content: "NEW=1\n" })).status).toBe(200);
     expect(await Bun.file(join(dir, "oidc.env")).text()).toBe("NEW=1\n");
     expect(await modeOf(join(dir, "oidc.env"))).toBe(0o640);
+  });
+
+  test("PUT refuses a read-only file and content over 1 MiB with 422, and writes nothing", async () => {
+    const big = await call("PUT", `${base}/envfiles/big.env`, { content: "A=".padEnd(MAX_ENV_FILE_BYTES + 1, "x") });
+    expect(big.status).toBe(422);
+    expect(big.body.error).toContain("1 MiB");
+    expect(await readdir(dir)).toEqual([]);
+    if (process.geteuid?.() === 0) return;   // root writes a read-only file anyway
+    await Bun.write(join(dir, "locked.env"), "OLD=1\n");
+    await chmod(join(dir, "locked.env"), 0o400);
+    const locked = await call("PUT", `${base}/envfiles/locked.env`, { content: "NEW=1\n" });
+    expect(locked).toEqual({ status: 422, body: { error: "locked.env is read-only; it was not saved" } });
+    expect(await Bun.file(join(dir, "locked.env")).text()).toBe("OLD=1\n");
   });
 
   test("traversal, separators and other names are refused with 422, for reading and writing", async () => {

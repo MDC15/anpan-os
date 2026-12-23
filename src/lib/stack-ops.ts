@@ -32,8 +32,8 @@ import { PROJECT_NAME_RE } from "../constants/stack";
 import { invalidateOriginCache } from "../plugins/routeDocker";
 import { buildComposeSourceReport, adoptComposeFile, findOrphanServices } from "./compose-source";
 import { updateChecker } from "./update-checker";
-import { EnvFileError, type FileId } from "./env-files";
-import { readEnvFileAsOwner, removeEnvFileAsOwner, writeEnvFileAsOwner } from "./file-worker/as-owner";
+import { EnvFileError, MAX_ENV_FILE_BYTES, type FileId } from "./env-files";
+import { removeEnvFileAsOwner, snapshotEnvFileAsOwner, writeEnvFileAsOwner, type EnvFileSnapshot } from "./file-worker/as-owner";
 import { DEFAULT_ENV_FILE, isEnvFileName } from "../constants/env-file";
 import { WorkerRefusalError, WorkerUnavailableError } from "./file-worker/client";
 
@@ -121,11 +121,10 @@ async function readIfExists(path: string): Promise<string | null> {
 
 /**
  * The most of an env file a redeploy reads, as the folder's owner, to build on (`.env`) or
- * to keep for its rollback. The owner's worker sends it back as one line of the protocol,
- * which caps at 8 MiB even for text the JSON has to escape, and the rollback sends it back
- * the same way; a real env file is a few kilobytes.
+ * to keep for its rollback: as much as any save may write (see MAX_ENV_FILE_BYTES), so a file
+ * saved through anpan-os can always be kept, and so replaced.
  */
-const MAX_ENV_READ_BYTES = 1024 * 1024;
+const MAX_ENV_READ_BYTES = MAX_ENV_FILE_BYTES;
 
 /** An env file refused for its name or for being a link, as the job's error. */
 function asJobError(err: unknown): never {
@@ -133,13 +132,13 @@ function asJobError(err: unknown): never {
 }
 
 /**
- * An env file a redeploy wrote, kept so its rollback can put it back: what it held before
- * (null: there was none, and the deploy created it) and, for one it created, which file the
- * deploy made (see FileId; null until its write was checked).
+ * An env file a redeploy wrote, kept so its rollback can put it back: what it held before, and
+ * as whose (`before.content` null: there was none, and the deploy created it) and, for one it
+ * created, which file the deploy made (see FileId; null until its write was checked).
  */
 interface WrittenEnvFile {
   name: string;
-  before: string | null;
+  before: EnvFileSnapshot;
   made: FileId | null;
 }
 
@@ -155,15 +154,15 @@ interface WrittenEnvFile {
  * rollback must not then touch a file the deploy never changed.
  */
 async function writeForDeploy(
-  dir: string, name: string, content: string, rollback: { before: string | null; wrote: WrittenEnvFile[] } | null,
+  dir: string, name: string, content: string, rollback: { before: EnvFileSnapshot; wrote: WrittenEnvFile[] } | null,
 ): Promise<void> {
-  const entry: WrittenEnvFile = { name, before: rollback?.before ?? null, made: null };
-  rollback?.wrote.push(entry);
+  const entry: WrittenEnvFile | null = rollback && { name, before: rollback.before, made: null };
+  if (entry) rollback?.wrote.push(entry);
   try {
     const id = await writeEnvFileAsOwner(dir, name, content);
-    if (entry.before === null) entry.made = id;
+    if (entry && entry.before.content === null) entry.made = id;
   } catch (err) {
-    if (rollback && (err instanceof EnvFileError || err instanceof WorkerUnavailableError || err instanceof WorkerRefusalError)) {
+    if (rollback && entry && (err instanceof EnvFileError || err instanceof WorkerUnavailableError || err instanceof WorkerRefusalError)) {
       rollback.wrote.splice(rollback.wrote.indexOf(entry), 1);
     }
     asJobError(err);
@@ -171,15 +170,16 @@ async function writeForDeploy(
 }
 
 /**
- * What the env file `name` holds now, as the folder's owner reads it (null: there is none),
- * for a redeploy to put back if it fails. Read before anything is written, in memory only, so
- * a file that cannot be read (a link, one the owner may not read, one too large) fails the
- * deploy with nothing to undo. Never read with root's rights: the text goes back to the
- * owner's worker if the deploy is rolled back.
+ * What the env file `name` holds now, as the folder's owner reads it (null content: there is
+ * none), and whose the folder was, for a redeploy to put back if it fails. Read before
+ * anything is written, in memory only, so a file that cannot be read (a link, one the owner
+ * may not read, one too large) fails the deploy with nothing to undo. Never read with root's
+ * rights: the text goes back to the owner's worker if the deploy is rolled back, and only
+ * while the folder is still theirs.
  */
-async function keepForRollback(dir: string, name: string): Promise<string | null> {
+async function keepForRollback(dir: string, name: string): Promise<EnvFileSnapshot> {
   try {
-    return await readEnvFileAsOwner(dir, name, MAX_ENV_READ_BYTES);
+    return await snapshotEnvFileAsOwner(dir, name, MAX_ENV_READ_BYTES);
   } catch (err) {
     if (err instanceof EnvFileError || err instanceof WorkerUnavailableError) asJobError(err);
     throw new JobError(`${name} could not be read to keep for a rollback, so this deploy changed nothing: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
@@ -190,17 +190,17 @@ async function keepForRollback(dir: string, name: string): Promise<string | null
  * The stack's `.env` as a redeploy starts from it when it sends none: read as the folder's
  * owner (see readEnvFileAsOwner), never with root's rights. What the owner may not read, or
  * a link, is not root's to read for them, and the text goes on to the owner's worker as the
- * new content; so either is `readable: false`, and the deploy leaves `.env` as it is unless
- * it is sent one. A worker that cannot start fails the job, as the writes would. What it
- * read is also what a rollback puts back.
+ * new content; so either is null, and the deploy leaves `.env` as it is unless it is sent
+ * one. A worker that cannot start fails the job, as the writes would. What it read is also
+ * what a rollback puts back.
  */
-async function readBaseEnv(ctx: JobContext, dir: string): Promise<{ env: string | null; envReadable: boolean }> {
+async function readBaseEnv(ctx: JobContext, dir: string): Promise<EnvFileSnapshot | null> {
   try {
-    return { env: await readEnvFileAsOwner(dir, DEFAULT_ENV_FILE, MAX_ENV_READ_BYTES), envReadable: true };
+    return await snapshotEnvFileAsOwner(dir, DEFAULT_ENV_FILE, MAX_ENV_READ_BYTES);
   } catch (err) {
     if (err instanceof WorkerUnavailableError) throw err;
     ctx.log(`${DEFAULT_ENV_FILE} was not read: ${err instanceof Error ? err.message : String(err)}. It is left as it is unless this deploy sends one`);
-    return { env: null, envReadable: false };
+    return null;
   }
 }
 
@@ -480,19 +480,18 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
 
   // What a redeploy may change, as it is now, kept in memory to put back if it fails. The
   // base .env, sent or not, as the folder's owner reads it: one that is not sent is built on
-  // (and left alone when the owner cannot read it); one that is sent must be readable to be
-  // kept for the rollback.
+  // (and left alone when the owner cannot read it: null); one that is sent must be readable to
+  // be kept for the rollback.
   const previous = mode === "redeploy"
     ? {
       compose: await readIfExists(composePath),
-      ...(req.env === undefined ? await readBaseEnv(ctx, dir) : { env: await keepForRollback(dir, DEFAULT_ENV_FILE), envReadable: true }),
+      env: req.env === undefined ? await readBaseEnv(ctx, dir) : await keepForRollback(dir, DEFAULT_ENV_FILE),
     }
     : null;
-  // The extra env files as they are, to leave alone those the deploy does not change and put
-  // back those it does. Read before anything is written, so a name that is a link is refused
-  // with nothing to undo.
+  // The extra env files as they are, to put back those the deploy writes. Read before
+  // anything is written, so a name that is a link is refused with nothing to undo.
   const extras = Object.entries(req.envFiles ?? {});
-  const previousExtras = new Map<string, string | null>();
+  const previousExtras = new Map<string, EnvFileSnapshot>();
   if (mode === "redeploy") {
     for (const [name] of extras) previousExtras.set(name, await keepForRollback(dir, name));
   }
@@ -509,11 +508,12 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
       await mkdir(dir);
       done.folder = true;
     }
-    const baseEnv = req.env ?? previous?.env ?? "";
+    const oldEnv = previous?.env?.content ?? null;
+    const baseEnv = req.env ?? oldEnv ?? "";
     const { env, added } = withPlatformDefaults(baseEnv, req.compose, req.name);
     // A `.env` the owner cannot read, and none sent: there is nothing to build on, so it stays
     // as it is rather than being written from defaults alone.
-    const keepEnv = req.env === undefined && previous !== null && !previous.envReadable;
+    const keepEnv = req.env === undefined && previous !== null && previous.env === null;
 
     let resolved: unknown;
     // The env files this deploy wrote, or tried to, so a failure puts back exactly those.
@@ -529,15 +529,21 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
       // it is left alone (a .env that is a link keeps working, as only a write is refused
       // through one).
       const sent = previous !== null && req.env !== undefined;
-      if (sent || (!keepEnv && (env || (previous && previous.env !== null)) && env !== previous?.env)) {
-        await writeForDeploy(dir, DEFAULT_ENV_FILE, env, previous && { before: previous.env, wrote });
+      if (sent || (!keepEnv && (env || oldEnv !== null) && env !== oldEnv)) {
+        // A redeploy gets here only with .env kept (sent: read for the rollback; not sent: read
+        // to build on, as keepEnv is false). Checked rather than assumed, as there would be no
+        // putting it back.
+        if (previous && !previous.env) throw new JobError(".env was not kept for a rollback, so this deploy does not write it");
+        await writeForDeploy(dir, DEFAULT_ENV_FILE, env, previous?.env ? { before: previous.env, wrote } : null);
         if (added.length > 0) ctx.log(`Added to .env: ${added.join(", ")}`);
       }
       // Before the check: Compose reads every env_file: while resolving the configuration,
-      // and refuses a missing one that is required.
+      // and refuses a missing one that is required. Each one sent is written, and so checked
+      // by this process's own read-back, as .env is: whether the file already holds it is
+      // the owner's worker's word (the read above), which is not taken for a write.
       for (const [name, content] of extras) {
-        if (previousExtras.get(name) === content) continue;
-        await writeForDeploy(dir, name, content, previous && { before: previousExtras.get(name) ?? null, wrote });
+        const before = previousExtras.get(name);
+        await writeForDeploy(dir, name, content, previous && before ? { before, wrote } : null);
         ctx.log(`Wrote ${name}`);
       }
 
@@ -582,7 +588,9 @@ export async function runDeploy(ctx: JobContext, mode: "install" | "redeploy", r
  * Put a redeploy's files back as they were before it wrote them: `compose` (null: there was
  * none to put back), and the env files in `wrote`, from what each held before, kept in memory
  * (see keepForRollback). A file the deploy replaced gets its old content back, written as
- * any save is (as the folder's owner, whole or not at all). A file it created is removed,
+ * any save is (as the folder's owner, whole or not at all), but only while the folder still
+ * belongs to the owner it was read as: the old content is not sent to anyone else. A file it
+ * created is removed,
  * as the folder's owner, only while it is still the file the deploy made; another file that
  * took the name since is left, and reported.
  *
@@ -606,7 +614,7 @@ async function restoreFiles(
     }
   };
 
-  for (const file of wrote.filter(w => w.before === null)) {
+  for (const file of wrote.filter(w => w.before.content === null)) {
     await attempt(file.name, async () => {
       if (file.made !== null) return removeEnvFileAsOwner(dir, file.name, file.made);
       // Its write failed before it was checked, so which file it made is not known. Nothing
@@ -616,8 +624,10 @@ async function restoreFiles(
     });
   }
   if (compose !== null) await attempt(COMPOSE_FILE, () => Bun.write(join(dir, COMPOSE_FILE), compose));
-  for (const file of wrote.filter(w => w.before !== null)) {
-    await attempt(file.name, () => writeEnvFileAsOwner(dir, file.name, file.before!));
+  // Each only to the owner it was read as: a folder given to someone else since does not get
+  // the old content sent to them (see writeEnvFileAsOwner), and is named below instead.
+  for (const { name, before: { content, ownerUid } } of wrote) {
+    if (content !== null) await attempt(name, () => writeEnvFileAsOwner(dir, name, content, ownerUid));
   }
 
   if (failures.length > 0) {

@@ -19,7 +19,8 @@ import { lstat, open, realpath, stat, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { compressToZip, extractArchive, workspaceOptions, type ArchiveLimits, type ArchiveReporter } from "../archives";
 import {
-  EnvFileError, assertEnvFileName, envTextOf, readEnvFileBytes, readEnvFileWithId, removeEnvFile, writeEnvFile, type FileId,
+  EnvFileError, MAX_ENV_FILE_BYTES, assertEnvFileName, envTextOf, readEnvFileBytes, readEnvFileWithId, removeEnvFile, writeEnvFile,
+  type FileId,
 } from "../env-files";
 import { JobError } from "../jobs";
 import { KeyedLock } from "../keyed-lock";
@@ -205,6 +206,8 @@ interface LockedEnvFile {
   dir: string;
   /** The folder as this process reaches it (see HeldFolder), for its own reads. */
   heldPath: string;
+  /** The uid of the folder's owner, as the folder held: whom `run` works as (root: this process). */
+  ownerUid: number;
   /** Do `request` as the folder's owner: in a worker, or here for a folder of root's. */
   run(request: EnvRequest): Promise<WorkerReply>;
 }
@@ -261,7 +264,7 @@ async function withEnvFile<T>(given: string, name: string, body: (file: LockedEn
         here = trusted;
       }
       return body({
-        name, dir, heldPath: here,
+        name, dir, heldPath: here, ownerUid: held.stat.uid,
         run: async request => {
           if (who) return (await envWorker.run(who, request, { timeoutMs: ENV_WRITE_TIMEOUT_MS })) ?? NOTHING;
           return envHere(request, here);
@@ -284,9 +287,29 @@ async function withEnvFile<T>(given: string, name: string, body: (file: LockedEn
  * is the old one or the new one, never part of each; nothing is undone here. Resolves with
  * the identity of the file read back (see {@link FileId}), by which a deploy that created it
  * knows it again for its rollback.
+ *
+ * Content over {@link MAX_ENV_FILE_BYTES} is refused before anything is asked of anyone.
+ *
+ * With `readAs` (a rollback putting back what {@link snapshotEnvFileAsOwner} read), the write
+ * goes ahead only while the folder still belongs to that uid: the content was read as them,
+ * and is not handed to whoever owns the folder now. Checked on the folder held, which is also
+ * what picks the worker, before anything carrying the content is sent; refused, nothing is.
  */
-export function writeEnvFileAsOwner(dir: string, name: string, content: string): Promise<FileId> {
+export function writeEnvFileAsOwner(dir: string, name: string, content: string, readAs?: number): Promise<FileId> {
+  const size = Buffer.byteLength(content, "utf8");
+  if (size > MAX_ENV_FILE_BYTES) {
+    return Promise.reject(new EnvFileError(
+      `${name} would hold ${size} bytes, and an env file may hold at most ${MAX_ENV_FILE_BYTES} (1 MiB); it was not saved`, 422,
+    ));
+  }
   return withEnvFile(dir, name, async file => {
+    if (readAs !== undefined && file.ownerUid !== readAs) {
+      throw new EnvFileError(
+        `${name} was read as the stack folder's owner, uid ${readAs}, and the folder now belongs to uid ${file.ownerUid}; `
+        + "what it held is not handed to another user, so it was not put back",
+        422,
+      );
+    }
     await file.run({ op: "write-env", dir: file.dir, name, content });
     const expected = Buffer.from(content, "utf8");
     // At most the expected length and one byte more is read: anything larger is not it.
@@ -306,14 +329,30 @@ export function writeEnvFileAsOwner(dir: string, name: string, content: string):
  * the read failed), and more than `maxBytes` is an error. Nothing is read with this process's
  * rights, root's included: what the owner could not read is not read for them.
  */
-export function readEnvFileAsOwner(dir: string, name: string, maxBytes: number): Promise<string | null> {
+export async function readEnvFileAsOwner(dir: string, name: string, maxBytes: number): Promise<string | null> {
+  return (await snapshotEnvFileAsOwner(dir, name, maxBytes)).content;
+}
+
+/** What {@link snapshotEnvFileAsOwner} read: the text (null: no file), and as whom. */
+export interface EnvFileSnapshot {
+  content: string | null;
+  /** The uid of the stack folder's owner the read was done as (root: this process). */
+  ownerUid: number;
+}
+
+/**
+ * {@link readEnvFileAsOwner}, also saying whose the folder was when it was read: a redeploy
+ * keeps both, and its rollback hands the text back only to that same owner (the `readAs` of
+ * {@link writeEnvFileAsOwner}).
+ */
+export function snapshotEnvFileAsOwner(dir: string, name: string, maxBytes: number): Promise<EnvFileSnapshot> {
   return withEnvFile(dir, name, async file => {
     const { content } = await file.run({ op: "read-env", dir: file.dir, name, maxBytes });
     // A worker's word is checked: what it sends back is bounded by what was asked for. The
     // worker reads at most `maxBytes` bytes and refuses any that are not UTF-8 (envTextOf), so
     // the text is exactly those bytes, counted as UTF-8.
     if (content !== null && Buffer.byteLength(content, "utf8") > maxBytes) throw new Error(`The file worker sent more of ${name} than was asked for`);
-    return content;
+    return { content, ownerUid: file.ownerUid };
   });
 }
 

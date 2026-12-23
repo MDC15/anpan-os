@@ -11,7 +11,8 @@ import { rm, stat, readdir } from "node:fs/promises";
 import { JobManager, processRunner, type JobContext, type JobSummary } from "../src/lib/jobs";
 import { runDeploy, checkInstall, checkRedeploy, runUpdate, runUpdateAll, runMigrate, runRepair, stackDir, ownerFor, ownerFromShell, type DeployRequest } from "../src/lib/stack-ops";
 import * as fsPromises from "node:fs/promises";
-import { chmod, mkdir, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, symlink, writeFile, type FileHandle } from "node:fs/promises";
+import type { Stats } from "node:fs";
 import * as composeSource from "../src/lib/compose-source";
 import { StackStore } from "../src/stores/stack-store";
 import { UpdateCheckStore } from "../src/stores/update-check-store";
@@ -578,6 +579,54 @@ describe("redeploy", () => {
       expect(await Bun.file(join(stackDir(name), ".env")).text()).toBe("NEW=1\n");
       // Read only to keep for a rollback, never to decide whether to write it.
       expect(sent.map(r => r.op)).toEqual(["read-env", "write-env"]);
+    });
+
+    workerTest("an env file that is sent is written and checked, whatever the owner's worker says it holds", async () => {
+      const path = join(stackDir(name), "gopeed.env");
+      await Bun.write(path, "OLD=1\n");
+      // A worker its user tampered with: asked to read gopeed.env, it answers with exactly what
+      // the deploy sends, as if the file held it already.
+      envWorker.run = async (who, request, host) => {
+        sent.push(request);
+        if (request.op === "read-env" && request.name === "gopeed.env") return { path: null, content: "NEW=1\n" };
+        return realRun(who, request, host);
+      };
+      const plain = "services:\n  web:\n    image: nginx\n";
+      const { job, log } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: plain, envFiles: { "gopeed.env": "NEW=1\n" } }));
+      expect(job.status).toBe("done");
+      expect(await Bun.file(path).text()).toBe("NEW=1\n");
+      expect(sent.some(r => r.op === "write-env" && r.name === "gopeed.env")).toBe(true);
+      expect(log).toContain("Wrote gopeed.env");
+    });
+
+    workerTest("a rollback does not send the old content to whoever owns the folder now", async () => {
+      // FileHandle's prototype, taken from a handle: node:fs/promises does not export the class.
+      const probe = await fsPromises.open(join(stackDir(name), ".env"), "r");
+      const proto = Object.getPrototypeOf(probe) as FileHandle;
+      await probe.close();
+      // While Compose checks, the stack folder is given to another user: from then on, the
+      // folder held for each env file operation says so.
+      let given = false;
+      const realStat = proto.stat as (this: FileHandle, ...args: unknown[]) => Promise<Stats>;
+      spies.push(spyOn(proto, "stat").mockImplementation(async function (this: FileHandle, ...args: unknown[]) {
+        const s = await realStat.apply(this, args);
+        return given && s.isDirectory() ? Object.assign(s, { uid: s.uid + 1 }) : s;
+      } as FileHandle["stat"]));
+      spies.push(spyOn(processRunner, "capture").mockImplementation(async () => {
+        given = true;
+        return { code: 1, stdout: "", stderr: "rejected" };
+      }));
+      const plain = "services:\n  web:\n    image: nginx\n";
+      const { job, log } = await runJob(ctx => runDeploy(ctx, "redeploy", { name, compose: plain, env: "NEW=1\n" }));
+      expect(job.status).toBe("failed");
+      expect(job.error).toBe("Docker Compose rejected the file: rejected");
+      // The deploy's own write went out; the old content never did.
+      expect(sent.flatMap(r => r.op === "write-env" ? [r.content] : [])).toEqual(["NEW=1\n"]);
+      expect(await Bun.file(join(stackDir(name), ".env")).text()).toBe("NEW=1\n");
+      expect(log).toContain("Could not put back every file as it was; check these by hand:");
+      expect(log.some(l => l.includes(".env:") && l.includes("not handed to another user"))).toBe(true);
+      // The rest is put back.
+      expect(await Bun.file(join(stackDir(name), "docker-compose.yml")).text()).toBe("services:\n  old:\n    image: old\n");
     });
 
     workerTest("a .env the owner can read is built on as before: the platform defaults are added to it", async () => {

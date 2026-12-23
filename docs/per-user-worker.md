@@ -188,7 +188,14 @@ its own workspace; the workspace is now made only after the walk and the opens.
   place is already theirs.
 - **The owner rule.** An existing file that belongs to another uid than the writer's is
   refused: "belongs to another user; change its owner first". A save never changes who owns
-  a file. The server itself, as root in a root folder, keeps whatever owner the old file had
+  a file. A file its owner made read-only (0400) is refused too, before the temporary file is
+  made ("is read-only; it was not saved"): the rename needs only the folder's rights, so the
+  writer asks `access(W_OK)` of the file itself, as the worker (real uid the owner). Root, the
+  server in a root folder, may write any file and saves it as before.
+- **At most 1 MiB.** A save of more than 1 MiB of UTF-8 (`MAX_ENV_FILE_BYTES`) is refused with
+  a 422 before anything is sent to a worker, from the save routes and a deploy alike: a
+  redeploy keeps the old content of each file it changes, reads at most that much for it, and
+  could never replace a larger file. The server itself, as root in a root folder, keeps whatever owner the old file had
   (fchown), as before workers; a group the writer cannot keep is refused the same way. A new
   file gets the folder's owner where the writer may give it.
 - **ACLs and extended attributes are not kept.** The saved file is a new file, so an ACL or
@@ -208,8 +215,12 @@ its own workspace; the workspace is now made only after the walk and the opens.
   the rename. Not the inode alone: a file removed and another made at once often gets the same
   inode back. Anything else at the name is left, and named under "Could not put back every
   file as it was; check these by hand", as is a created file whose write failed before it
-  could be checked. A redeploy that sends `.env` always writes it (it is still read first, to
-  keep for the rollback). Writes refused before anything was written (an `EnvFileError`, a
+  could be checked. A file the deploy replaced is written back only while the stack folder
+  still belongs to the uid it was read as (taken from the folder held for the read, and
+  checked on the folder held for the write, before any content is sent): a folder given to
+  another user meanwhile does not get the old text sent to their worker, and the file is
+  named under "check these by hand" instead. A redeploy that sends `.env`, or any other env
+  file (`envFiles`), always writes it (it is still read first, to keep for the rollback). Writes refused before anything was written (an `EnvFileError`, a
   worker that never started, `WorkerUnavailableError`, or did nothing, `WorkerRefusalError`)
   are left out of the rollback.
 
@@ -229,6 +240,10 @@ its own workspace; the workspace is now made only after the walk and the opens.
     `env_file:`) keeps seeing the old file: a file mount holds the inode it was given. Recreate
     that service after a save (`docker compose up -d --force-recreate <service>`); a restart
     keeps the old mount. Env files read through `env_file:` or a folder mount are not affected.
+- An env save over a read-only file, or of more than 1 MiB, is refused with a 422 and
+  nothing written. Before, root wrote any file, and the size was not limited.
+- A redeploy writes every env file it is sent, even one that already holds the same text (a
+  new file renamed into place each time, see above).
 - Results in a user's folder are owned by that user (and their primary group, or the
   folder's group when it has the setgid bit).
 
@@ -249,8 +264,8 @@ its own workspace; the workspace is now made only after the walk and the opens.
   the wrong account. A redeploy that **sends** `env` always writes it, checked by the
   server's own read-back: "the file already holds this" is the owner's worker's word, and is
   not taken for a write (the owner's read of it is only kept for the rollback). The extra env
-  files a redeploy sends are read the same way, as the owner, to skip those unchanged and keep
-  the rest for the rollback.
+  files a redeploy sends are read the same way, as the owner, to keep for the rollback, and are
+  always written and checked too, unchanged or not.
 - On a redeploy sent without `env`, the owner of new bind folders comes from the worker's read
   of `.env` (when no platform default has to be added, nothing is written or read back). A
   folder owner who tampers with their worker could so choose that owner without changing the
@@ -268,6 +283,13 @@ its own workspace; the workspace is now made only after the walk and the opens.
     a created file swapped for another between the identity check and the removal is removed
     by name (there is no unlink by handle). This needs write access to the owner's folder,
     the group case above.
+  - A redeploy that creates an env file and fails after the worker renamed it into place, but
+    before the server knew which file it was (the worker's reply lost, the worker killed at
+    its time limit, the server's read-back failing), leaves that file: with no identity
+    recorded, its rollback cannot tell it from a file someone else put there, so it is named
+    under "check these by hand" rather than removed. Nothing is lost and it is reported;
+    recording the identity from the worker's own rename would need a new protocol field, for
+    a failure after publication on top of a failed deploy.
   - A write killed outright (its worker past its 30 s limit, the machine gone) can leave its
     hidden `.<name>.anpan-tmp-<random>` file in the folder. It is harmless and never listed;
     anpan-os does not sweep it, so remove it by hand.
