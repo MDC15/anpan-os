@@ -6,7 +6,7 @@
  */
 import { join, resolve } from "node:path";
 import { JobError } from "../jobs";
-import { EnvFileError } from "../env-files";
+import { EnvFileError, type Recovery } from "../env-files";
 import { currentIdentity, lookupIdentity, SYSTEM_PATH } from "./identity";
 import {
   encodeLine, parseWorkerMessage, readLines,
@@ -81,6 +81,14 @@ export function workerCommand(): { argv: string[]; cwd: string } {
  */
 export class WorkerUnavailableError extends JobError {}
 
+/**
+ * A worker that started and said it did nothing: it was not given a request it understands,
+ * or is not the user it was meant to be. No operation ran, so no file was touched, and, like
+ * an unavailable worker, it is no reason to put anything back: that could undo an earlier
+ * save that stands.
+ */
+export class WorkerRefusalError extends JobError {}
+
 export function launchCommand(who: Identity): { argv: string[]; cwd: string; drop: boolean } {
   const { argv: worker, cwd } = workerCommand();
   const me = process.geteuid?.();
@@ -135,14 +143,28 @@ export interface WorkerHost {
  *   cancel is refused from then on, so without this a worker its user stopped while it
  *   published would hold the slot for every user indefinitely. Publishing is a rename or a
  *   link in the same folder, so this is generous.
+ * - `drainGraceMs`: how long what a worker wrote may still be read once it has exited. Its
+ *   output ends with it, unless a process it started holds the pipe open; then the read is
+ *   given up, so that process cannot hold the call (and the archive job slot) for ever.
  */
-export const workerTimings = { cancelGraceMs: 30_000, postCommitMs: 5 * 60_000 };
+export const workerTimings = { cancelGraceMs: 30_000, postCommitMs: 5 * 60_000, drainGraceMs: 5_000 };
 
 /** The worker's error as the error the in-process code would have thrown. */
 function asError(message: Extract<WorkerMessage, { type: "error" }>): Error {
   if (message.kind === "job") return new JobError(message.message);
+  if (message.kind === "refused") return new WorkerRefusalError(message.message);
   if (message.kind === "env") return new EnvFileError(message.message, message.status ?? 422);
   return new Error(message.message);
+}
+
+/** What a worker's final `result` carried. */
+export interface WorkerReply {
+  /** The path an archive operation made; null for an env file operation. */
+  path: string | null;
+  /** What a `recover-env` found and did. */
+  recovery: Recovery | null;
+  /** What a `read-env` read. */
+  content: string | null;
 }
 
 /**
@@ -151,6 +173,11 @@ function asError(message: Extract<WorkerMessage, { type: "error" }>): Error {
  * without either, says something malformed, or overruns `host.timeoutMs` fails the call.
  */
 export async function runInWorker(who: Identity, request: WorkerRequest, host: WorkerHost = {}): Promise<string | null> {
+  return (await runWorker(who, request, host)).path;
+}
+
+/** {@link runInWorker}, with everything the worker's result carried. */
+export async function runWorker(who: Identity, request: WorkerRequest, host: WorkerHost = {}): Promise<WorkerReply> {
   const { argv, cwd, drop } = launchCommand(who);
   const hello: WorkerHello = { as: who, drop, request };
   const proc = (() => {
@@ -180,7 +207,7 @@ export async function runInWorker(who: Identity, request: WorkerRequest, host: W
   proc.stdin.write(encodeLine(hello));
   proc.stdin.flush();
 
-  let outcome: { path: string | null } | Error | null = null;
+  let outcome: WorkerReply | Error | null = null;
   let protocolError: string | null = null;
   /** Past the commit point: from here on a kill is never reported as a cancel. */
   let committed = false;
@@ -188,10 +215,15 @@ export async function runInWorker(who: Identity, request: WorkerRequest, host: W
   let finished = false;
   const stderrTail: string[] = [];
   const timers: Timer[] = [];
+  /** Aborted to stop reading the worker's output, whether or not the worker is still there. */
+  const drain = new AbortController();
   const kill = (why: string) => {
     // Recorded even when the worker has already exited: a second answer or a line too long can
     // still be read from its output after that, and a result with them is not to be trusted.
     protocolError ??= why;
+    // And its output is no longer waited for: a process it left behind may hold the pipes
+    // open for ever, and a deadline or a cancel is not a call to wait for them.
+    drain.abort();
     if (proc.exitCode !== null || proc.signalCode !== null) return;
     proc.kill("SIGKILL");
   };
@@ -222,7 +254,9 @@ export async function runInWorker(who: Identity, request: WorkerRequest, host: W
       case "result":
       case "error":
         if (outcome !== null) { kill("The file worker answered twice"); break; }
-        outcome = message.type === "result" ? { path: message.path } : asError(message);
+        outcome = message.type === "result"
+          ? { path: message.path, recovery: message.recovery ?? null, content: message.content ?? null }
+          : asError(message);
         // Nothing more is needed from it: the end of its input lets it exit.
         try { proc.stdin.end(); } catch { /* closed */ }
         break;
@@ -239,19 +273,29 @@ export async function runInWorker(who: Identity, request: WorkerRequest, host: W
     timers.push(setTimeout(() => kill("The file worker took too long and was killed"), host.timeoutMs));
   }
 
+  // Its output ends with it. Unless a process it started holds a pipe open: then the read
+  // is given up a little after the worker is gone (the reaping above is still waited for).
+  void proc.exited.then(() => {
+    if (finished) return;
+    timers.push(setTimeout(() => {
+      if (!drain.signal.aborted) console.warn("[file-worker] a process the file worker started still holds its output open; no longer waiting for it");
+      drain.abort();
+    }, workerTimings.drainGraceMs));
+  });
+
   try {
     await Promise.all([
       readLines(proc.stdout, line => {
         const message = parseWorkerMessage(line);
         if (message) onMessage(message);
         else if (line.trim() !== "") console.log(`[file-worker] ${line.slice(0, 500)}`);
-      }).catch((err: unknown) => kill(err instanceof Error ? err.message : String(err))),
+      }, drain.signal).catch((err: unknown) => kill(err instanceof Error ? err.message : String(err))),
       readLines(proc.stderr, line => {
         if (line.trim() === "") return;
         stderrTail.push(line.slice(0, 500));
         if (stderrTail.length > 5) stderrTail.shift();
         console.error(`[file-worker] ${line.slice(0, 500)}`);
-      }).catch(() => {}),
+      }, drain.signal).catch(() => {}),
       proc.exited,
     ]);
   } finally {
@@ -267,12 +311,12 @@ export async function runInWorker(who: Identity, request: WorkerRequest, host: W
     host.log?.(protocolError);
     throw new JobError("Cancelled");
   }
-  const final = outcome as { path: string | null } | Error | null;
+  const final = outcome as WorkerReply | Error | null;
   if (final instanceof Error) throw final;
   if (final === null) {
     const tail = stderrTail.length > 0 ? `: ${stderrTail.at(-1)}` : "";
     const after = committed ? " after it began publishing; what it made may be incomplete: check the destination folder" : "";
     throw new JobError(`The file worker stopped without an answer (exit code ${proc.exitCode ?? proc.signalCode})${after}${tail}`);
   }
-  return final.path;
+  return final;
 }

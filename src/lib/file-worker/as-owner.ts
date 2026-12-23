@@ -20,12 +20,15 @@ import { basename, dirname, join, resolve } from "node:path";
 import { compressToZip, extractArchive, workspaceOptions, type ArchiveLimits, type ArchiveReporter } from "../archives";
 import {
   EnvFileError, assertEnvFileName, envBackupName, envNamesWithBackup, readEnvFileBytes, recoverEnvFile, writeEnvFile,
+  type Recovery,
 } from "../env-files";
 import { JobError } from "../jobs";
 import { KeyedLock } from "../keyed-lock";
 import { SYSTEM_PATH } from "../platform";
-import { WorkerUnavailableError, runInWorker, workerIdentityFor, type WorkerHost } from "./client";
-import type { WorkerRequest } from "./protocol";
+import {
+  WorkerRefusalError, WorkerUnavailableError, runInWorker, runWorker, workerIdentityFor, type WorkerHost, type WorkerReply,
+} from "./client";
+import type { Identity, WorkerRequest } from "./protocol";
 
 /** The longest an env file write may take in a worker before it is killed. */
 const ENV_WRITE_TIMEOUT_MS = 30_000;
@@ -187,13 +190,16 @@ export function compressAsOwner(
 }
 
 /** The env file operations, as a worker is asked to do them. */
-type EnvRequest = Extract<WorkerRequest, { op: "write-env" | "recover-env" }>;
+type EnvRequest = Extract<WorkerRequest, { op: "write-env" | "recover-env" | "read-env" }>;
 
 /**
  * How env file requests reach a worker. Changed only by tests, to stand in for a worker
- * that says it did what it did not.
+ * that says it did what it did not. A stand-in that answers with null says nothing.
  */
-export const envWorker = { run: runInWorker };
+export const envWorker: { run(who: Identity, request: WorkerRequest, host?: WorkerHost): Promise<WorkerReply | null> } = { run: runWorker };
+
+/** What an operation that reports nothing reports. */
+const NOTHING: WorkerReply = { path: null, recovery: null, content: null };
 
 /** One env file, its folder held and its lock taken, for the operations on it. */
 interface LockedEnvFile {
@@ -203,13 +209,22 @@ interface LockedEnvFile {
   /** The folder held (see HeldFolder), for this process's own reads. */
   heldPath: string;
   /** Do `request` as the folder's owner: in a worker, or here for a folder of root's. */
-  run(request: EnvRequest): Promise<void>;
+  run(request: EnvRequest): Promise<WorkerReply>;
 }
 
 /** Do `request` in this process, in the folder reached as `dir`. */
-async function envHere(request: EnvRequest, dir: string): Promise<void> {
-  if (request.op === "write-env") await writeEnvFile(dir, request.name, request.content);
-  else await recoverEnvFile(dir, request.name, { discard: request.discard, force: request.force });
+async function envHere(request: EnvRequest, dir: string): Promise<WorkerReply> {
+  switch (request.op) {
+    case "write-env":
+      await writeEnvFile(dir, request.name, request.content);
+      return NOTHING;
+    case "recover-env":
+      return { ...NOTHING, recovery: await recoverEnvFile(dir, request.name, { discard: request.discard, force: request.force }) };
+    case "read-env": {
+      const bytes = await readEnvFileBytes(dir, request.name, request.maxBytes);
+      return { ...NOTHING, content: bytes === null ? null : bytes.toString("utf8") };
+    }
+  }
 }
 
 /**
@@ -232,8 +247,8 @@ async function withEnvFile<T>(dir: string, name: string, body: (file: LockedEnvF
       return body({
         name, dir, heldPath: held.path,
         run: async request => {
-          if (who) await envWorker.run(who, request, { timeoutMs: ENV_WRITE_TIMEOUT_MS });
-          else await envHere(request, held.path);
+          if (who) return (await envWorker.run(who, request, { timeoutMs: ENV_WRITE_TIMEOUT_MS })) ?? NOTHING;
+          return envHere(request, held.path);
         },
       });
     });
@@ -259,8 +274,10 @@ async function withEnvFile<T>(dir: string, name: string, body: (file: LockedEnvF
  * stands, and a sidecar of a save that finished does no harm, as recovery finds the file to
  * be what the sidecar says it was to become and only removes it.
  *
- * A refusal (an EnvFileError) is decided before a byte is written and passed on as it is.
- * Any other failure may have left the file partly written (a worker killed for overrunning
+ * A refusal (an EnvFileError), a worker that never started and one that said it did nothing
+ * (a WorkerRefusalError) are decided before a byte is written and passed on as they are:
+ * putting back then could undo an earlier save that stands. Any other failure may have left
+ * the file partly written (a worker killed for overrunning
  * its time cannot undo itself), so the old content is put back from the sidecar by force,
  * whatever the file holds. That happens in the folder, as its owner: none of the old content
  * passes through this process.
@@ -277,8 +294,9 @@ async function writeChecked(file: LockedEnvFile, content: string, keepBackup: bo
       throw new Error(`${name} did not hold what was written to it when read back, so it was not saved`);
     }
   } catch (err) {
-    // A refusal, or a worker that never started, changed nothing: there is nothing to put back.
-    if (err instanceof EnvFileError || err instanceof WorkerUnavailableError) throw err;
+    // A refusal, a worker that never started, or one that did nothing, changed nothing: there
+    // is nothing to put back, and what was kept of an earlier save is not this save's to revert.
+    if (err instanceof EnvFileError || err instanceof WorkerUnavailableError || err instanceof WorkerRefusalError) throw err;
     failure = err;
   }
   if (failure === undefined) {
@@ -292,7 +310,10 @@ async function writeChecked(file: LockedEnvFile, content: string, keepBackup: bo
     return;
   }
   try {
-    await file.run({ op: "recover-env", dir: file.dir, name, discard: false, force: true });
+    const { recovery } = await file.run({ op: "recover-env", dir: file.dir, name, discard: false, force: true });
+    // Only a file that was really put back (or never touched, its sidecar cut short) is undone:
+    // with no sidecar there was nothing to put it back from, and a deploy's rollback must try again.
+    if (isUndone(recovery) && failure !== null && typeof failure === "object") undone.add(failure);
   } catch (again) {
     const reason = failure instanceof Error ? failure.message : String(failure);
     throw new Error(
@@ -306,6 +327,23 @@ async function writeChecked(file: LockedEnvFile, content: string, keepBackup: bo
   throw failure;
 }
 
+/** Failures of a save whose file was put back from its sidecar: nothing is left for a rollback. */
+const undone = new WeakSet<object>();
+
+/** Whether a forced recovery found a sidecar and did what it says: the file is as it was. */
+function isUndone(recovery: Recovery | null): boolean {
+  return recovery === "restored" || recovery === "removed" || recovery === "discarded";
+}
+
+/**
+ * Whether `err`, thrown by {@link writeEnvFileAsOwner}, is of a save that failed after
+ * writing and was then put back from its sidecar. A deploy leaves such a file out of its
+ * rollback: its sidecar is gone, having done its work, and the file is as it was.
+ */
+export function writeWasUndone(err: unknown): boolean {
+  return typeof err === "object" && err !== null && undone.has(err);
+}
+
 /**
  * {@link writeEnvFile}, done as the stack folder's owner, checked by reading it back, and
  * undone if it fails part way (see writeChecked). With `keepBackup`, the sidecar of what the
@@ -317,17 +355,46 @@ export function writeEnvFileAsOwner(dir: string, name: string, content: string, 
 }
 
 /**
- * Put the env file back as it was before the write that kept a sidecar of it, if one did,
- * whatever it holds now: {@link recoverEnvFile} with `force`, done as the stack folder's
- * owner. A deploy's rollback.
+ * Put the env file back as it was before the write that kept a sidecar of it, whatever it
+ * holds now: {@link recoverEnvFile} with `force`, done as the stack folder's owner. A
+ * deploy's rollback, of a file that deploy wrote.
+ *
+ * Fails when the sidecar is not there (the folder's owner can remove it): the old content is
+ * kept nowhere else, so the file still holds what the deploy wrote and must not be reported
+ * as put back.
  */
 export function rollbackEnvFileAsOwner(dir: string, name: string): Promise<void> {
-  return withEnvFile(dir, name, file => file.run({ op: "recover-env", dir, name, discard: false, force: true }));
+  return withEnvFile(dir, name, async file => {
+    const { recovery } = await file.run({ op: "recover-env", dir, name, discard: false, force: true });
+    if (isUndone(recovery)) return;
+    const backup = envBackupName(name);
+    throw new EnvFileError(
+      recovery === "none"
+        ? `${name} could not be put back: ${backup}, which kept what it held before this deploy, is gone, so it still holds what the deploy wrote`
+        : `${name} may not have been put back: the file worker did not say it was`,
+      422,
+    );
+  });
+}
+
+/**
+ * The env file `name` as the stack folder's owner reads it: its text, or null when there is
+ * none. A link, or a file the owner may not read, is refused (an EnvFileError, or the reason
+ * the read failed), and more than `maxBytes` is an error. Nothing is read with this process's
+ * rights, root's included: what the owner could not read is not read for them.
+ */
+export function readEnvFileAsOwner(dir: string, name: string, maxBytes: number): Promise<string | null> {
+  return withEnvFile(dir, name, async file => {
+    const { content } = await file.run({ op: "read-env", dir, name, maxBytes });
+    // A worker's word is checked: what it sends back is never more than was asked for.
+    if (content !== null && content.length > maxBytes) throw new Error(`The file worker sent more of ${name} than was asked for`);
+    return content;
+  });
 }
 
 /** Drop the sidecar a deploy's write kept, once the deploy has succeeded. */
 export function discardEnvBackupAsOwner(dir: string, name: string): Promise<void> {
-  return withEnvFile(dir, name, file => file.run({ op: "recover-env", dir, name, discard: true, force: false }));
+  return withEnvFile(dir, name, async file => { await file.run({ op: "recover-env", dir, name, discard: true, force: false }); });
 }
 
 /**
@@ -340,11 +407,16 @@ export function discardEnvBackupAsOwner(dir: string, name: string): Promise<void
  * Only for a stack no job and no save is working on: a deploy keeps its sidecars until its
  * own checks pass, and settling one then would judge a write still under way.
  *
+ * With `only`, just those names: a job settles the files its stack uses, so that a sidecar
+ * of a name the stack never reads (which anyone who can add names to the folder can make
+ * invalid) cannot stop it. Without, every one that shows (the editor shows them all).
+ *
  * Throws what the first file that cannot be settled throws (a sidecar anpan-os did not
  * make is refused, for one): the caller must not go on as if the files were whole.
  */
-export async function settleEnvFiles(dir: string): Promise<void> {
+export async function settleEnvFiles(dir: string, only?: ReadonlySet<string>): Promise<void> {
   for (const name of await envNamesWithBackup(dir)) {
-    await withEnvFile(dir, name, file => file.run({ op: "recover-env", dir, name, discard: false, force: false }));
+    if (only && !only.has(name)) continue;
+    await withEnvFile(dir, name, async file => { await file.run({ op: "recover-env", dir, name, discard: false, force: false }); });
   }
 }

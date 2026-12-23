@@ -6,10 +6,10 @@ import { DEFAULT_ARCHIVE_LIMITS, listZip } from "../src/lib/archives";
 import { EnvFileError, envBackupName } from "../src/lib/env-files";
 import { JobError } from "../src/lib/jobs";
 import { currentIdentity, identityProblem, lookupIdentity } from "../src/lib/file-worker/identity";
-import { WorkerUnavailableError, fileWorkerPolicy, launchCommand, runInWorker, workerCommand, workerTimings } from "../src/lib/file-worker/client";
+import { WorkerRefusalError, WorkerUnavailableError, fileWorkerPolicy, launchCommand, runInWorker, workerCommand, workerTimings } from "../src/lib/file-worker/client";
 import {
-  compressAsOwner, discardEnvBackupAsOwner, envWorker, extractAsOwner, holdFolder, rollbackEnvFileAsOwner, settleEnvFiles,
-  trustedPathTo, writeEnvFileAsOwner, type ArchiveJob,
+  compressAsOwner, discardEnvBackupAsOwner, envWorker, extractAsOwner, holdFolder, readEnvFileAsOwner, rollbackEnvFileAsOwner,
+  settleEnvFiles, trustedPathTo, writeEnvFileAsOwner, type ArchiveJob,
 } from "../src/lib/file-worker/as-owner";
 import { MAX_LINE_BYTES, parseHello, parseWorkerMessage, readLines, type Identity, type WorkerRequest } from "../src/lib/file-worker/protocol";
 import { makeZip } from "./archive-fixtures";
@@ -86,6 +86,21 @@ describe("protocol", () => {
     expect(parseHello("not json")).toBeNull();
   });
 
+  test("a limit is any finite number from zero up (a size set in gigabytes is not whole bytes); an id is a whole number", () => {
+    const limits = (maxBytes: number) => ({ maxEntries: 100, maxBytes, maxTarFileBytes: 1024 });
+    const hello = (l: object, as: object = me) => JSON.stringify({
+      as, drop: false, request: { op: "extract", archive: "/a.zip", destDir: "/d", limits: l, root: "/" },
+    });
+    // extract_max_gb = 0.1
+    expect(parseHello(hello(limits(0.1 * 1024 ** 3)))).not.toBeNull();
+    expect(parseHello(hello(limits(0)))).not.toBeNull();
+    for (const bad of [-1, Number.NaN, "1"]) expect(parseHello(hello(limits(bad as number)))).toBeNull();
+    expect(parseHello(hello({ maxEntries: 1, maxBytes: 1 }))).toBeNull();
+    // uid and gid stay whole numbers.
+    expect(parseHello(hello(limits(1), { ...me, uid: 1.5 }))).toBeNull();
+    expect(parseHello(hello(limits(1), { ...me, gid: 0.5 }))).toBeNull();
+  });
+
   test("what a worker says is shape-checked and cut to length; anything else is not a message", () => {
     expect(parseWorkerMessage('{"type":"log","text":"hi"}')).toEqual({ type: "log", text: "hi" });
     expect(parseWorkerMessage(JSON.stringify({ type: "log", text: "x".repeat(10_000) }))).toMatchObject({ type: "log" });
@@ -93,6 +108,10 @@ describe("protocol", () => {
     expect(parseWorkerMessage('{"type":"error","kind":"env","message":"no","status":500}')).toEqual({ type: "error", kind: "env", message: "no", status: undefined });
     expect(parseWorkerMessage('{"type":"error","kind":"root","message":"no"}')).toBeNull();
     expect(parseWorkerMessage('{"type":"result","path":7}')).toBeNull();
+    expect(parseWorkerMessage('{"type":"result","path":null,"recovery":"restored"}')).toMatchObject({ type: "result", recovery: "restored" });
+    expect(parseWorkerMessage('{"type":"result","path":null,"recovery":"deleted-everything"}')).toBeNull();
+    expect(parseWorkerMessage('{"type":"result","path":null,"content":7}')).toBeNull();
+    expect(parseWorkerMessage('{"type":"error","kind":"refused","message":"no"}')).toMatchObject({ kind: "refused" });
     expect(parseWorkerMessage("🔧 Run mode: binary")).toBeNull();
   });
 
@@ -500,9 +519,30 @@ describe("env files through the worker", () => {
     await discardEnvBackupAsOwner(dest, "app.env");
     expect(await Bun.file(path).text()).toBe("NEW=2\n");
     expect(readdirSync(dest)).toEqual(["app.env"]);
-    // Nothing to put back is nothing to do.
-    await rollbackEnvFileAsOwner(dest, "app.env");
+    // The sidecar is gone now, so a rollback has nothing to put back from, and says so.
+    await expect(rollbackEnvFileAsOwner(dest, "app.env")).rejects.toThrow(/is gone/);
     expect(await Bun.file(path).text()).toBe("NEW=2\n");
+  });
+
+  test("a rollback fails, not reports success, when the folder's owner removed the sidecar: the deploy's values are still in the file", async () => {
+    const path = join(dest, "app.env");
+    await Bun.write(path, "OLD=1\n");
+    await writeEnvFileAsOwner(dest, "app.env", "REJECTED=1\n", { keepBackup: true });
+    rmSync(join(dest, envBackupName("app.env")));
+    const err = await rollbackEnvFileAsOwner(dest, "app.env").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(EnvFileError);
+    expect((err as Error).message).toContain(`${envBackupName("app.env")}`);
+    expect((err as Error).message).toMatch(/still holds what the deploy wrote/);
+    expect(await Bun.file(path).text()).toBe("REJECTED=1\n");
+  });
+
+  workerTest("a worker that does not say what the rollback did is not taken to have put the file back", async () => {
+    const path = join(dest, "app.env");
+    await Bun.write(path, "OLD=1\n");
+    await writeEnvFileAsOwner(dest, "app.env", "NEW=1\n", { keepBackup: true });
+    envWorker.run = async (who, request, host) => request.op === "recover-env" ? null : realRun(who, request, host);
+    await expect(rollbackEnvFileAsOwner(dest, "app.env")).rejects.toThrow(/did not say/);
+    expect(await Bun.file(path).text()).toBe("NEW=1\n");
   });
 
   test("a rollback undoes a deploy's write even if the file was changed after it", async () => {
@@ -554,6 +594,20 @@ describe("env files through the worker", () => {
       } finally {
         run.mockRestore();
       }
+    });
+
+    test("only the names asked for are settled: a sidecar beside one the stack never uses cannot stop the rest", async () => {
+      const old = "OLD=1\nKEEP=2\nAND=a longer tail\n";
+      await Bun.write(join(dest, ".env"), old);
+      await writeEnvFileAsOwner(dest, ".env", "NEW=1\nHALF=written\n", { keepBackup: true });
+      await Bun.write(join(dest, ".env"), `NEW=1\nHA${old.slice(8)}`);   // stopped part way
+      // A sidecar that is not one anpan-os made, beside a name the stack does not use.
+      symlinkSync(join(dest, ".env"), join(dest, envBackupName("unrelated.env")));
+      await settleEnvFiles(dest, new Set([".env", "other.env"]));
+      expect(await Bun.file(join(dest, ".env")).text()).toBe(old);
+      expect(lstatSync(join(dest, envBackupName("unrelated.env"))).isSymbolicLink()).toBe(true);
+      // Without the names, every one that shows is settled, and that one is refused.
+      await expect(settleEnvFiles(dest)).rejects.toThrow(/not a backup anpan-os made/);
     });
 
     test("a sidecar anpan-os did not make is refused, and the file is left alone", async () => {
@@ -649,6 +703,140 @@ describe("env files through the worker", () => {
   test("a worker that overruns its time is killed, and the call fails", async () => {
     await expect(runInWorker(me, { op: "write-env", dir: dest, name: ".env", content: "A=1\n" }, { timeoutMs: 1 }))
       .rejects.toThrow("took too long");
+  });
+});
+
+describe("reading an env file as its folder's owner", () => {
+  test("gives its text, or null when there is none", async () => {
+    expect(await readEnvFileAsOwner(dest, ".env", 1024)).toBeNull();
+    await Bun.write(join(dest, ".env"), "A=1\nB=ü\n");
+    expect(await readEnvFileAsOwner(dest, ".env", 1024)).toBe("A=1\nB=ü\n");
+  });
+
+  test("refuses a link, a name that is not an env file's, and more than was asked for", async () => {
+    const outside = join(root, "outside.env");
+    await Bun.write(outside, "SECRET=1\n");
+    symlinkSync(outside, join(dest, ".env"));
+    const err = await readEnvFileAsOwner(dest, ".env", 1024).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(EnvFileError);
+    expect((err as Error).message).toContain("is a link");
+    await expect(readEnvFileAsOwner(dest, "../x.env", 1024)).rejects.toBeInstanceOf(EnvFileError);
+    await Bun.write(join(dest, "big.env"), "A=".padEnd(2000, "x"));
+    await expect(readEnvFileAsOwner(dest, "big.env", 1000)).rejects.toThrow(/larger than/);
+  });
+
+  workerTest("goes to the owner's worker as a request that carries no content, and is checked on the way back", async () => {
+    await Bun.write(join(dest, ".env"), "A=1\n");
+    const sent: WorkerRequest[] = [];
+    envWorker.run = async (who, request, host) => { sent.push(request); return realRun(who, request, host); };
+    await readEnvFileAsOwner(dest, ".env", 1024);
+    expect(sent).toEqual([{ op: "read-env", dir: dest, name: ".env", maxBytes: 1024 }]);
+    // A worker its user tampered with, sending more than it was asked for.
+    envWorker.run = async () => ({ path: null, recovery: null, content: "x".repeat(2000) });
+    await expect(readEnvFileAsOwner(dest, ".env", 1024)).rejects.toThrow(/more of \.env than was asked/);
+  });
+});
+
+describe("a worker that is not given what it needs, or leaves something behind", () => {
+  test("an extraction limit set in gigabytes, so not a whole number of bytes, reaches the worker", async () => {
+    const archive = join(dest, "photos.zip");
+    await Bun.write(archive, makeZip([{ name: "a.txt", data: "a" }]));
+    // extract_max_gb = 0.1
+    const limits = { ...DEFAULT_ARCHIVE_LIMITS, maxBytes: 0.1 * 1024 ** 3 };
+    expect(Number.isInteger(limits.maxBytes)).toBe(false);
+    expect(await extractAsOwner(fakeJob(), archive, dest, limits, "/")).toBe(join(dest, "photos"));
+    expect(await Bun.file(join(dest, "photos", "a.txt")).text()).toBe("a");
+  });
+
+  workerTest("a worker that did nothing says so as a refusal, which is no reason to put anything back", async () => {
+    // Not the group it was meant to hold: the identity check refuses before any operation runs.
+    const err = await runInWorker({ ...me, gid: me.gid + 12345 }, { op: "write-env", dir: dest, name: ".env", content: "A=1\n" }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(WorkerRefusalError);
+    expect((err as Error).message).toMatch(/did nothing/);
+    expect(existsSync(join(dest, ".env"))).toBe(false);
+  });
+
+  workerTest("a save a worker refused is not undone by putting back what an earlier, standing save kept", async () => {
+    const path = join(dest, ".env");
+    await Bun.write(path, "OLD=1\n");
+    // An earlier save (a deploy's) that stands, its sidecar kept for the deploy's rollback.
+    await writeEnvFileAsOwner(dest, ".env", "SAVED=1\n", { keepBackup: true });
+    const sent: string[] = [];
+    envWorker.run = async (_who, request) => {
+      sent.push(request.op);
+      throw new WorkerRefusalError("The file worker did nothing: it is not who it was meant to be");
+    };
+    const err = await writeEnvFileAsOwner(dest, ".env", "NEXT=1\n").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(WorkerRefusalError);
+    // Only the write was tried: forcing the old content back would revert the save that stands.
+    expect(sent).toEqual(["write-env"]);
+    expect(await Bun.file(path).text()).toBe("SAVED=1\n");
+    expect(existsSync(join(dest, envBackupName(".env")))).toBe(true);
+  });
+
+  /**
+   * A stand-in for the worker that leaves `sleep` running holding the worker's output, then
+   * exits, as a worker its user tampered with could. Its pid goes to `pidfile`.
+   */
+  function leavesAChildHoldingOutput(pidfile: string) {
+    const real = Bun.spawn;
+    const spy = spyOn(Bun, "spawn").mockImplementation(((_argv: unknown, options: unknown) =>
+      real(["sh", "-c", `sleep 30 & echo $! > '${pidfile}'; exit 0`], options as never)) as unknown as typeof Bun.spawn);
+    return {
+      spy,
+      /** Stop the child and the stand-in, whatever the test found. */
+      async cleanUp() {
+        spy.mockRestore();
+        const pid = Number((await Bun.file(pidfile).text().catch(() => "")).trim());
+        if (pid > 0) { try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ } }
+      },
+    };
+  }
+
+  workerTest("a deadline stops waiting for output a process left behind holds open, even though the worker has exited", async () => {
+    // Only the deadline may end it: the wait for stray output is made too long to matter.
+    workerTimings.drainGraceMs = 60_000;
+    const stand = leavesAChildHoldingOutput(join(root, "pid"));
+    const started = Date.now();
+    try {
+      await expect(runInWorker(me, { op: "write-env", dir: dest, name: ".env", content: "A=1\n" }, { timeoutMs: 300 }))
+        .rejects.toThrow("took too long");
+      expect(Date.now() - started).toBeLessThan(3000);
+    } finally {
+      await stand.cleanUp();
+    }
+  });
+
+  workerTest("a cancel stops waiting for it too, once the worker was given its time to stop", async () => {
+    workerTimings.drainGraceMs = 60_000;
+    workerTimings.cancelGraceMs = 200;
+    const stand = leavesAChildHoldingOutput(join(root, "pid"));
+    const abort = new AbortController();
+    abort.abort();
+    const started = Date.now();
+    try {
+      await expect(runInWorker(me, { op: "write-env", dir: dest, name: ".env", content: "A=1\n" }, { signal: abort.signal }))
+        .rejects.toThrow("Cancelled");
+      expect(Date.now() - started).toBeLessThan(3000);
+    } finally {
+      await stand.cleanUp();
+    }
+  });
+
+  workerTest("and so does the end of the worker, after a short wait, with no deadline or cancel at all", async () => {
+    workerTimings.drainGraceMs = 200;
+    const stand = leavesAChildHoldingOutput(join(root, "pid"));
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const started = Date.now();
+    try {
+      await expect(runInWorker(me, { op: "write-env", dir: dest, name: ".env", content: "A=1\n" }))
+        .rejects.toThrow(/stopped without an answer/);
+      expect(Date.now() - started).toBeLessThan(3000);
+      expect(warn).toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+      await stand.cleanUp();
+    }
   });
 });
 

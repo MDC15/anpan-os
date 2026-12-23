@@ -7,7 +7,7 @@
  * may be touched: that is the kernel's job, since the worker has only its user's rights.
  */
 import { compressToZip, extractArchive, type ArchiveReporter } from "../archives";
-import { EnvFileError, recoverEnvFile, writeEnvFile } from "../env-files";
+import { EnvFileError, readEnvFileBytes, recoverEnvFile, writeEnvFile } from "../env-files";
 import { JobError } from "../jobs";
 import { dropTo, identityProblem } from "./identity";
 import {
@@ -75,23 +75,31 @@ class WorkerReporter implements ArchiveReporter {
   }
 }
 
-/** Do `request`; the path it produced, or null. */
-async function perform(request: WorkerRequest, reporter: WorkerReporter): Promise<string | null> {
+/** What an operation hands back besides its steps and log: the `result` message less its type. */
+type Performed = Omit<Extract<WorkerMessage, { type: "result" }>, "type">;
+
+/** Do `request`; what it produced. */
+async function perform(request: WorkerRequest, reporter: WorkerReporter): Promise<Performed> {
   switch (request.op) {
     case "extract":
-      return extractArchive(reporter, request.archive, request.destDir, request.limits, request.root);
+      return { path: await extractArchive(reporter, request.archive, request.destDir, request.limits, request.root) };
     case "compress":
-      return compressToZip(reporter, request.sources, request.destDir, request.limits, request.root);
+      return { path: await compressToZip(reporter, request.sources, request.destDir, request.limits, request.root) };
     // The server may have gone (or given up) while the identity was checked; an env file
     // change it can no longer hear about is not started. One under way is not interrupted.
     case "write-env":
       reporter.throwIfCancelled();
       await writeEnvFile(request.dir, request.name, request.content);
-      return null;
+      return { path: null };
     case "recover-env":
       reporter.throwIfCancelled();
-      await recoverEnvFile(request.dir, request.name, { discard: request.discard, force: request.force });
-      return null;
+      // What it found and did goes back: a restoration that found no sidecar is not one.
+      return { path: null, recovery: await recoverEnvFile(request.dir, request.name, { discard: request.discard, force: request.force }) };
+    case "read-env": {
+      reporter.throwIfCancelled();
+      const bytes = await readEnvFileBytes(request.dir, request.name, request.maxBytes);
+      return { path: null, content: bytes === null ? undefined : bytes.toString("utf8") };
+    }
   }
 }
 
@@ -139,10 +147,10 @@ export async function runFileWorker(): Promise<never> {
 
   const line = await helloLine;
   const hello = line === null ? null : parseHello(line);
-  if (!hello) return finish({ type: "error", kind: "other", message: "The file worker was not given a request it understands" }, 2);
+  if (!hello) return finish({ type: "error", kind: "refused", message: "The file worker was not given a request it understands" }, 2);
 
   const refuse = (why: string) =>
-    finish({ type: "error", kind: "other", message: `The file worker did nothing: it is ${why}` }, 3);
+    finish({ type: "error", kind: "refused", message: `The file worker did nothing: it is ${why}` }, 3);
   if (hello.drop) {
     // Only where a process's credentials are the whole process's; on Linux each thread has
     // its own, and the server sets the identity before the worker starts instead.
@@ -158,8 +166,7 @@ export async function runFileWorker(): Promise<never> {
 
   const archive = hello.request.op === "extract" || hello.request.op === "compress";
   try {
-    const path = await perform(hello.request, reporter);
-    return finish({ type: "result", path }, 0);
+    return finish({ type: "result", ...await perform(hello.request, reporter) }, 0);
   } catch (err) {
     return finish(failure(err, hello.as, archive), 1);
   }

@@ -12,6 +12,7 @@
  * beyond the job's log, its commit and its reported outcome.
  */
 import type { ArchiveLimits } from "../archives";
+import type { Recovery } from "../env-files";
 
 /** The user a worker runs as: its uid, primary gid and supplementary groups. */
 export interface Identity {
@@ -29,6 +30,11 @@ export type WorkerRequest =
   | { op: "compress"; sources: string[]; destDir: string; limits: ArchiveLimits; root: string }
   /** Write an env file, keeping its sidecar (see writeEnvFile). */
   | { op: "write-env"; dir: string; name: string; content: string }
+  /**
+   * Read an env file, as the folder's owner: its content comes back in the result, at most
+   * `maxBytes` of it (see readEnvFileBytes). A link, or a file the owner may not read, is refused.
+   */
+  | { op: "read-env"; dir: string; name: string; maxBytes: number }
   /**
    * Settle an env file's sidecar by the file's state; with `force` put the old content back
    * whatever the file holds, with `discard` only drop the sidecar (see recoverEnvFile).
@@ -53,8 +59,12 @@ export type ParentMessage =
   | { type: "cancel" }
   | { type: "commit-reply"; ok: boolean };
 
-/** How a failure reached the server, so it is raised as the same kind of error. */
-export type WorkerErrorKind = "job" | "env" | "other";
+/**
+ * How a failure reached the server, so it is raised as the same kind of error. `refused` is a
+ * worker that did nothing at all (it was not given a request it understands, or is not who it
+ * was meant to be): no operation ran, so no file was touched.
+ */
+export type WorkerErrorKind = "job" | "env" | "refused" | "other";
 
 /** Lines from the worker. */
 export type WorkerMessage =
@@ -62,8 +72,11 @@ export type WorkerMessage =
   | { type: "log"; text: string }
   /** Asks to pass the job's commit point; answered with a `commit-reply`. */
   | { type: "commit" }
-  /** The path an archive operation produced; null for an env file operation. */
-  | { type: "result"; path: string | null }
+  /**
+   * The path an archive operation produced (null for an env file operation); for `recover-env`
+   * what it found and did, and for `read-env` the content read.
+   */
+  | { type: "result"; path: string | null; recovery?: Recovery; content?: string }
   | { type: "error"; kind: WorkerErrorKind; message: string; status?: 404 | 422 };
 
 /**
@@ -89,8 +102,17 @@ function isIdentity(value: unknown): value is Identity {
     && (value.name === null || typeof value.name === "string");
 }
 
+/**
+ * A byte or entry limit: any finite number from zero up. Not an integer: a limit configured
+ * in gigabytes (`extract_max_gb = 0.1`) is 107374182.4 bytes, and the archive code compares
+ * against it as it is, in this process and in a worker alike. uid and gid stay integers.
+ */
+function isLimit(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
 function isLimits(value: unknown): value is ArchiveLimits {
-  return isRecord(value) && isId(value.maxEntries) && isId(value.maxBytes) && isId(value.maxTarFileBytes);
+  return isRecord(value) && isLimit(value.maxEntries) && isLimit(value.maxBytes) && isLimit(value.maxTarFileBytes);
 }
 
 const isString = (value: unknown): value is string => typeof value === "string";
@@ -107,10 +129,14 @@ function isRequest(value: unknown): value is WorkerRequest {
       return isString(value.dir) && isString(value.name) && isString(value.content);
     case "recover-env":
       return isString(value.dir) && isString(value.name) && typeof value.discard === "boolean" && typeof value.force === "boolean";
+    case "read-env":
+      return isString(value.dir) && isString(value.name) && isId(value.maxBytes);
     default:
       return false;
   }
 }
+
+const RECOVERIES: readonly string[] = ["none", "restored", "removed", "finished", "changed", "discarded"];
 
 /** A line as JSON, or undefined when it is not JSON at all. */
 function parseJson(line: string): unknown {
@@ -150,10 +176,14 @@ export function parseWorkerMessage(line: string): WorkerMessage | null {
       return isString(value.text) ? { type: value.type, text: value.text.slice(0, MAX_TEXT) } : null;
     case "commit":
       return { type: "commit" };
-    case "result":
-      return value.path === null || isString(value.path) ? { type: "result", path: value.path } : null;
+    case "result": {
+      if (value.path !== null && !isString(value.path)) return null;
+      if (value.recovery !== undefined && !RECOVERIES.includes(value.recovery as string)) return null;
+      if (value.content !== undefined && !isString(value.content)) return null;
+      return { type: "result", path: value.path, recovery: value.recovery as Recovery | undefined, content: value.content };
+    }
     case "error": {
-      if (!isString(value.message) || !["job", "env", "other"].includes(value.kind as string)) return null;
+      if (!isString(value.message) || !["job", "env", "refused", "other"].includes(value.kind as string)) return null;
       const status = value.status === 404 || value.status === 422 ? value.status : undefined;
       return { type: "error", kind: value.kind as WorkerErrorKind, message: value.message.slice(0, MAX_TEXT), status };
     }
@@ -175,8 +205,14 @@ export function encodeLine(message: WorkerHello | ParentMessage | WorkerMessage)
  * Lines are found and measured in bytes, before decoding: a newline byte never occurs
  * inside a multibyte UTF-8 character, and a length in UTF-16 units would let a line of
  * three-byte characters run to three times the limit.
+ *
+ * When `signal` aborts, the stream is cancelled and the read ends at once, whether or not
+ * the other end is still there: a pipe a stray process holds open would otherwise keep it
+ * waiting for an end that does not come. What was read of a line not yet finished is dropped.
  */
-export async function readLines(stream: ReadableStream<Uint8Array>, onLine: (line: string) => void): Promise<void> {
+export async function readLines(
+  stream: ReadableStream<Uint8Array>, onLine: (line: string) => void, signal?: AbortSignal,
+): Promise<void> {
   const decoder = new TextDecoder();
   const tooLong = () => new Error("A line was longer than the file worker protocol allows");
   /** The current line's bytes so far, and how many there are. */
@@ -196,14 +232,29 @@ export async function readLines(stream: ReadableStream<Uint8Array>, onLine: (lin
     size = 0;
     return decoder.decode(line);
   };
-  for await (const chunk of stream) {
-    let start = 0;
-    for (let nl = chunk.indexOf(0x0a); nl >= 0; nl = chunk.indexOf(0x0a, start)) {
-      add(chunk.subarray(start, nl));
-      onLine(take());
-      start = nl + 1;
+  const reader = stream.getReader();
+  const stop = () => { reader.cancel().catch(() => {}); };
+  if (signal?.aborted) stop();
+  else signal?.addEventListener("abort", stop, { once: true });
+  try {
+    for (;;) {
+      const { done, value: chunk } = await reader.read();
+      if (done) break;
+      let start = 0;
+      for (let nl = chunk.indexOf(0x0a); nl >= 0; nl = chunk.indexOf(0x0a, start)) {
+        add(chunk.subarray(start, nl));
+        onLine(take());
+        start = nl + 1;
+      }
+      add(chunk.subarray(start));
     }
-    add(chunk.subarray(start));
+  } catch (err) {
+    // As a `for await` would on the way out: nothing more is wanted from the stream.
+    stop();
+    throw err;
+  } finally {
+    signal?.removeEventListener("abort", stop);
+    reader.releaseLock();
   }
-  if (size > 0) onLine(take());
+  if (size > 0 && !signal?.aborted) onLine(take());
 }
