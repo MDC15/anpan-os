@@ -16,7 +16,7 @@ import { DEFAULT_ENV_FILE, envFileRefs, isEnvFileName, sortEnvFiles } from "../s
 import {
   EnvFileError, classifyEnvBackup, envBackupName, envNamesWithBackup, listEnvFiles, readEnvFile, readEnvFileBytes, recoverEnvFile, writeEnvFile,
 } from "../src/lib/env-files";
-import { writeEnvFileAsOwner } from "../src/lib/file-worker/as-owner";
+import { envWorker, writeEnvFileAsOwner } from "../src/lib/file-worker/as-owner";
 import { stackDir } from "../src/lib/stack-ops";
 import { config } from "../src/config";
 import { commands } from "../src/lib/commands";
@@ -219,10 +219,14 @@ describe("writing", () => {
       if (calls++ === 0) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
       return realTruncate.call(this, len);
     });
+    // This process's own folder: the save runs here, where the spy reaches it (see below).
+    const worker = spyOn(envWorker, "run");
     try {
       await expect(writeEnvFileAsOwner(dir, "half.env", "NEW=a longer value\n")).rejects.toThrow("ENOSPC");
+      expect(worker).not.toHaveBeenCalled();
     } finally {
       spy.mockRestore();
+      worker.mockRestore();
     }
     expect(await Bun.file(path).text()).toBe("OLD=1\n");
     expect(await readdir(dir)).toEqual(["half.env"]);
@@ -265,13 +269,18 @@ describe("writing", () => {
     // The sidecar's own write works; the env file's does not.
     const realWrite = fileHandleProto.write as (...a: Parameters<FileHandle["write"]>) => ReturnType<FileHandle["write"]>;
     const spy = spyOn(fileHandleProto, "write").mockImplementation(async function (this: FileHandle, ...args: Parameters<FileHandle["write"]>) {
-      if (Buffer.isBuffer(args[0]) && args[0].toString("latin1").startsWith("anpan-env-backup/")) return realWrite.apply(this, args);
+      if (Buffer.isBuffer(args[0]) && /^(anpan-env-backup\/|remove$)/.test(args[0].toString("latin1"))) return realWrite.apply(this, args);
       throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
     } as FileHandle["write"]);
+    // The folder is this process's own, so the save runs in this process, where the spy reaches
+    // it; a worker subprocess would not be spied on, and the test would pass for no reason.
+    const worker = spyOn(envWorker, "run");
     try {
       await expect(writeEnvFileAsOwner(dir, "fresh.env", "A=1\n")).rejects.toThrow("ENOSPC");
+      expect(worker).not.toHaveBeenCalled();
     } finally {
       spy.mockRestore();
+      worker.mockRestore();
     }
     expect(await readdir(dir)).toEqual([]);
   });
@@ -521,12 +530,57 @@ describe("the sidecar a write keeps beside the file", () => {
   test("one cut short while it was made is dropped, and the file left alone: it was not touched yet", async () => {
     const path = join(dir, "cut.env");
     await Bun.write(path, "CURRENT=1\n");
-    for (const cut of ["anpan-env-backup/2 present 40 6\nOLD=", "anpan-env-backup/2 present 4 6\nOLD=NEW=", "anpan-env-backup/2 present 4", "anpan-env-backup/1 present 4\nOLD="]) {
+    for (const cut of ["anpan-env-backup/2 present 40 6\nOLD=", "anpan-env-backup/2 present 4 6\nOLD=NEW=", "anpan-env-backup/2 present 4", "anpan-env-backup/1 present 9\nOLD=", "anpan-env-backup/1 present"]) {
       await Bun.write(backupOf("cut.env"), cut);
       expect(await recoverEnvFile(dir, "cut.env", { force: true })).toBe("discarded");
       expect(await Bun.file(path).text()).toBe("CURRENT=1\n");
       expect(await readdir(dir)).toEqual(["cut.env"]);
     }
+  });
+
+  test("a restoration cut short is finished next time, not taken for a hand edit of the half-restored file", async () => {
+    const path = join(dir, "resume.env");
+    await Bun.write(path, "OLD=1\n");
+    await writeEnvFile(dir, "resume.env", "NEW=a much longer value\n");
+    // A forced restoration that writes the old bytes, then is stopped before it cuts the file to length.
+    const realTruncate = fileHandleProto.truncate;
+    const spy = spyOn(fileHandleProto, "truncate").mockImplementation(async function (this: FileHandle, len?: number) {
+      if (len === 6) throw Object.assign(new Error("EIO: killed"), { code: "EIO" });
+      return realTruncate.call(this, len);
+    });
+    try {
+      await expect(recoverEnvFile(dir, "resume.env", { force: true })).rejects.toThrow("EIO");
+    } finally {
+      spy.mockRestore();
+    }
+    // The old bytes over the tail of the new ones: no state of an ordinary write.
+    expect(await Bun.file(path).text()).not.toBe("OLD=1\n");
+    expect(await Bun.file(backupOf("resume.env")).text()).toStartWith("anpan-env-backup/2 restore 6 ");
+    // Not a hand edit: the next settle finishes it.
+    expect(await recoverEnvFile(dir, "resume.env")).toBe("restored");
+    expect(await Bun.file(path).text()).toBe("OLD=1\n");
+    expect(await readdir(dir)).toEqual(["resume.env"]);
+  });
+
+  test("a created file whose removal was begun is removed by the next settle, whatever it holds", async () => {
+    await writeEnvFile(dir, "gone.env", "NEW=1\n");
+    await Bun.write(backupOf("gone.env"), "anpan-env-backup/2 remove 0 6\nNEW=1\n");
+    await Bun.write(join(dir, "gone.env"), "NEW");
+    expect(await recoverEnvFile(dir, "gone.env")).toBe("removed");
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  test("a first-version sidecar is read for the old bytes and put back, then removed", async () => {
+    const path = join(dir, "v1.env");
+    await Bun.write(path, "OED\nrest of a partly written file");
+    await Bun.write(backupOf("v1.env"), "anpan-env-backup/1 present 4\nOLD\n");
+    expect(await recoverEnvFile(dir, "v1.env")).toBe("restored");
+    expect(await Bun.file(path).text()).toBe("OLD\n");
+    expect(await readdir(dir)).toEqual(["v1.env"]);
+    // One that recorded a file that did not exist.
+    await Bun.write(backupOf("v1.env"), "anpan-env-backup/1 absent 0\n");
+    expect(await recoverEnvFile(dir, "v1.env")).toBe("removed");
+    expect(await readdir(dir)).toEqual([]);
   });
 
   test("a write finds a stale sidecar and settles it first: it never builds on a half-written file", async () => {

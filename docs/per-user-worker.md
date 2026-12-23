@@ -192,6 +192,16 @@ Removed, because it existed only since root did the writing everywhere:
     created file, then removes the sidecar. Used by (a) the failure path of a plain save
     (the write, the read-back or the comparison failed) and (b) a deploy's rollback. `discard:
     true` removes the sidecar without touching the file.
+  - **Either way, putting the old bytes back is noted first.** Before a restoration touches the
+    file, the sidecar's kind word is overwritten in place (`present` → `restore`, `absent` →
+    `remove`: the same width, one small write, fsynced) and from then on the sidecar is
+    finished by putting the old bytes back, whatever the file holds. A restoration killed
+    part way leaves a mixture no ordinary write explains; without the note a later settle
+    would read it as a hand edit, keep it and drop the only copy of the old bytes. The note is
+    best effort: if it cannot be written the restoration goes on, with a warning.
+  - **First-version sidecars** (`anpan-env-backup/1 present <len>` and the old bytes, or
+    `absent 0`; only ever on unreleased builds of this branch) hold no "to be written" content,
+    so they are never judged by the file: their old bytes are put back, then the sidecar goes.
   The file is read for settling by a bounded read (see below).
 - **When it runs, and the backup's lifetime.** Changes to one env file are serialised in the
   server by a lock keyed by the held folder (dev:ino) and the name, taken *once* around a
@@ -268,11 +278,6 @@ its own workspace; the workspace is now made only after the walk and the opens.
   result to the owner's worker as the new content. The write is refused for a link or a file
   the owner cannot write, but the bytes were in the request. Reading that base in the worker
   is a follow-up.
-- A *forced* recovery that is itself stopped part way (killed while putting the old bytes back)
-  leaves a file that is neither state the classification knows; a later forced recovery (a
-  deploy's rollback, a failed save's) still finishes it, but a settle that finds it first
-  reads it as a hand edit, leaves it and removes the sidecar. Rare (it needs two kills in a
-  row), and the file is then the old content with the start of the new.
 - Verified only as an ordinary user and on Linux: the uid switch itself has a root-only test
   (`sudo bun test tests/file-worker.test.ts`), and the macOS path is untested.
 

@@ -193,6 +193,22 @@ export function envBackupName(name: string): string {
  */
 const BACKUP_TAG = "anpan-env-backup/2";
 
+/**
+ * The tag of the first version of a sidecar (`present <old length>` then the old bytes, or
+ * `absent 0`), which an upgrade can leave beside a partly written file. It does not say
+ * what the write was to put there, so it is never judged by the file's state: it is read
+ * for the old bytes and put back.
+ */
+const BACKUP_TAG_V1 = "anpan-env-backup/1";
+
+/**
+ * A sidecar's kind once putting its old bytes back has begun: the same width as `present`
+ * and `absent`, so the word is overwritten in place with one small write. From then on the
+ * file may hold a mixture of old and new that no state of an ordinary write explains, so
+ * the sidecar is finished by putting the old bytes back, not by judging the file.
+ */
+const RESTORING_KIND = { present: "restore", absent: "remove" } as const;
+
 /** A sidecar this call made, still open, so it is removed only while it is still the same file. */
 interface Backup {
   path: string;
@@ -268,25 +284,54 @@ async function syncFolder(dir: string): Promise<void> {
   }
 }
 
-/** What a whole sidecar holds: the bytes the env file held (null: it did not exist), and what it was to hold. */
+/**
+ * What a whole sidecar holds: the bytes the env file held (null: it did not exist), what it
+ * was to hold (null in a first-version sidecar, which does not say), and whether putting
+ * the old bytes back has begun (always, for a first-version one).
+ */
 interface BackupContent {
   old: Buffer | null;
-  next: Buffer;
+  next: Buffer | null;
+  restoring: boolean;
 }
 
 /** A sidecar's content, or null when it is not a whole one (cut short while it was made, or not one at all). */
 function parseBackup(bytes: Buffer): BackupContent | null {
   const end = bytes.indexOf(0x0a);
   if (end < 0 || end > 96) return null;
-  const [tag, kind, oldLength, newLength, ...rest] = bytes.subarray(0, end).toString("latin1").split(" ");
-  if (tag !== BACKUP_TAG || rest.length > 0 || oldLength === undefined || newLength === undefined) return null;
-  if (!/^\d+$/.test(oldLength) || !/^\d+$/.test(newLength)) return null;
+  const [tag, kind, ...lengths] = bytes.subarray(0, end).toString("latin1").split(" ");
+  if (lengths.length === 0 || !lengths.every(n => /^\d+$/.test(n))) return null;
   const body = bytes.subarray(end + 1);
-  const oldN = Number(oldLength);
-  const newN = Number(newLength);
+  const oldN = Number(lengths[0]);
+  if (tag === BACKUP_TAG_V1) {
+    if (lengths.length !== 1 || body.length !== oldN) return null;
+    if (kind === "absent") return oldN === 0 ? { old: null, next: null, restoring: true } : null;
+    return kind === "present" ? { old: body, next: null, restoring: true } : null;
+  }
+  if (tag !== BACKUP_TAG || lengths.length !== 2) return null;
+  const newN = Number(lengths[1]);
   if (body.length !== oldN + newN) return null;
-  if (kind === "absent") return oldN === 0 ? { old: null, next: body } : null;
-  return kind === "present" ? { old: body.subarray(0, oldN), next: body.subarray(oldN) } : null;
+  const restoring = kind === RESTORING_KIND.present || kind === RESTORING_KIND.absent;
+  if (kind === "absent" || kind === RESTORING_KIND.absent) return oldN === 0 ? { old: null, next: body, restoring } : null;
+  return kind === "present" || restoring ? { old: body.subarray(0, oldN), next: body.subarray(oldN), restoring } : null;
+}
+
+/**
+ * Note in the sidecar open as `handle` that putting the old bytes back has begun, and make
+ * that durable before the file is touched (best effort: a note that cannot be written does
+ * not stop the restoration it is for). A sidecar of the first version has no such word:
+ * it is always put back, so there is nothing to note.
+ */
+async function markRestoring(handle: FileHandle, backup: BackupContent): Promise<void> {
+  if (backup.restoring || backup.next === null) return;
+  const word = Buffer.from(RESTORING_KIND[backup.old === null ? "absent" : "present"], "latin1");
+  try {
+    await handle.write(word, 0, word.length, BACKUP_TAG.length + 1);
+    await handle.sync();
+  } catch (err) {
+    // Putting the file right matters more than the note: go on, and say what is at risk.
+    console.warn(`[env-files] could not note that a restoration has begun (${err instanceof Error ? err.message : String(err)}); if it is stopped part way it may later be read as a hand edit`);
+  }
 }
 
 /**
@@ -369,7 +414,7 @@ export async function recoverEnvFile(dir: string, name: string, options: Recover
   );
   let handle: FileHandle;
   try {
-    handle = await open(path, constants.O_RDONLY | SAFE_OPEN);
+    handle = await open(path, constants.O_RDWR | SAFE_OPEN);
   } catch (err) {
     const code = errnoOf(err);
     if (code === "ENOENT") return "none";
@@ -382,7 +427,9 @@ export async function recoverEnvFile(dir: string, name: string, options: Recover
     if (!info.isFile() || info.nlink > 1 || info.uid !== process.geteuid?.()) throw stray();
     const backup = parseBackup(await handle.readFile());
     let outcome: Recovery = "discarded";
-    if (backup && !options.discard) outcome = options.force ? await putBack(dir, name, backup) : await settle(dir, name, backup);
+    if (backup && !options.discard) {
+      outcome = options.force || backup.restoring ? await restore(dir, name, backup, handle) : await settle(dir, name, backup, handle);
+    }
     await removeIfOurs(path, handle);
     return outcome;
   } finally {
@@ -390,8 +437,13 @@ export async function recoverEnvFile(dir: string, name: string, options: Recover
   }
 }
 
-/** Make the env file what a write found it before (or remove what it created). */
-async function putBack(dir: string, name: string, backup: BackupContent): Promise<Recovery> {
+/**
+ * Make the env file what a write found it before (or remove what it created). The sidecar
+ * is marked first, so a restoration cut short is finished next time, not taken for a hand
+ * edit of the half-restored file.
+ */
+async function restore(dir: string, name: string, backup: BackupContent, sidecar: FileHandle): Promise<Recovery> {
+  await markRestoring(sidecar, backup);
   if (backup.old === null) {
     // rm acts on the entry itself: whatever is at the name now is removed, not followed.
     await rm(join(dir, name), { force: true });
@@ -402,8 +454,9 @@ async function putBack(dir: string, name: string, backup: BackupContent): Promis
 }
 
 /** Do what the state of the env file `name` calls for, given the sidecar of its last write. */
-async function settle(dir: string, name: string, backup: BackupContent): Promise<Recovery> {
+async function settle(dir: string, name: string, backup: BackupContent, sidecar: FileHandle): Promise<Recovery> {
   const { old, next } = backup;
+  if (next === null) return restore(dir, name, backup, sidecar);
   // The file can only be `next`, or a mixture of `next` and `old`, so nothing longer is
   // either; it is not loaded.
   const current = await readCurrent(dir, name, Math.max(old?.length ?? 0, next.length));
@@ -414,7 +467,7 @@ async function settle(dir: string, name: string, backup: BackupContent): Promise
     return "changed";
   }
   if (old !== null && current !== "other" && current?.equals(old)) return "restored";
-  return putBack(dir, name, backup);
+  return restore(dir, name, backup, sidecar);
 }
 
 /**
