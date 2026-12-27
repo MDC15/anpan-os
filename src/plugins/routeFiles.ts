@@ -20,20 +20,7 @@ import { abandonUpload, checkChunkQuery, receiveChunk, sweepStaleUploads } from 
 import type { SSEMsg } from "../lib/sse";
 import { SettingsStore } from "../stores/settings-store";
 import { UPLOAD_ID_RE } from "../constants/http";
-
-// ─── Types ────────────────────────────────────────────────────────────────────
-
-interface FileEntry {
-  name:     string;
-  path:     string;
-  isDir:    boolean;
-  size:     number;
-  modified: number;
-  ext:      string;
-  mode:     string; // octal string e.g. "755"
-  uid:      number;
-  gid:      number;
-}
+import { listDir } from "../lib/list-dir";
 
 // ─── Path security ────────────────────────────────────────────────────────────
 
@@ -369,34 +356,6 @@ function isBinaryContent(bytes: Uint8Array): boolean {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
-
-async function listDir(dirPath: string): Promise<FileEntry[]> {
-  const names = await readdir(dirPath);
-  const entries: FileEntry[] = [];
-
-  for (const name of names) {
-    const full = join(dirPath, name);
-    try {
-      const s   = await stat(full);
-      const ext = s.isDirectory() ? "" : extname(name).slice(1).toLowerCase();
-      entries.push({
-        name,
-        path:     full,
-        isDir:    s.isDirectory(),
-        size:     s.isDirectory() ? 0 : s.size,
-        modified: s.mtimeMs,
-        ext,
-        mode:     (s.mode & 0o777).toString(8).padStart(3, "0"),
-        uid:      s.uid,
-        gid:      s.gid,
-      });
-    } catch {
-      // Skip entries that can't be stat'd (broken symlinks, permission errors, etc.)
-    }
-  }
-
-  return entries;
-}
 
 // ─── Plugin ───────────────────────────────────────────────────────────────────
 
