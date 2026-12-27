@@ -69,7 +69,10 @@ function swapCase(name: string): string {
  */
 async function folderIgnoresCase(folder: string): Promise<boolean> {
   const names = await renameFs.readdir(folder).catch(() => [] as string[]);
-  const probe = names.find(n => swapCase(n) !== n && !names.includes(swapCase(n)));
+  // A Set, not names.includes: a folder of case pairs (photo.jpg beside PHOTO.JPG) would make
+  // the scan quadratic in its size, on the request's own event loop.
+  const listed = new Set(names);
+  const probe = names.find(n => swapCase(n) !== n && !listed.has(swapCase(n)));
   if (probe === undefined) return false;
   return isCaseAlias(join(folder, probe), join(folder, swapCase(probe)));
 }
