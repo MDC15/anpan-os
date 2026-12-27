@@ -175,8 +175,8 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
   }
 
   /**
-   * Open the context menu on `entry`, adding it to the checked entries (see
-   * selectionWithContextEntry). Opened from the keyboard (the menu key, or Shift+F10 on a
+   * Open the context menu on `entry`: a checked entry keeps the selection, any other becomes
+   * the only checked one (see selectionWithContextEntry). Opened from the keyboard (the menu key, or Shift+F10 on a
    * row's checkbox) the event has no pointer position, so the menu goes under the row.
    */
   function handleRowCtx(e: React.MouseEvent, entry: FileEntry) {

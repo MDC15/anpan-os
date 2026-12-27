@@ -2,18 +2,21 @@ import type { FileEntry } from "./types";
 import { IMAGE_EXTS, VIDEO_EXTS, AUDIO_EXTS, ARCHIVE_EXTS } from "./constants";
 
 /**
- * The checked entries once the context menu opens on `path`: that entry is added to what is
- * already checked, never swapped for it, and stays checked when the menu closes. The same set
- * comes back when it was checked already, so nothing re-renders for it.
+ * The checked entries once the context menu opens on `path`, the way Explorer and Finder do
+ * it: an entry already checked keeps the whole selection (the same set comes back, so nothing
+ * re-renders for it), and any other entry becomes the only checked one. Adding it to what was
+ * checked instead made every right-click grow the selection, so a menu meant for one file
+ * acted on files checked long before.
  */
 export function selectionWithContextEntry(selected: Set<string>, path: string): Set<string> {
   if (selected.has(path)) return selected;
-  return new Set(selected).add(path);
+  return new Set([path]);
 }
 
 /**
  * What a context menu opened on `clicked` acts on with its multi-entry actions: the checked
- * entries in listing order, which include `clicked` once selectionWithContextEntry has run.
+ * entries in listing order, which include `clicked` once selectionWithContextEntry has run
+ * (all of them when it was among them, only it otherwise).
  * Never empty: should `clicked` not be among them, it is still what the menu was opened on.
  */
 export function contextTargets(entries: readonly FileEntry[], selected: ReadonlySet<string>, clicked: FileEntry): FileEntry[] {
