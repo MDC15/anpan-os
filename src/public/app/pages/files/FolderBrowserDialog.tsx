@@ -53,14 +53,28 @@ export function FolderBrowserDialog({ title, initialPath, mode = "dir", verb, re
   const browser = useFolderBrowser(initialPath);
   const filesRoot = useFileStore(s => s.filesRoot);
   const homeLoaded = useFileStore(s => s.homeLoaded);
+  const configLoaded = useFileStore(s => s.configLoaded);
   const showHidden = useFileStore(s => s.showHidden);
 
   // The files root comes with the home folder; a picker opened from another page may be first.
   useEffect(() => { if (!homeLoaded) void useFileStore.getState().loadHomePath().catch(() => {}); }, [homeLoaded]);
+  // So are the bookmarks, with the Files settings: read here too (without opening any folder
+  // in Files) when the picker opens before Files has been visited.
+  useEffect(() => { if (!configLoaded) void useFileStore.getState().loadFileBrowserConfig(); }, [configLoaded]);
 
   const [filter, setFilter] = useState("");
   /** The entry picked in the listing, if any: the choice instead of the folder shown. */
   const [picked, setPicked] = useState<string | null>(null);
+  /**
+   * A folder just made, to pick once the listing has it: picked by its name there, so by the
+   * path the server lists it under (absolute, links resolved) rather than one built here.
+   */
+  const [pickName, setPickName] = useState<string | null>(null);
+  useEffect(() => {
+    if (pickName === null) return;
+    const made = browser.entries.find(e => e.name === pickName);
+    if (made) { setPicked(made.path); setPickName(null); }
+  }, [browser.entries, pickName]);
   const [placesOpen, setPlacesOpen] = useState(() => typeof window !== "undefined" && window.matchMedia("(min-width: 768px)").matches);
   const [creating, setCreating] = useState(false);
   const scopeRef = useRef<HTMLDivElement>(null);
@@ -68,7 +82,7 @@ export function FolderBrowserDialog({ title, initialPath, mode = "dir", verb, re
   const listId = useId();
 
   // A pick and a filter belong to the folder they were made in.
-  useEffect(() => { setPicked(null); setFilter(""); setCreating(false); }, [browser.path]);
+  useEffect(() => { setPicked(null); setPickName(null); setFilter(""); setCreating(false); }, [browser.path]);
 
   const shown = useMemo(() => visibleEntries(browser.entries, showHidden, filter), [browser.entries, showHidden, filter]);
   const choosable = (e: FileEntry) => e.isDir || mode === "any";
@@ -252,8 +266,8 @@ export function FolderBrowserDialog({ title, initialPath, mode = "dir", verb, re
                 onDone={async (made) => {
                   setCreating(false);
                   if (!made) { listboxRef.current?.focus(); return; }
+                  setPickName(made);
                   await browser.refresh();
-                  setPicked(made);
                   listboxRef.current?.focus();
                 }}
                 onMadeAfterCancel={() => void browser.refresh()}
@@ -339,7 +353,7 @@ function BrowserRow({ id, entry, choosable, picked, deferred, onPick, onOpen }: 
 
 /**
  * Make a folder in `folder`: its name checked as it is typed (valid, and not taken), then
- * made on the server. `onDone` gets the new folder's path, or null when cancelled. Cancelled
+ * made on the server. `onDone` gets the new folder's name, or null when cancelled. Cancelled
  * (or gone) while the folder was being made, the form picks nothing when it is made: the
  * user has moved on. `onMadeAfterCancel` then only lets the listing catch up.
  */
@@ -372,7 +386,7 @@ function NewFolderForm({ folder, names, onDone, onMadeAfterCancel }: {
     }
     // The Files page may be showing this folder: it is read again there too.
     await useFileStore.getState().refreshFolders([folder]);
-    if (active.current) onDone(normalizePath(path));
+    if (active.current) onDone(name);
     else onMadeAfterCancel();
   };
 

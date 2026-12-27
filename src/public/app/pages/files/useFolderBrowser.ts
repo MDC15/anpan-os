@@ -117,8 +117,9 @@ export function useFolderBrowser(initialPath: string): FolderBrowser {
     setError(answer.error);
     setFailedPath(key);
     errorRef.current = answer.error;
-    // Shown from the cache, then refused: the cached listing was of a folder no longer there.
-    if (cached) { setEntries([]); setListed(false); }
+    // The folder on screen (shown from the cache, or a refresh of it) can no longer be read:
+    // what it showed is of a folder no longer there. A failed move elsewhere keeps the old one.
+    if (cached || key === normalizePath(pathRef.current)) { setEntries([]); setListed(false); }
     return false;
   }, []);
 

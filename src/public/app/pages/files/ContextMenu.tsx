@@ -1,6 +1,14 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ChevronRight } from "lucide-react";
 import { placeAtPoint, placeSubmenu } from "../../lib/menu-placement";
+
+/**
+ * What an item does just before its action: hand the focus back to where it was before the
+ * menu opened. Hovering moves the focus onto items, and a dialog the action opens remembers
+ * what had the focus as the place to return to; a menu item, gone with the menu, would leave
+ * it nowhere to go back to.
+ */
+const MenuActionContext = createContext<(() => void) | null>(null);
 
 /** A menu's own items, not those of a submenu inside it. */
 function ownItems(menu: HTMLElement): HTMLElement[] {
@@ -55,16 +63,38 @@ export function ContextMenu({ x, y, fromKeyboard = false, label, onClose, childr
     setPlace(placeAtPoint({ x, y }, { width, height }, { width: window.innerWidth, height: window.innerHeight }));
   }, [x, y]);
 
+  /** What had the focus when the menu opened. */
+  const openerRef = useRef<HTMLElement | null>(null);
+
+  // The opener, taken when the menu opens and given the focus back when it closes, unless an
+  // action moved it on (a dialog it opened).
   useEffect(() => {
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const menu = menuRef.current;
-    if (fromKeyboard && menu) ownItems(menu)[0]?.focus({ preventScroll: true });
-    else menu?.focus({ preventScroll: true });
     return () => {
+      const opener = openerRef.current;
       const active = document.activeElement;
       if (opener?.isConnected && (!active || active === document.body || menu?.contains(active))) opener.focus({ preventScroll: true });
     };
-  }, [fromKeyboard]);
+  }, []);
+
+  // The first focus waits for the menu to be placed: hidden until then, it cannot take it.
+  // From the keyboard its first item, from the pointer the menu itself (for its keys).
+  const focused = useRef(false);
+  useEffect(() => {
+    if (!place || focused.current) return;
+    focused.current = true;
+    const menu = menuRef.current;
+    if (fromKeyboard && menu) ownItems(menu)[0]?.focus({ preventScroll: true });
+    else menu?.focus({ preventScroll: true });
+  }, [place, fromKeyboard]);
+
+  /** Before an action: the focus goes back to the opener, or leaves the menu when there was none. */
+  const beforeAction = () => {
+    const opener = openerRef.current;
+    if (opener?.isConnected && opener !== document.body) opener.focus({ preventScroll: true });
+    else if (document.activeElement instanceof HTMLElement && menuRef.current?.contains(document.activeElement)) document.activeElement.blur();
+  };
 
   return (
     <>
@@ -88,7 +118,9 @@ export function ContextMenu({ x, y, fromKeyboard = false, label, onClose, childr
         // Hidden until measured, then placed; a file's menu taller than a phone's screen scrolls.
         style={place ? { left: place.left, top: place.top, maxHeight: place.maxHeight } : { left: 0, top: 0, visibility: "hidden" }}
       >
-        {children}
+        <MenuActionContext.Provider value={beforeAction}>
+          {children}
+        </MenuActionContext.Provider>
       </div>
     </>
   );
@@ -102,6 +134,7 @@ interface CtxItemProps {
 }
 
 export function CtxItem({ label, icon, onClick, danger = false }: CtxItemProps) {
+  const beforeAction = useContext(MenuActionContext);
   return (
     <button
       type="button"
@@ -110,7 +143,7 @@ export function CtxItem({ label, icon, onClick, danger = false }: CtxItemProps) 
       onMouseDown={(e) => e.preventDefault()}
       // Hover follows focus, so the keyboard picks up where the pointer is.
       onPointerMove={(e) => { if (e.pointerType === "mouse" && document.activeElement !== e.currentTarget) e.currentTarget.focus({ preventScroll: true }); }}
-      onClick={onClick}
+      onClick={() => { beforeAction?.(); onClick(); }}
       className={`w-full text-left px-3 py-1.5 pointer-coarse:min-h-11 text-sm hover:bg-gray-700 focus:bg-gray-700 outline-none transition-colors flex items-center gap-2.5 ${
         danger ? "text-red-400 hover:text-red-300" : "text-gray-200"
       }`}
@@ -204,6 +237,8 @@ export function CtxSubmenu({ label, icon, children }: { label: string; icon?: Re
           if (e.key === "ArrowRight" || e.key === "Enter" || e.key === " ") {
             e.preventDefault();
             e.stopPropagation();
+            // A close the pointer set off on its way out must not undo this opening.
+            clearTimeout(timer.current);
             setEnter(true);
             setOpen(true);
           }
