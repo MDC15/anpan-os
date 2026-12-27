@@ -1,5 +1,5 @@
 import { test, expect, describe, beforeAll, beforeEach, afterAll, spyOn } from "bun:test";
-import { linkSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createApp } from "../src/app";
@@ -14,6 +14,17 @@ import { TEST_JWT, loginAs } from "./helpers";
  */
 
 const app = createApp(TEST_JWT);
+
+/** Whether the temporary folder keeps "aB" and "Ab" apart: the hard-link test needs both names. */
+const caseSensitiveTmp = (() => {
+  const probe = mkdtempSync(join(tmpdir(), "anpan-case-"));
+  try {
+    writeFileSync(join(probe, "aB"), "");
+    return !existsSync(join(probe, "Ab"));
+  } finally {
+    rmSync(probe, { recursive: true, force: true });
+  }
+})();
 let cookie: string;
 let root: string;
 let dir: string;
@@ -79,6 +90,14 @@ describe("POST /rename", () => {
   test("a missing source is a 404", async () => {
     expect((await post("rename", { from: join(dir, "gone"), to: join(dir, "x") })).status).toBe(404);
   });
+
+  test("a path with a NUL in it is refused, not cut short at the NUL", async () => {
+    await fill("a.txt");
+    const res = await post("rename", { from: `${join(dir, "a.txt")}\0junk`, to: join(dir, "b.txt") });
+    expect(res.status).toBe(400);
+    expect((await post("rename", { from: join(dir, "a.txt"), to: `${join(dir, "b.txt")}\0junk` })).status).toBe(400);
+    expect(await state()).toEqual(["a.txt=a.txt"]);
+  });
 });
 
 describe("POST /rename-batch", () => {
@@ -129,6 +148,13 @@ describe("POST /rename-batch", () => {
       const res = await post("rename-batch", { renames: [{ from: join(dir, "a"), to: bad }] });
       expect(res.status).toBe(400);
     }
+    expect(await state()).toEqual(["a=a"]);
+  });
+
+  test("a source path with a NUL in it is refused", async () => {
+    await fill("a");
+    const res = await post("rename-batch", { renames: [{ from: `${join(dir, "a")}\0x`, to: join(dir, "b") }] });
+    expect(res.status).toBe(400);
     expect(await state()).toEqual(["a=a"]);
   });
 
@@ -227,7 +253,8 @@ describe("POST /rename-batch", () => {
     expect(await state()).toEqual(["1=a", "b=b"]);
   });
 
-  test("two hard links whose names differ only in case are two entries: the rename is refused", async () => {
+  // Two names differing only in case cannot coexist on a filesystem that ignores case.
+  test.skipIf(!caseSensitiveTmp)("two hard links whose names differ only in case are two entries: the rename is refused", async () => {
     // On a filesystem that keeps case these are separate names for one file. rename() from
     // one to the other does nothing and reports success, so it must not pass for a case-only rename.
     await fill("photo.JPG");

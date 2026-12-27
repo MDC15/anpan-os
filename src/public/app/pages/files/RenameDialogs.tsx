@@ -3,11 +3,13 @@ import { Dialog } from "../../components/Dialog";
 import { useFileStore } from "../../stores/fileStore";
 import { useToastStore } from "../../stores/toastStore";
 import {
-  NO_RULES, initialSelection, previewBatchRename, renameProblem,
+  NO_RULES, initialSelection, previewBatchRename, renameFolderNames, renameProblem,
   type BatchRenameRules, type CaseRule, type ExtensionRule, type PreviewRow,
 } from "./batch-rename";
 import { itemCount } from "./helpers";
 import type { FileEntry } from "./types";
+import type { BatchRenameFailure } from "../../stores/fileStore";
+import type { BatchItemResult } from "../../../../lib/rename-batch";
 
 const INPUT = "w-full min-w-0 bg-gray-800 border border-gray-700 rounded-lg px-3 py-1.5 text-sm text-white outline-none focus:border-blue-500 transition-colors aria-invalid:border-red-500/70";
 const LABEL = "block text-xs text-gray-400 mb-1";
@@ -34,12 +36,18 @@ function useStillOpen(): React.RefObject<boolean> {
 export function RenameDialogs() {
   const targets = useFileStore(s => s.renameTargets);
   const entries = useFileStore(s => s.entries);
+  const currentPath = useFileStore(s => s.currentPath);
   const setRenameTargets = useFileStore(s => s.setRenameTargets);
-  // Every name in the folder, dotfiles included: a hidden file still takes its name.
-  const folderNames = useMemo(() => entries.map(e => e.name), [entries]);
+  // Every name in the targets' folder, dotfiles included (a hidden file still takes its
+  // name); null once the page shows another folder.
+  const folderNames = useMemo(() => renameFolderNames(targets, currentPath, entries), [targets, currentPath, entries]);
   const close = () => setRenameTargets([]);
   const key = targets.map(t => t.path).join("\n");
 
+  // The page moved to another folder: the names to check against are gone, so the dialog goes.
+  useEffect(() => { if (targets.length > 0 && folderNames === null) setRenameTargets([]); }, [targets, folderNames, setRenameTargets]);
+
+  if (folderNames === null) return null;
   if (targets.length === 1) return <RenameDialog key={key} entry={targets[0]!} folderNames={folderNames} onClose={close} />;
   if (targets.length > 1) return <BatchRenameDialog key={key} entries={targets} folderNames={folderNames} onClose={close} />;
   return null;
@@ -143,7 +151,13 @@ export function BatchRenameDialog({ entries, folderNames, onClose }: { entries: 
   const [rules, setRules] = useState<BatchRenameRules>(NO_RULES);
   const stillOpen = useStillOpen();
   const [saving, setSaving] = useState(false);
-  const [serverError, setServerError] = useState<string | null>(null);
+  /** How the last save ended, when it did not rename everything. */
+  const [failure, setFailure] = useState<BatchRenameFailure | null>(null);
+  /**
+   * Some entries may have stayed renamed (or no answer came), so the entries and the preview
+   * no longer describe the folder: saving again is off until the entries are picked anew.
+   */
+  const locked = failure !== null && (failure.unknown || !failure.rolledBack);
   const formId = useId();
   const summaryId = useId();
 
@@ -151,24 +165,24 @@ export function BatchRenameDialog({ entries, folderNames, onClose }: { entries: 
   const unchanged = preview.rows.filter(r => r.status === "unchanged").length;
   const invalid = preview.rows.filter(r => r.status === "invalid").length;
 
-  const patch = (p: Partial<BatchRenameRules>) => { setRules(r => ({ ...r, ...p })); setServerError(null); };
+  const patch = (p: Partial<BatchRenameRules>) => { setRules(r => ({ ...r, ...p })); if (!locked) setFailure(null); };
   const patchNumbering = (p: Partial<BatchRenameRules["numbering"]>) => patch({ numbering: { ...rules.numbering, ...p } });
   /** A number field's value, or `fallback` while it is blank or half-typed ("-"). */
   const num = (value: string, fallback: number) => (value.trim() === "" || Number.isNaN(Number(value)) ? fallback : Number(value));
 
   const save = async () => {
-    if (!preview.canSave || saving) return;
+    if (!preview.canSave || saving || locked) return;
     setSaving(true);
-    setServerError(null);
+    setFailure(null);
     const renames = preview.rows.filter(r => r.status === "rename").map(r => ({ entry: r.source, newName: r.newName }));
     const failure = await renameEntries(renames);
     if (!stillOpen.current) {
       // Closed while it ran: the outcome still gets said, but nothing open now is touched.
-      useToastStore.getState().push(failure ?? `Renamed ${itemCount(renames.length)}`, failure ? "error" : "success");
+      useToastStore.getState().push(failure?.error ?? `Renamed ${itemCount(renames.length)}`, failure ? "error" : "success");
       return;
     }
     setSaving(false);
-    if (failure) { setServerError(failure); return; }
+    if (failure) { setFailure(failure); return; }
     useToastStore.getState().push(`Renamed ${itemCount(renames.length)}`, "success");
     onClose();
   };
@@ -182,14 +196,14 @@ export function BatchRenameDialog({ entries, folderNames, onClose }: { entries: 
       size="xl"
       height="fill"
       fullScreenOnPhone
-      notification={serverError && <p role="alert" className="text-sm text-red-400 break-words whitespace-pre-line">{serverError}</p>}
+      notification={failure && <FailureReport failure={failure} locked={locked} />}
       footer={
         <>
           <p id={summaryId} aria-live="polite" className="mr-auto self-center text-xs text-gray-400">
             {preview.renames} to rename{unchanged > 0 && ` · ${unchanged} unchanged`}{invalid > 0 && <span className="text-red-400"> · {invalid} with a problem</span>}
           </p>
           <button type="button" onClick={onClose} className={CANCEL}>Cancel</button>
-          <button type="submit" form={formId} disabled={!preview.canSave || saving} aria-describedby={summaryId} className={SAVE}>
+          <button type="submit" form={formId} disabled={!preview.canSave || saving || locked} aria-describedby={summaryId} className={SAVE}>
             {saving ? "Renaming…" : `Rename ${itemCount(preview.renames)}`}
           </button>
         </>
@@ -299,6 +313,47 @@ export function BatchRenameDialog({ entries, folderNames, onClose }: { entries: 
 
       <PreviewTable rows={preview.rows} />
     </Dialog>
+  );
+}
+
+/** How each status of the server's report reads. */
+const RESULT_TEXT: Record<BatchItemResult["status"], string> = {
+  renamed: "Renamed",
+  undone:  "Put back",
+  failed:  "Failed",
+  skipped: "Not reached",
+};
+
+/**
+ * What a batch that did not fully go through left behind: the server's report on each
+ * rename (which stayed renamed, which were put back, which failed and why), or that no
+ * answer came. Locked, it says to close and pick the entries again rather than resubmit.
+ */
+function FailureReport({ failure, locked }: { failure: BatchRenameFailure; locked: boolean }) {
+  const name = (path: string) => path.slice(path.lastIndexOf("/") + 1);
+  const report = failure.results.filter(r => r.status !== "skipped" || failure.results.length <= 12);
+  return (
+    <div role="alert" className="space-y-2 text-sm">
+      <p className="text-red-400 break-words whitespace-pre-line">{failure.error}</p>
+      {report.length > 0 && (
+        <ul aria-label="What happened to each entry" className="max-h-40 overflow-y-auto space-y-0.5 text-xs font-mono">
+          {report.map(r => (
+            <li key={r.from} className="flex flex-wrap gap-x-2">
+              <span className={r.status === "failed" || r.error ? "text-red-300" : r.status === "renamed" ? "text-amber-300" : "text-gray-400"}>
+                {RESULT_TEXT[r.status]}
+              </span>
+              <span className="text-gray-200 break-all">{name(r.from)} → {name(r.to)}</span>
+              {r.error && <span className="font-sans text-red-400/90">{r.error}</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+      {locked && (
+        <p className="text-xs text-gray-400">
+          The folder has been read again. Close this dialog and select the entries again before renaming more.
+        </p>
+      )}
+    </div>
   );
 }
 

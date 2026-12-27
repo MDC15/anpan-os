@@ -95,3 +95,17 @@ test("pasting what was cut empties the clipboard once it went through", async ()
   expect(posted.at(-1)).toEqual({ route: "/api/files/move", body: { sources: ["/src/b"], destination: "/dst" } });
   expect(useFileStore.getState().clipboard).toBeNull();
 });
+
+test("a copy into a folder holding one of the same name forgets what was kept inside it", async () => {
+  const { useFileStore, listingCache } = await load();
+  contents.set("/dst", [entry("/dst", "album", true)]);
+  contents.set("/dst/album", [entry("/dst/album", "old.flac")]);
+  contents.set("/src", [entry("/src", "album", true)]);
+  await useFileStore.getState().navigateTo("/dst/album");
+  await useFileStore.getState().navigateTo("/src");
+  expect(listingCache.get("/dst/album")).toBeDefined();
+  answer = [{ ok: true }];
+  // cp -r merges /src/album into the /dst/album already there.
+  expect(await useFileStore.getState().transfer("copy", ["/src/album"], "/dst")).toBe(true);
+  expect(listingCache.get("/dst/album")).toBeUndefined();
+});

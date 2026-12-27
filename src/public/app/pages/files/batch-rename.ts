@@ -74,9 +74,12 @@ export function padNumber(n: number, pad: number): string {
   return n < 0 ? `-${digits}` : digits;
 }
 
-/** "the quick-brown fox" as "The Quick-Brown Fox": the first letter of each word upper-cased. */
+/**
+ * "the quick-brown fox" as "The Quick-Brown Fox": the first letter of each word upper-cased.
+ * A combining mark (an accent typed as its own character) is part of the word it follows.
+ */
 export function titleCase(text: string): string {
-  return text.toLocaleLowerCase().replace(/(^|[^\p{L}\p{N}'’])(\p{L})/gu, (_, before: string, letter: string) => before + letter.toLocaleUpperCase());
+  return text.toLocaleLowerCase().replace(/(^|[^\p{L}\p{M}\p{N}'’])(\p{L})/gu, (_, before: string, letter: string) => before + letter.toLocaleUpperCase());
 }
 
 /** The find pattern as a RegExp, or the reason it is not one. */
@@ -215,3 +218,21 @@ export function renameProblem(entry: { name: string }, newName: string, folderNa
 export function initialSelection(name: string, isDir: boolean): [number, number] {
   return [0, splitName(name, isDir).stem.length];
 }
+
+/**
+ * The names a rename of `targets` is checked against: every entry of the folder on screen,
+ * dotfiles included, when that is the targets' folder. Null when the page shows another
+ * folder: its names say nothing about the targets' folder, and the dialog closes instead.
+ */
+export function renameFolderNames(
+  targets: readonly { path: string }[],
+  currentPath: string,
+  entries: readonly { name: string }[],
+): string[] | null {
+  const first = targets[0];
+  if (!first) return null;
+  const i = first.path.lastIndexOf("/");
+  const folder = i <= 0 ? "/" : first.path.slice(0, i);
+  return folder === currentPath ? entries.map(e => e.name) : null;
+}
+

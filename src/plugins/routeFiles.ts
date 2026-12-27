@@ -451,6 +451,11 @@ export function filesPlugin(jwtSecret: string) {
     // there, or an empty folder, and the Files dialog checks the name against a listing
     // that may be out of date.
     .post("/rename", async ({ body }) => {
+      // A NUL ends the path where the kernel reads it (renameat2 takes C strings), so
+      // "/data/a.txt\0x" would rename /data/a.txt: refused, as fs.rename refused it.
+      if (body.from.includes("\0") || body.to.includes("\0")) {
+        return Response.json({ error: "A path cannot contain a NUL character" }, { status: 400 });
+      }
       let from: string, to: string;
       try {
         from = guardEntry(body.from);
@@ -470,11 +475,13 @@ export function filesPlugin(jwtSecret: string) {
     /**
      * POST /api/files/rename-batch — rename several entries of one folder at once.
      *
-     * Checked whole first (see planRenameBatch): every path guarded as an entry, valid new
-     * names, one folder, no name twice, no swap (a→b with b→a: refused, not run through
-     * temporary names), no new name already taken unless its owner is renamed away too.
-     * Then one rename at a time, none replacing anything; if one fails, those done are put
-     * back. Answers each rename's result, in the order given.
+     * Checked in full before any rename (see planRenameBatch): every path guarded as an
+     * entry, valid new names, one folder, no name twice, no swap (a→b with b→a: refused, not
+     * run through temporary names), no new name already taken unless its owner is renamed
+     * away too. Then one rename at a time, none replacing anything. If one fails while they
+     * run, those done are renamed back where possible, and the answer reports what became of
+     * each, in the order given. A service stopped part-way is not resumed: the report is
+     * held in memory only.
      */
     .post("/rename-batch", async ({ body }) => {
       const plan = await planRenameBatch(body.renames, guardEntry);
@@ -487,7 +494,7 @@ export function filesPlugin(jwtSecret: string) {
       );
     }, {
       body: t.Object({ renames: t.Array(t.Object({ from: t.String(), to: t.String() })) }),
-      detail: { summary: "Rename several entries of one folder at once: all of them, or none" },
+      detail: { summary: "Rename several entries of one folder at once: checked in full first; on a failure, those done are renamed back where possible and each is reported" },
     })
 
     // GET /api/files/download?path=

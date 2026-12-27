@@ -12,8 +12,8 @@ import type { FileEntry } from "../src/public/app/pages/files/types";
 
 /** What the fake server lists in each folder right now. */
 const contents = new Map<string, FileEntry[]>();
-/** Folders whose next listing reads the folder at once but answers only when its gate opens. */
-const gates = new Map<string, Promise<void>>();
+/** Folders whose next listings (in turn) read the folder at once but answer only when their gate opens. */
+const gates = new Map<string, Promise<void>[]>();
 const listCount = new Map<string, number>();
 
 let nextJob: JobSummary | null = null;
@@ -48,8 +48,7 @@ async function answer(input: Request | string | URL, init?: RequestInit): Promis
     listCount.set(path, (listCount.get(path) ?? 0) + 1);
     if (!contents.has(path)) return Response.json({ error: "No such folder" }, { status: 404 });
     const snapshot = [...(contents.get(path) ?? [])];   // the folder as it is when read
-    const gate = gates.get(path);
-    gates.delete(path);
+    const gate = gates.get(path)?.shift();
     if (gate) await gate;
     return Response.json(snapshot);
   }
@@ -76,7 +75,7 @@ async function waitFor(cond: () => boolean, ms: number): Promise<boolean> {
 /** Hold the answer to the next listing of `path`; returns the function that lets it through. */
 function holdNext(path: string): () => void {
   let open = () => {};
-  gates.set(path, new Promise<void>(r => { open = r; }));
+  gates.set(path, [...(gates.get(path) ?? []), new Promise<void>(r => { open = r; })]);
   return () => open();
 }
 
@@ -155,3 +154,29 @@ test("a navigation that fails does not leave the folder on screen without a job'
   expect(useFileStore.getState().currentPath).toBe("/d");
   expect(await waitFor(() => names().includes("photos-job-3"), 1000)).toBe(true);
 });
+
+test("a listing read before a job ended, answering after it, is not kept in the cache", async () => {
+  const { useFileStore } = await stores();
+  const { listingCache } = await import("../src/public/app/pages/files/listing-cache");
+  contents.set("/e", [entry("/e", "old.txt")]);
+  await useFileStore.getState().navigateTo("/e");
+  const finish = await startExtract("job-4", "/e");
+
+  // The user refreshes /e: that listing reads the folder before the job's output is there.
+  const before = listCount.get("/e") ?? 0;
+  const releaseOld = holdNext("/e");
+  const refresh = useFileStore.getState().loadDirContent("/e");
+  expect(await waitFor(() => listCount.get("/e") === before + 1, 1000)).toBe(true);
+  // The job ends; its own refresh of /e is held too.
+  const releaseJobs = holdNext("/e");
+  finish();
+  expect(await waitFor(() => listCount.get("/e") === before + 2, 1000)).toBe(true);
+
+  // The old listing answers first: it is from before the job's output, and must not be kept.
+  releaseOld();
+  await refresh;
+  expect(listingCache.get("/e")?.entries.some(e => e.name === "old.txt") && !listingCache.get("/e")?.entries.some(e => e.name === "photos-job-4")).not.toBe(true);
+  releaseJobs();
+  expect(await waitFor(() => listingCache.get("/e")?.entries.some(e => e.name === "photos-job-4") === true, 1000)).toBe(true);
+});
+

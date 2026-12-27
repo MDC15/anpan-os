@@ -1,8 +1,9 @@
 import { create } from "zustand";
 import { api } from "../lib/api";
 import type { FileEntry, ViewMode, UploadItem, CtxMenu, SambaShare, ShareBackend, FileBrowserConfig } from "../pages/files/types";
-import { ListingGate, normalizePath, parentPath, rangeSelection } from "../pages/files/helpers";
+import { ListingGate, normalizePath, parentPath, rangeSelection, type ListingToken } from "../pages/files/helpers";
 import { joinName } from "../pages/files/batch-rename";
+import type { BatchItemResult } from "../../../lib/rename-batch";
 import { listingCache, nextReadMark, sortEntries } from "../pages/files/listing-cache";
 import { useToastStore } from "./toastStore";
 import { UploadControl, newUploadId, uploadInChunks } from "../lib/chunked-upload";
@@ -323,7 +324,11 @@ interface FileState {
    * (a configured start folder, which falls back to home when it cannot be opened) the
    * cached listing still shows at once, but the answer is that re-read's.
    */
-  loadDirContent:   (path: string, opts?: { navigation?: boolean; background?: boolean; revalidate?: boolean; validate?: boolean }) => Promise<ListingResult>;
+  loadDirContent:   (path: string, opts?: {
+    navigation?: boolean; background?: boolean; revalidate?: boolean; validate?: boolean;
+    /** For a revalidation: the navigation it belongs to, whose end makes its answer moot. */
+    token?: ListingToken;
+  }) => Promise<ListingResult>;
   navigateTo:       (path: string) => Promise<void>;
   /** Go to the Home folder: the configured start path when set, else the user's home (see `homeFolder`). */
   goHome:           () => Promise<void>;
@@ -339,10 +344,12 @@ interface FileState {
    */
   renameEntry:      (entry: FileEntry, newName: string) => Promise<string | null>;
   /**
-   * Rename several entries of the folder on screen at once: all of them or, if one fails,
-   * none (the server puts back the ones done). Resolves like `renameEntry`.
+   * Rename several entries of the folder on screen at once. The server checks them all before
+   * renaming any; if one fails while they run, it renames the done ones back where it can and
+   * reports each. Resolves to null once all are renamed, else to what happened (see
+   * BatchRenameFailure). The folder is read again either way.
    */
-  renameEntries:    (renames: { entry: FileEntry; newName: string }[]) => Promise<string | null>;
+  renameEntries:    (renames: { entry: FileEntry; newName: string }[]) => Promise<BatchRenameFailure | null>;
   confirmDelete:    () => Promise<void>;
   setDeleteTargets: (entries: FileEntry[]) => void;
   commitNewFolder:  () => Promise<void>;
@@ -440,6 +447,17 @@ interface FileState {
  */
 export type ListingResult = "shown" | "failed" | "superseded";
 
+/** How a batch rename that did not fully go through ended. */
+export interface BatchRenameFailure {
+  error: string;
+  /** The server's report on each rename, in the order sent; empty when it refused the batch before renaming any, or never answered. */
+  results: BatchItemResult[];
+  /** Nothing is left renamed: refused before it ran, or every rename done was put back. */
+  rolledBack: boolean;
+  /** No answer came (a lost connection): whether anything was renamed is not known. */
+  unknown: boolean;
+}
+
 // ─── Upload state outside the store: an XHR is not state to render ────────────
 
 /** The upload in progress, so Cancel can stop it. Outside the store: not state to render. */
@@ -522,8 +540,10 @@ function settleArchiveJobs(jobs: ReturnType<typeof useJobsStore.getState>["jobs"
     archiveJobDirs.delete(id);
     const files = useFileStore.getState();
     jobEndedIn.set(dir, nextReadMark());
+    // Forgotten first, on screen or not: a read that set off before the job's end may answer
+    // later, and must not put the folder as it was back in the cache.
+    listingCache.invalidate(dir);
     if (files.currentPath === dir) void files.loadDirContent(dir, { background: true });
-    else listingCache.invalidate(dir);
   }
   if (archiveJobDirs.size === 0) { unwatchArchiveJobs?.(); unwatchArchiveJobs = null; }
 }
@@ -688,8 +708,11 @@ export const useFileStore = create<FileState>((set, get) => ({
     const navigation = opts?.navigation === true;
     const revalidate = !navigation && opts?.revalidate === true;
     const background = !navigation && (opts?.background === true || revalidate);
-    /** Stale once another navigation starts: an answer to this one is then not acted on. */
-    const navToken = navigation ? listings.navigate() : null;
+    /**
+     * Stale once another navigation starts: an answer to this one (or to the revalidation of
+     * the navigation it belongs to) is then not acted on.
+     */
+    const navToken = navigation ? listings.navigate() : (revalidate ? opts?.token ?? null : null);
     if (navigation) {
       const cached = listingCache.get(trimmed);
       if (cached) {
@@ -698,7 +721,7 @@ export const useFileStore = create<FileState>((set, get) => ({
         wantedPath = null;
         showListing(trimmed, cached.entries, cached.readAt, false, true);
         set({ loadingDir: false });
-        const check = get().loadDirContent(trimmed, { revalidate: true });
+        const check = get().loadDirContent(trimmed, { revalidate: true, token: navToken ?? undefined });
         if (!opts?.validate) { void check; return "shown"; }
         // A validation answers the navigation it was part of: once another has started (even
         // back to this same folder), its failure must not send the user elsewhere.
@@ -730,10 +753,13 @@ export const useFileStore = create<FileState>((set, get) => ({
       // at once next time. A folder that cannot be read is no longer kept at all.
       const listed = error ? null : sortEntries(data as unknown as FileEntry[]);
       if (listed) listingCache.set(trimmed, listed, startedAt);
-      else listingCache.invalidate(trimmed);
-      if (!owns()) return "superseded";
+      // A newer listing that did read it stays: this failure is older news.
+      else listingCache.failed(trimmed, startedAt);
       // Another navigation started since, even back to this same folder: this one is over.
+      // Checked before owns(), which would settle the newer navigation's folder on its behalf
+      // and leave that one's own answer with nowhere to show.
       if (navToken && !listings.current(navToken)) return "superseded";
+      if (!owns()) return "superseded";
       if (!listed) {
         const reason = (error?.value as { error?: string } | undefined)?.error ?? `Cannot open "${trimmed}"`;
         // A folder shown from the cache that can no longer be read: say so, as opening it would.
@@ -752,6 +778,7 @@ export const useFileStore = create<FileState>((set, get) => ({
       if ((jobEndedIn.get(trimmed) ?? 0) > startedAt) void get().loadDirContent(trimmed, { background: true });
       return "shown";
     } catch (e) {
+      if (navToken && !listings.current(navToken)) return "superseded";
       if (!owns()) return "superseded";
       if (!background) { set({ navError: String(e) }); catchUpOnScreen(); }
       return "failed";
@@ -909,14 +936,30 @@ export const useFileStore = create<FileState>((set, get) => ({
   renameEntries: async (renames) => {
     if (renames.length === 0) return null;
     const folder = parentPath(renames[0]!.entry.path);
-    let failure: string | null = null;
+    let failure: BatchRenameFailure | null = null;
     try {
       const { error } = await api.api.files["rename-batch"].post({
         renames: renames.map(r => ({ from: r.entry.path, to: joinName(folder, r.newName) })),
       });
-      if (error) failure = answerError(error.value, "Could not rename the entries");
+      if (error) {
+        const body = error.value as { error?: unknown; results?: BatchItemResult[]; rolledBack?: boolean } | null;
+        if (typeof body?.error !== "string") {
+          // Not an answer of ours: the connection failed (Eden reports that as a bare 503) or
+          // a proxy answered. Nothing says what the server did.
+          failure = unknownOutcome();
+        } else {
+          const results = Array.isArray(body.results) ? body.results : [];
+          failure = {
+            error: body.error,
+            results,
+            // A refusal with no report renamed nothing.
+            rolledBack: results.length === 0 || body.rolledBack === true,
+            unknown: false,
+          };
+        }
+      }
     } catch {
-      failure = "Connection lost";
+      failure = unknownOutcome();
     }
     // Re-read even after a failure: a rename that could not be undone left the folder changed.
     await refreshAfterChange([folder], renames.filter(r => r.entry.isDir).map(r => r.entry.path));
@@ -1035,7 +1078,10 @@ export const useFileStore = create<FileState>((set, get) => ({
     /** Re-read what changed: the destination, and for a move the folders taken from (and those moved). */
     const refresh = () => {
       const moved = op === "move" ? paths : [];
-      return refreshAfterChange([destination, ...moved.map(parentPath)], moved);
+      // What lands in the destination keeps its name there, and may merge into a folder of
+      // that name already there (cp -r does): whatever was kept inside those is out of date.
+      const landed = paths.map(p => joinName(destination, p.slice(p.lastIndexOf("/") + 1)));
+      return refreshAfterChange([destination, ...moved.map(parentPath)], [...moved, ...landed]);
     };
 
     try {
@@ -1424,6 +1470,14 @@ function dropFromCutClipboard(paths: readonly string[]): void {
   if (left.length !== clipboard.paths.length) {
     useFileStore.setState({ clipboard: left.length ? { ...clipboard, paths: left } : null });
   }
+}
+
+/** A batch rename whose answer never came: what it did is not known. */
+function unknownOutcome(): BatchRenameFailure {
+  return {
+    error: "No answer came from the server: whether the entries were renamed is not known. The folder has been read again.",
+    results: [], rolledBack: false, unknown: true,
+  };
 }
 
 /** The `error` a refusal carries, or `fallback` when it has none of ours (a proxy's page, say). */

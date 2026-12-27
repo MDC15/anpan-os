@@ -16,7 +16,7 @@ export async function fetchListing(path: string): Promise<ListingAnswer> {
   try {
     const { data, error } = await api.api.files.list.get({ query: { path } });
     if (error) {
-      listingCache.invalidate(path);
+      listingCache.failed(path, readAt);
       return { error: (error.value as { error?: string } | null)?.error ?? `Cannot open "${path}"` };
     }
     const entries = sortEntries(data as unknown as FileEntry[]);

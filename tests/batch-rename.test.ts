@@ -1,6 +1,6 @@
 import { test, expect, describe } from "bun:test";
 import {
-  NO_RULES, applyRules, findPattern, initialSelection, padNumber, previewBatchRename, renameProblem, titleCase,
+  NO_RULES, applyRules, findPattern, initialSelection, padNumber, previewBatchRename, renameFolderNames, renameProblem, titleCase,
   type BatchRenameRules, type RenameSource,
 } from "../src/public/app/pages/files/batch-rename";
 
@@ -202,6 +202,23 @@ describe("helpers", () => {
 
   test("titleCase", () => {
     expect(titleCase("hello WORLD")).toBe("Hello World");
+    // A combining accent belongs to its word: "e" + U+0301 starts "élan", not two words.
+    expect(titleCase("e\u0301lan vital")).toBe("E\u0301lan Vital");
     expect(titleCase("élan vital_2go")).toBe("Élan Vital_2go");
   });
 });
+
+describe("the names a rename is checked against", () => {
+  const entries = [{ name: "a" }, { name: ".hidden" }];
+
+  test("every name of the folder on screen when it is the targets' folder", () => {
+    expect(renameFolderNames([{ path: "/d/a" }], "/d", entries)).toEqual(["a", ".hidden"]);
+    expect(renameFolderNames([{ path: "/top" }], "/", entries)).toEqual(["a", ".hidden"]);
+  });
+
+  test("none once the page shows another folder, or with nothing to rename", () => {
+    expect(renameFolderNames([{ path: "/d/a" }], "/elsewhere", entries)).toBeNull();
+    expect(renameFolderNames([], "/d", entries)).toBeNull();
+  });
+});
+

@@ -6,9 +6,11 @@
  * Each rename here refuses an existing destination instead: in one step where the kernel
  * can (renameat2 with RENAME_NOREPLACE), else with a check just before.
  *
- * A batch is checked whole before anything is renamed, runs one rename at a time, and puts
- * back the ones done if a later one fails, so it ends either all renamed or as it began
- * (short of a rename back failing too, which is reported by name).
+ * A batch is checked in full before anything is renamed, then runs one rename at a time. If
+ * one fails while they run, the ones done are renamed back where possible, and the report
+ * says what became of each: a rename back can fail too (its old name taken meanwhile, say),
+ * and is then reported as still renamed. The report lives in memory only, so a service
+ * stopped part-way through a batch does not resume or undo it after a restart.
  */
 import { lstat, readdir, rename } from "node:fs/promises";
 import { constants } from "node:os";
@@ -122,6 +124,8 @@ export async function planRenameBatch(raw: readonly RenamePair[], guard: (path: 
 
   const pairs: RenamePair[] = [];
   for (const r of raw) {
+    // A NUL would end the path where the kernel reads it, renaming another entry than named.
+    if (r.from.includes("\0") || r.to.includes("\0")) return { status: 400, error: "A path cannot contain a NUL character" };
     // The new name as sent, before resolving: "dir/.." would otherwise resolve to another folder.
     const name = r.to.slice(r.to.lastIndexOf("/") + 1);
     const problem = entryNameProblem(name);

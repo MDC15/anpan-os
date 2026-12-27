@@ -119,3 +119,41 @@ describe("forgetting a folder holds off reads from before", () => {
   });
 });
 
+
+describe("forgetting, finer points", () => {
+  test("forgetting a folder alone does not shorten what forgetting its tree covers", () => {
+    const now = clock(10);
+    const cache = new ListingCache(30, now);
+    const before = now();
+    cache.invalidateTree("/m");
+    const between = now();
+    cache.invalidate("/m");
+    // A read of something inside /m from before the tree was forgotten stays refused.
+    expect(cache.set("/m/a", [], before)).toBe(false);
+    expect(cache.set("/m/a", [], between)).toBe(true);
+    expect(cache.set("/m", [], between)).toBe(false);
+  });
+
+  test("a failed read does not drop a listing read after it", () => {
+    const now = clock(10);
+    const cache = new ListingCache(30, now);
+    const failedAt = now();
+    const newer = now();
+    cache.set("/a", list("fresh"), newer);
+    cache.failed("/a", failedAt);
+    expect(cache.get("/a")?.entries.map(e => e.name)).toEqual(["fresh"]);
+  });
+
+  test("a failed read drops an older listing, and holds off reads from before it", () => {
+    const now = clock(10);
+    const cache = new ListingCache(30, now);
+    const older = now();
+    cache.set("/a", list("old"), older);
+    const evenOlder = older;   // a read that set off with the one held
+    const failedAt = now();
+    cache.failed("/a", failedAt);
+    expect(cache.get("/a")).toBeUndefined();
+    expect(cache.set("/a", list("old"), evenOlder)).toBe(false);
+    expect(cache.set("/a", list("new"), now())).toBe(true);
+  });
+});

@@ -1,5 +1,6 @@
 import { test, expect, beforeAll, afterAll, beforeEach } from "bun:test";
 import type { FileEntry } from "../src/public/app/pages/files/types";
+import type { BatchItemResult } from "../src/lib/rename-batch";
 
 /**
  * Going back to a folder opened before shows its listing at once, from the listing cache,
@@ -9,6 +10,10 @@ import type { FileEntry } from "../src/public/app/pages/files/types";
 
 const contents = new Map<string, FileEntry[]>();
 const gates = new Map<string, Promise<void>>();
+/** Per folder, what each of its next listings does in turn: held until its gate opens, or (null) answered at once. */
+const queued = new Map<string, (Promise<void> | null)[]>();
+/** What the next POST /api/files/rename-batch answers: a status and a body, or "drop" for a lost connection. */
+let batchAnswer: { status: number; body: unknown } | "drop" = { status: 200, body: { ok: true, results: [] } };
 const listCount = new Map<string, number>();
 const realFetch = globalThis.fetch;
 let pending = 0;
@@ -26,13 +31,18 @@ beforeAll(() => {
         const path = url.searchParams.get("path") ?? "/";
         listCount.set(path, (listCount.get(path) ?? 0) + 1);
         const snapshot = contents.has(path) ? [...contents.get(path)!] : null;
-        const gate = gates.get(path);
-        gates.delete(path);
+        const inTurn = queued.get(path)?.shift();
+        const gate = inTurn !== undefined ? inTurn : gates.get(path);
+        if (inTurn === undefined) gates.delete(path);
         if (gate) await gate;
         if (!snapshot) return Response.json({ error: `No such folder: ${path}` }, { status: 404 });
         return Response.json(snapshot);
       }
       if (url.pathname === "/api/files/rename") return Response.json({ ok: true });
+      if (url.pathname === "/api/files/rename-batch") {
+        if (batchAnswer === "drop") throw new TypeError("Failed to fetch");
+        return Response.json(batchAnswer.body, { status: batchAnswer.status });
+      }
       return Response.json({ error: "offline" }, { status: 401 });
     } finally {
       pending--;
@@ -59,6 +69,22 @@ afterAll(async () => {
 async function waitFor(cond: () => boolean, ms: number): Promise<boolean> {
   for (const end = Date.now() + ms; Date.now() < end; await Bun.sleep(10)) if (cond()) return true;
   return cond();
+}
+
+/**
+ * The next listings of `path`, in turn: `true` holds one until its releaser is called, `false`
+ * answers at once. Returns the releasers of the held ones, in order.
+ */
+function holdInTurn(path: string, pattern: boolean[]): (() => void)[] {
+  const releasers: (() => void)[] = [];
+  queued.set(path, pattern.map(hold => {
+    if (!hold) return null;
+    let open = () => {};
+    const gate = new Promise<void>(r => { open = r; });
+    releasers.push(() => open());
+    return gate;
+  }));
+  return releasers;
 }
 
 function holdNext(path: string): () => void {
@@ -233,3 +259,66 @@ test("moving to another folder drops the Shift+click anchor", async () => {
   await useFileStore.getState().navigateTo("/n2");
   expect(useFileStore.getState().selectionAnchor).toBeNull();
 });
+
+test("two openings of one folder: a first answer arriving first does not strand the second", async () => {
+  const { useFileStore } = await store();
+  contents.set("/t1", [entry("/t1", "x")]);
+  contents.set("/twice", [entry("/twice", "y")]);
+  await useFileStore.getState().navigateTo("/t1");
+  const [releaseSecond] = holdInTurn("/twice", [false, true]);
+  const first = useFileStore.getState().loadDirContent("/twice", { navigation: true });
+  const second = useFileStore.getState().loadDirContent("/twice", { navigation: true });
+  expect(await first).toBe("superseded");
+  releaseSecond!();
+  expect(await second).toBe("shown");
+  expect(useFileStore.getState().currentPath).toBe("/twice");
+});
+
+test("a revalidation of an earlier visit failing late neither shows its error nor drops the newer listing", async () => {
+  const { useFileStore } = await store();
+  const { listingCache } = await import("../src/public/app/pages/files/listing-cache");
+  contents.set("/rv", [entry("/rv", "a")]);
+  contents.set("/rv2", []);
+  await useFileStore.getState().navigateTo("/rv");
+  await useFileStore.getState().navigateTo("/rv2");
+  // The first return to /rv reads it while it is gone; that answer is held.
+  contents.delete("/rv");
+  const [releaseOld] = holdInTurn("/rv", [true, false]);
+  await useFileStore.getState().loadDirContent("/rv", { navigation: true });
+  await useFileStore.getState().navigateTo("/rv2");
+  // Back again with the folder there: its revalidation succeeds at once.
+  contents.set("/rv", [entry("/rv", "a"), entry("/rv", "b")]);
+  await useFileStore.getState().loadDirContent("/rv", { navigation: true });
+  expect(await waitFor(() => useFileStore.getState().entries.length === 2, 1000)).toBe(true);
+  useFileStore.setState({ navError: "" });
+  releaseOld!();
+  await Bun.sleep(30);
+  expect(useFileStore.getState().navError).toBe("");
+  expect(listingCache.get("/rv")?.entries.map(e => e.name)).toEqual(["a", "b"]);
+});
+
+test("a batch rename that failed part-way hands back the server's report", async () => {
+  const { useFileStore } = await store();
+  contents.set("/br", [entry("/br", "a"), entry("/br", "b")]);
+  await useFileStore.getState().navigateTo("/br");
+  const results: BatchItemResult[] = [
+    { from: "/br/a", to: "/br/1", status: "renamed", error: "could not be renamed back: permission denied" },
+    { from: "/br/b", to: "/br/2", status: "failed", error: '"b" could not be renamed: it is in use' },
+  ];
+  batchAnswer = { status: 500, body: { error: "stopped", results, rolledBack: false } };
+  const outcome = await useFileStore.getState().renameEntries([
+    { entry: entry("/br", "a"), newName: "1" }, { entry: entry("/br", "b"), newName: "2" },
+  ]);
+  expect(outcome).toEqual({ error: "stopped", results, rolledBack: false, unknown: false });
+
+  batchAnswer = { status: 409, body: { error: '"x" already exists' } };
+  expect(await useFileStore.getState().renameEntries([{ entry: entry("/br", "a"), newName: "x" }]))
+    .toEqual({ error: '"x" already exists', results: [], rolledBack: true, unknown: false });
+
+  batchAnswer = "drop";
+  const lost = await useFileStore.getState().renameEntries([{ entry: entry("/br", "a"), newName: "y" }]);
+  expect(lost?.unknown).toBe(true);
+  batchAnswer = { status: 200, body: { ok: true, results: [] } };
+  expect(await useFileStore.getState().renameEntries([{ entry: entry("/br", "a"), newName: "z" }])).toBeNull();
+});
+

@@ -54,11 +54,13 @@ const MAX_BOUNDARIES = 200;
 export class ListingCache {
   private readonly listings = new Map<string, CachedListing>();
   /**
-   * When each folder (or, with `tree`, each folder and everything inside it) was last
-   * forgotten, on the read clock. A read that set off before then may have seen the folder
-   * as it was before the change, and is not kept. Oldest first, at most MAX_BOUNDARIES.
+   * When each folder alone ("=" before its path), or each folder and everything inside it
+   * ("*" before its path), was last forgotten, on the read clock. Kept apart, so forgetting a
+   * folder alone never shortens what forgetting its tree covers. A read that set off before
+   * then may have seen the folder as it was before the change, and is not kept. Oldest first,
+   * at most MAX_BOUNDARIES.
    */
-  private readonly forgotten = new Map<string, { at: number; tree: boolean }>();
+  private readonly forgotten = new Map<string, number>();
   /** When everything was last forgotten. */
   private clearedAt = 0;
 
@@ -68,10 +70,12 @@ export class ListingCache {
    */
   constructor(private readonly max = LISTING_CACHE_SIZE, private readonly now: () => number = nextReadMark) {}
 
-  /** Remember that `key` (with `tree`, and all inside it) was forgotten now. */
-  private forget(key: string, tree: boolean): void {
-    this.forgotten.delete(key);
-    this.forgotten.set(key, { at: this.now(), tree });
+  /** Remember that `key` (with `tree`, and all inside it) was forgotten at `at` (now, by default). */
+  private forget(key: string, tree: boolean, at = this.now()): void {
+    const slot = `${tree ? "*" : "="}${key}`;
+    const before = this.forgotten.get(slot) ?? 0;
+    this.forgotten.delete(slot);
+    this.forgotten.set(slot, Math.max(before, at));
     while (this.forgotten.size > MAX_BOUNDARIES) {
       const oldest = this.forgotten.keys().next().value;
       if (oldest === undefined) break;
@@ -84,8 +88,10 @@ export class ListingCache {
   /** Whether a read of `key` that set off at `readAt` began before the folder was last forgotten. */
   private stale(key: string, readAt: number): boolean {
     if (readAt <= this.clearedAt) return true;
-    for (const [path, { at, tree }] of this.forgotten) {
+    for (const [slot, at] of this.forgotten) {
       if (readAt > at) continue;
+      const tree = slot[0] === "*";
+      const path = slot.slice(1);
       if (path === key || (tree && (path === "/" || key.startsWith(`${path}/`)))) return true;
     }
     return false;
@@ -131,6 +137,19 @@ export class ListingCache {
     const key = normalizePath(path);
     this.listings.delete(key);
     this.forget(key, false);
+  }
+
+  /**
+   * A read of `path` that set off at `readAt` could not list it. What is held is forgotten
+   * unless it was read later (a newer read succeeded: the failure is older news), and so are
+   * reads that set off before the failed one.
+   */
+  failed(path: string, readAt: number): void {
+    const key = normalizePath(path);
+    const held = this.listings.get(key);
+    if (held && held.readAt > readAt) return;
+    this.listings.delete(key);
+    this.forget(key, false, readAt);
   }
 
   /** Forget `path` and every folder inside it: it was moved, renamed or deleted. */
