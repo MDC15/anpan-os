@@ -16,6 +16,17 @@ const CANCEL = "px-4 py-2 rounded-lg text-sm text-gray-400 hover:text-white tran
 const SAVE = "px-4 py-2 rounded-lg text-sm font-semibold bg-amber-500 hover:bg-amber-400 text-black transition-colors disabled:opacity-40 disabled:cursor-not-allowed min-h-11 sm:min-h-0";
 
 /**
+ * Whether the dialog that called it is still open: false once it has closed. A save that
+ * answers after its dialog was cancelled (and perhaps another opened) must not close or
+ * change what is open now.
+ */
+function useStillOpen(): React.RefObject<boolean> {
+  const open = useRef(true);
+  useEffect(() => { open.current = true; return () => { open.current = false; }; }, []);
+  return open;
+}
+
+/**
  * The rename dialogs, for whatever `renameTargets` in the store holds: one entry opens
  * {@link RenameDialog}, several {@link BatchRenameDialog}. Each opening mounts afresh, so
  * nothing typed for one carries over to the next.
@@ -45,6 +56,7 @@ export function RenameDialog({ entry, folderNames, onClose }: { entry: FileEntry
   const [saving, setSaving] = useState(false);
   const [serverError, setServerError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const stillOpen = useStillOpen();
   const formId = useId();
   const problemId = useId();
 
@@ -64,6 +76,11 @@ export function RenameDialog({ entry, folderNames, onClose }: { entry: FileEntry
     setSaving(true);
     setServerError(null);
     const failure = await renameEntry(entry, name);
+    if (!stillOpen.current) {
+      // Closed while it ran: a refusal is still said, but nothing open now is touched.
+      if (failure) useToastStore.getState().push(failure, "error");
+      return;
+    }
     setSaving(false);
     if (failure) setServerError(failure);
     else onClose();
@@ -124,6 +141,7 @@ const DEFER_FROM = 40;
 export function BatchRenameDialog({ entries, folderNames, onClose }: { entries: FileEntry[]; folderNames: readonly string[]; onClose: () => void }) {
   const renameEntries = useFileStore(s => s.renameEntries);
   const [rules, setRules] = useState<BatchRenameRules>(NO_RULES);
+  const stillOpen = useStillOpen();
   const [saving, setSaving] = useState(false);
   const [serverError, setServerError] = useState<string | null>(null);
   const formId = useId();
@@ -144,6 +162,11 @@ export function BatchRenameDialog({ entries, folderNames, onClose }: { entries: 
     setServerError(null);
     const renames = preview.rows.filter(r => r.status === "rename").map(r => ({ entry: r.source, newName: r.newName }));
     const failure = await renameEntries(renames);
+    if (!stillOpen.current) {
+      // Closed while it ran: the outcome still gets said, but nothing open now is touched.
+      useToastStore.getState().push(failure ?? `Renamed ${itemCount(renames.length)}`, failure ? "error" : "success");
+      return;
+    }
     setSaving(false);
     if (failure) { setServerError(failure); return; }
     useToastStore.getState().push(`Renamed ${itemCount(renames.length)}`, "success");

@@ -174,6 +174,16 @@ export function CtxSubmenu({ label, icon, children }: { label: string; icon?: Re
     if (refocus) triggerRef.current?.focus({ preventScroll: true });
   };
   const hoverable = (e: React.PointerEvent) => e.pointerType === "mouse";
+  /**
+   * Close it once the pointer or the focus has been away long enough. Should the focus be in
+   * it by then (the pointer left an item it had focused), it goes back to the item that
+   * opened it: removed with the submenu, it would fall to the page, out of the menu's keys.
+   * Focus elsewhere in the menu (another item) is left where it is.
+   */
+  const closeLater = () => later(() => {
+    if (menuRef.current?.contains(document.activeElement)) triggerRef.current?.focus({ preventScroll: true });
+    setOpen(false);
+  }, HOVER_CLOSE_MS);
 
   return (
     <>
@@ -189,7 +199,7 @@ export function CtxSubmenu({ label, icon, children }: { label: string; icon?: Re
         onClick={() => { clearTimeout(timer.current); setOpen(o => !o); }}
         onPointerEnter={(e) => { if (hoverable(e)) later(() => setOpen(true), HOVER_OPEN_MS); }}
         onPointerMove={(e) => { if (hoverable(e) && document.activeElement !== e.currentTarget) e.currentTarget.focus({ preventScroll: true }); }}
-        onPointerLeave={(e) => { if (hoverable(e)) later(() => setOpen(false), HOVER_CLOSE_MS); }}
+        onPointerLeave={(e) => { if (hoverable(e)) closeLater(); }}
         onKeyDown={(e) => {
           if (e.key === "ArrowRight" || e.key === "Enter" || e.key === " ") {
             e.preventDefault();
@@ -199,7 +209,7 @@ export function CtxSubmenu({ label, icon, children }: { label: string; icon?: Re
           }
         }}
         // Its focus moving to another item of the parent menu closes it.
-        onBlur={(e) => { if (!(e.relatedTarget instanceof Node && menuRef.current?.contains(e.relatedTarget))) later(() => setOpen(false), HOVER_CLOSE_MS); }}
+        onBlur={(e) => { if (!(e.relatedTarget instanceof Node && menuRef.current?.contains(e.relatedTarget))) closeLater(); }}
         className={`w-full text-left px-3 py-1.5 pointer-coarse:min-h-11 text-sm text-gray-200 hover:bg-gray-700 focus:bg-gray-700 outline-none transition-colors flex items-center gap-2.5 ${open ? "bg-gray-700" : ""}`}
       >
         {icon && <span aria-hidden="true" className="shrink-0 text-gray-400">{icon}</span>}
@@ -213,11 +223,11 @@ export function CtxSubmenu({ label, icon, children }: { label: string; icon?: Re
           role="menu"
           aria-label={label}
           onPointerEnter={(e) => { if (hoverable(e)) clearTimeout(timer.current); }}
-          onPointerLeave={(e) => { if (hoverable(e)) later(() => setOpen(false), HOVER_CLOSE_MS); }}
+          onPointerLeave={(e) => { if (hoverable(e)) closeLater(); }}
           onBlur={(e) => {
             const next = e.relatedTarget;
             if (next instanceof Node && (menuRef.current?.contains(next) || next === triggerRef.current)) return;
-            later(() => setOpen(false), HOVER_CLOSE_MS);
+            closeLater();
           }}
           onKeyDown={(e) => {
             // Handled here, so the parent menu neither moves nor closes with these.
