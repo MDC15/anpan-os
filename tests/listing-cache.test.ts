@@ -5,9 +5,15 @@ import type { FileEntry } from "../src/public/app/pages/files/types";
 const entry = (name: string, isDir = false) => ({ name, path: `/d/${name}`, isDir }) as FileEntry;
 const list = (...names: string[]) => names.map(n => entry(n));
 
+/** A clock of the test's own, starting above every read mark the tests below use. */
+function clock(start = 100) {
+  let t = start;
+  return () => ++t;
+}
+
 describe("ListingCache", () => {
   test("holds listings by normalised path", () => {
-    const cache = new ListingCache(3);
+    const cache = new ListingCache(3, clock());
     cache.set("/data/", list("a"), 1);
     expect(cache.get("/data")?.entries.map(e => e.name)).toEqual(["a"]);
     expect(cache.get("//data//")?.readAt).toBe(1);
@@ -15,7 +21,7 @@ describe("ListingCache", () => {
   });
 
   test("drops the least recently used folder when full; reading one makes it recent", () => {
-    const cache = new ListingCache(3);
+    const cache = new ListingCache(3, clock());
     cache.set("/a", [], 1);
     cache.set("/b", [], 2);
     cache.set("/c", [], 3);
@@ -25,7 +31,7 @@ describe("ListingCache", () => {
   });
 
   test("a listing read earlier never replaces one read later", () => {
-    const cache = new ListingCache();
+    const cache = new ListingCache(undefined, clock(0));
     expect(cache.set("/a", list("new"), 5)).toBe(true);
     expect(cache.set("/a", list("old"), 4)).toBe(false);
     expect(cache.get("/a")?.entries.map(e => e.name)).toEqual(["new"]);
@@ -34,7 +40,7 @@ describe("ListingCache", () => {
   });
 
   test("invalidate forgets one folder; invalidateTree the folder and all inside it", () => {
-    const cache = new ListingCache();
+    const cache = new ListingCache(undefined, clock(0));
     for (const p of ["/m", "/m/a", "/m/a/b", "/m-backup", "/x"]) cache.set(p, [], 1);
     cache.invalidate("/x");
     expect(cache.paths()).toEqual(["/m", "/m/a", "/m/a/b", "/m-backup"]);
@@ -44,7 +50,7 @@ describe("ListingCache", () => {
   });
 
   test("invalidateTree of / forgets everything; clear too", () => {
-    const cache = new ListingCache();
+    const cache = new ListingCache(undefined, clock(0));
     cache.set("/", [], 1);
     cache.set("/a", [], 1);
     cache.invalidateTree("/");
@@ -70,3 +76,46 @@ describe("listing order", () => {
     expect(compareEntries(entry("a"), entry("z", true))).toBeGreaterThan(0);
   });
 });
+
+describe("forgetting a folder holds off reads from before", () => {
+  test("a read that set off before invalidate is not kept; one after is", () => {
+    const now = clock(10);
+    const cache = new ListingCache(30, now);
+    const readAt = now();          // a read of /a sets off ...
+    cache.invalidate("/a");        // ... a move changes /a meanwhile ...
+    expect(cache.set("/a", list("moved-away"), readAt)).toBe(false);   // ... its answer is old
+    expect(cache.get("/a")).toBeUndefined();
+    expect(cache.set("/a", list("fresh"), now())).toBe(true);
+  });
+
+  test("invalidateTree holds off reads of the folder and of everything inside it", () => {
+    const now = clock(10);
+    const cache = new ListingCache(30, now);
+    const readAt = now();
+    cache.invalidateTree("/m");
+    expect(cache.set("/m", [], readAt)).toBe(false);
+    expect(cache.set("/m/a/b", [], readAt)).toBe(false);
+    // Segment-wise: /m-backup is not inside /m.
+    expect(cache.set("/m-backup", [], readAt)).toBe(true);
+    expect(cache.set("/m/a", [], now())).toBe(true);
+  });
+
+  test("clear holds off every read from before it", () => {
+    const now = clock(10);
+    const cache = new ListingCache(30, now);
+    const readAt = now();
+    cache.clear();
+    expect(cache.set("/x", [], readAt)).toBe(false);
+    expect(cache.set("/x", [], now())).toBe(true);
+  });
+
+  test("however many folders are forgotten, an old read stays held off", () => {
+    const now = clock(10);
+    const cache = new ListingCache(30, now);
+    const readAt = now();
+    cache.invalidate("/target");
+    for (let i = 0; i < 500; i++) cache.invalidate(`/other/${i}`);
+    expect(cache.set("/target", [], readAt)).toBe(false);
+  });
+});
+
