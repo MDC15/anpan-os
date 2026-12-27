@@ -14,6 +14,52 @@ export function selectionWithContextEntry(selected: Set<string>, path: string): 
   return new Set([path]);
 }
 
+/** What a click on an entry in the listing does. */
+export type ClickIntent = "open" | "select" | "toggle" | "range" | "range-add";
+
+/**
+ * What a click on an entry means, by its modifier keys and what made it:
+ *
+ * - Ctrl/Cmd+Shift adds the range from the anchor to the selection, Shift selects only that
+ *   range, Ctrl/Cmd toggles the entry: as in Explorer and Finder.
+ * - A plain mouse or pen click selects only the entry (a double-click opens it).
+ * - A plain tap on a touch screen opens it: a double tap is no gesture there, and the row's
+ *   checkbox is how touch selects. `pointerType` is "touch" for a tap; where the browser does
+ *   not say (an older Safari, or ""), a coarse primary pointer counts as touch.
+ */
+export function clickIntent(
+  click: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean; pointerType?: string },
+  coarsePointer: boolean,
+): ClickIntent {
+  const mod = click.ctrlKey || click.metaKey;
+  if (click.shiftKey) return mod ? "range-add" : "range";
+  if (mod) return "toggle";
+  const touch = click.pointerType === "touch" || (!click.pointerType && coarsePointer);
+  return touch ? "open" : "select";
+}
+
+/**
+ * The selection after a Shift+click on `clicked`: every entry from the anchor to it, in the
+ * order shown (after the filter and the dotfile toggle), added to `selected` with `add`
+ * (Ctrl+Shift), else in its place. An anchor not shown (none yet, or filtered out) starts the
+ * range at `clicked` itself.
+ */
+export function rangeSelection(
+  shown: readonly { path: string }[],
+  anchor: string | null,
+  clicked: string,
+  selected: ReadonlySet<string>,
+  add: boolean,
+): Set<string> {
+  const to = shown.findIndex(e => e.path === clicked);
+  if (to < 0) return new Set(selected);
+  const found = anchor === null ? -1 : shown.findIndex(e => e.path === anchor);
+  const from = found < 0 ? to : found;
+  const [lo, hi] = from <= to ? [from, to] : [to, from];
+  const range = shown.slice(lo, hi + 1).map(e => e.path);
+  return add ? new Set([...selected, ...range]) : new Set(range);
+}
+
 /**
  * What a context menu opened on `clicked` acts on with its multi-entry actions: the checked
  * entries in listing order, which include `clicked` once selectionWithContextEntry has run

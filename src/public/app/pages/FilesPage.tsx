@@ -14,7 +14,7 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Dialog }        from "../components/Dialog";
 import { SidePanel, useSidePanel } from "../components/SidePanel";
 import type { FileEntry } from "./files/types";
-import { contextTargets, copyPathText, formatSize, isExtractable, itemCount, parentPath, selectionWithContextEntry, summarizeNames, transferProblem, type CopyPathKind } from "./files/helpers";
+import { clickIntent, contextTargets, copyPathText, formatSize, isExtractable, itemCount, parentPath, selectionWithContextEntry, summarizeNames, transferProblem, type CopyPathKind } from "./files/helpers";
 import { AddressBar }    from "./files/AddressBar";
 import { isWithinRoot }  from "./files/breadcrumbs";
 import { JobView }       from "../components/JobView";
@@ -184,14 +184,30 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
 
   // ── Row helpers ───────────────────────────────────────────────────────────
 
-  function handleRowClick(e: React.MouseEvent, entry: FileEntry) {
-    if (e.ctrlKey || e.metaKey) {
-      toggleSelect(entry.path);
-      return;
-    }
-    useFileStore.setState({ selectedPaths: new Set() });
+  /** Open an entry: a folder is entered, a file previewed. */
+  function openEntry(entry: FileEntry) {
+    useFileStore.getState().clearSelection();
     if (entry.isDir) void navigateTo(entry.path);
     else void openFile(entry);
+  }
+
+  /**
+   * A click on an entry, as in Explorer and Finder (see clickIntent): a plain click selects
+   * it alone, Ctrl/Cmd toggles it, Shift selects the range from the anchor (Ctrl+Shift adds
+   * it); a double-click or Enter opens it. A tap on a touch screen opens it, as a double tap
+   * is no gesture there; the row's checkbox selects.
+   */
+  function handleRowClick(e: React.MouseEvent, entry: FileEntry) {
+    const pointerType = (e.nativeEvent as PointerEvent).pointerType;
+    const coarse = window.matchMedia("(pointer: coarse)").matches;
+    const store = useFileStore.getState();
+    switch (clickIntent({ ctrlKey: e.ctrlKey, metaKey: e.metaKey, shiftKey: e.shiftKey, pointerType }, coarse)) {
+      case "open":      openEntry(entry); break;
+      case "select":    store.selectOnly(entry.path); break;
+      case "toggle":    store.toggleSelect(entry.path); break;
+      case "range":     store.selectRange(entry.path, false); break;
+      case "range-add": store.selectRange(entry.path, true); break;
+    }
   }
 
   /**
@@ -268,7 +284,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
   const sharedRowProps = {
     entries: shownEntries, creatingFolder, newFolderName, selectedPaths,
     sharedPaths: allSharedPaths, clipboard,
-    onRowClick: handleRowClick, onRowCtx: handleRowCtx,
+    onRowClick: handleRowClick, onRowOpen: openEntry, onRowCtx: handleRowCtx,
     onFolderNameChange: setNewFolderName, onFolderCommit: commitNewFolder,
     onFolderCancel: () => setCreatingFolder(false),
     onToggleSelect: toggleSelect, onToggleSelectAll: toggleSelectAll,
@@ -473,6 +489,11 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
           // through the gap. The header's own padding keeps the same space before scrolling.
           className={`wp-surface flex-1 min-w-0 px-3 sm:px-5 pb-4 overflow-auto ${viewMode === "list" && !loadingDir ? "" : "pt-4"}`}
           onContextMenu={(e) => { e.preventDefault(); setCtxMenu({ x: e.clientX, y: e.clientY, entry: null }); }}
+          // A click on the listing's empty space (not an entry, nor a control) clears the selection.
+          onClick={(e) => {
+            if (!(e.target instanceof Element) || e.target.closest("[data-entry], input, button, label")) return;
+            useFileStore.getState().clearSelection();
+          }}
         >
           {loadingDir ? (
             <p className="text-gray-500 text-sm">Loading…</p>

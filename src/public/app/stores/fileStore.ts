@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { api } from "../lib/api";
 import type { FileEntry, ViewMode, UploadItem, CtxMenu, SambaShare, ShareBackend, FileBrowserConfig } from "../pages/files/types";
-import { ListingGate, normalizePath, parentPath } from "../pages/files/helpers";
+import { ListingGate, normalizePath, parentPath, rangeSelection } from "../pages/files/helpers";
 import { joinName } from "../pages/files/batch-rename";
 import { listingCache, nextReadMark, sortEntries } from "../pages/files/listing-cache";
 import { useToastStore } from "./toastStore";
@@ -224,6 +224,11 @@ interface FileState {
   /** Name filter applied to the current directory's listing. */
   filterQuery:   string;
   selectedPaths: Set<string>;
+  /**
+   * Where a Shift+click range starts: the entry last clicked to select or toggle. Reset on
+   * moving to another folder, and when the selection is cleared.
+   */
+  selectionAnchor: string | null;
 
   // ── Context menu ──────────────────────────────────────────────────────────
   ctxMenu: CtxMenu | null;
@@ -384,7 +389,15 @@ interface FileState {
   reloadSmbd:       () => Promise<boolean>;
 
   // Selection
+  /** Check `path` and toggle it, making it the anchor. */
   toggleSelect:    (path: string) => void;
+  /** Check only `path` (a plain click), making it the anchor. */
+  selectOnly:      (path: string) => void;
+  /**
+   * Shift+click on `path`: check the entries shown from the anchor to it, added to what is
+   * checked with `add` (Ctrl+Shift+click). The anchor stays, as in Explorer.
+   */
+  selectRange:     (path: string, add: boolean) => void;
   toggleSelectAll: () => void;
   /** Uncheck everything. Not toggleSelectAll, which checks all when only some are checked. */
   clearSelection:  () => void;
@@ -555,6 +568,7 @@ export const useFileStore = create<FileState>((set, get) => ({
   showHidden:    readShowHidden(),
   filterQuery:   "",
   selectedPaths: new Set<string>(),
+  selectionAnchor: null,
 
   ctxMenu: null,
 
@@ -1258,11 +1272,22 @@ export const useFileStore = create<FileState>((set, get) => ({
     set((s) => {
       const next = new Set(s.selectedPaths);
       next.has(path) ? next.delete(path) : next.add(path);
-      return { selectedPaths: next };
+      return { selectedPaths: next, selectionAnchor: path };
     });
   },
 
-  clearSelection: () => set({ selectedPaths: new Set<string>() }),
+  selectOnly: (path) => set({ selectedPaths: new Set([path]), selectionAnchor: path }),
+
+  selectRange: (path, add) => {
+    set((s) => ({
+      selectedPaths: rangeSelection(visibleEntries(s.entries, s.showHidden, s.filterQuery), s.selectionAnchor, path, s.selectedPaths, add),
+      // A range with no anchor shown starts at the entry clicked, which becomes the anchor.
+      selectionAnchor: s.selectionAnchor !== null && visibleEntries(s.entries, s.showHidden, s.filterQuery).some(e => e.path === s.selectionAnchor)
+        ? s.selectionAnchor : path,
+    }));
+  },
+
+  clearSelection: () => set({ selectedPaths: new Set<string>(), selectionAnchor: null }),
 
   toggleSelectAll: () => {
     set((s) => {
@@ -1354,7 +1379,7 @@ function showListing(path: string, entries: FileEntry[], readAt: number, backgro
   useFileStore.setState({
     entries, currentPath: path,
     selectedPaths,
-    ...(samePath ? {} : { filterQuery: "" }),
+    ...(samePath ? {} : { filterQuery: "", selectionAnchor: null }),
     // A folder the user moved to: an error left from an earlier move is no longer about where
     // they are. A refresh leaves it (the user may not have read it yet); a re-read of a cached
     // folder that fails afterwards sets its own.

@@ -197,3 +197,14 @@ test("Home to a configured start folder that is cached but gone falls back to th
   expect(useFileStore.getState().navError).toBe("");
   useFileStore.setState({ fileBrowserConfig: { startPath: "", persistLastPath: false, lastPath: "", bookmarks: [] } });
 });
+
+test("moving to another folder drops the Shift+click anchor", async () => {
+  const { useFileStore } = await store();
+  contents.set("/n1", [entry("/n1", "a")]);
+  contents.set("/n2", [entry("/n2", "b")]);
+  await useFileStore.getState().navigateTo("/n1");
+  useFileStore.getState().selectOnly("/n1/a");
+  expect(useFileStore.getState().selectionAnchor).toBe("/n1/a");
+  await useFileStore.getState().navigateTo("/n2");
+  expect(useFileStore.getState().selectionAnchor).toBeNull();
+});

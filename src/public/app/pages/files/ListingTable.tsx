@@ -11,7 +11,10 @@ export interface RowProps {
   selectedPaths:     Set<string>;
   sharedPaths?:      Set<string>;
   clipboard?:        { op: "copy" | "cut"; paths: string[] } | null;
+  /** A click on an entry: select, toggle, extend, or (a tap on a touch screen) open. */
   onRowClick:        (e: React.MouseEvent, entry: FileEntry) => void;
+  /** Open an entry: a double-click, or Enter on its row. */
+  onRowOpen:         (entry: FileEntry) => void;
   onRowCtx:          (e: React.MouseEvent, entry: FileEntry) => void;
   onFolderNameChange: (v: string) => void;
   onFolderCommit:    () => void;
@@ -32,7 +35,7 @@ export const DEFER_ROWS_FROM = 60;
 const DEFERRED_ROW = "[content-visibility:auto] [contain-intrinsic-size:auto_none_auto_37px]";
 
 /** The columns: checkbox, name, type, size, modified; type and modified only from `sm` up. */
-const COLUMNS = "grid grid-cols-[2rem_minmax(0,1fr)_5rem] sm:grid-cols-[2rem_minmax(0,1fr)_4rem_5rem_5rem] items-center";
+const COLUMNS = "grid grid-cols-[2rem_minmax(0,1fr)_5rem] sm:grid-cols-[2rem_minmax(0,1fr)_4rem_5rem_5rem] pointer-coarse:grid-cols-[2.75rem_minmax(0,1fr)_5rem] sm:pointer-coarse:grid-cols-[2.75rem_minmax(0,1fr)_4rem_5rem_5rem] items-center";
 
 /**
  * The folder as a list. A grid of rows with table roles rather than a <table>: table rows
@@ -41,7 +44,7 @@ const COLUMNS = "grid grid-cols-[2rem_minmax(0,1fr)_5rem] sm:grid-cols-[2rem_min
  */
 export function ListingTable(props: RowProps) {
   const { entries, creatingFolder, newFolderName, selectedPaths, sharedPaths,
-          clipboard, onRowClick, onRowCtx,
+          clipboard, onRowClick, onRowOpen, onRowCtx,
           onFolderNameChange, onFolderCommit, onFolderCancel,
           onToggleSelect, onToggleSelectAll } = props;
 
@@ -91,21 +94,27 @@ export function ListingTable(props: RowProps) {
             <div key={entry.path}
               role="row"
               aria-selected={isSelected}
+              data-entry
               onClick={(e) => onRowClick(e, entry)}
+              onDoubleClick={() => onRowOpen(entry)}
+              // Enter on the row (from its checkbox, the one part of it the keyboard reaches) opens it.
+              onKeyDown={(e) => { if (e.key === "Enter" && !e.altKey && !e.ctrlKey && !e.metaKey) { e.preventDefault(); onRowOpen(entry); } }}
               onContextMenu={(e) => onRowCtx(e, entry)}
               className={`${COLUMNS} group border-t border-gray-900 transition-colors cursor-pointer select-none ${
                 isSelected ? "bg-blue-950 hover:bg-blue-900" : "hover:bg-gray-900"
               } ${isCut ? "opacity-40" : ""} ${i >= DEFER_ROWS_FROM ? DEFERRED_ROW : ""}`}
             >
-              <span role="cell" className="py-2 pr-3 flex" onClick={(e) => e.stopPropagation()}>
+              {/* The whole cell toggles the checkbox: on a touch screen, where a tap on the row
+                  opens it, this is how an entry is selected, and the checkbox alone is small. */}
+              <label role="cell" className="self-stretch py-2 pr-3 flex items-center cursor-pointer" onClick={(e) => e.stopPropagation()}>
                 <input type="checkbox" checked={isSelected}
                   onChange={() => onToggleSelect(entry.path)}
                   aria-label={`Select ${entry.name}`}
-                  className={`w-3.5 h-3.5 rounded accent-blue-500 cursor-pointer transition-opacity ${
+                  className={`w-3.5 h-3.5 pointer-coarse:w-5 pointer-coarse:h-5 rounded accent-blue-500 cursor-pointer transition-opacity ${
                     anySelected ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 no-hover:opacity-100 focus-visible:opacity-100"
                   }`}
                 />
-              </span>
+              </label>
               <span role="cell" className="py-2 pr-4 min-w-0">
                 <span className="flex items-center gap-2 min-w-0">
                   <FileIcon entry={entry} shared={sharedPaths?.has(entry.path)} />
