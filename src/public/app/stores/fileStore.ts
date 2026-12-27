@@ -354,6 +354,12 @@ interface FileState {
   pasteClipboard:        (destination: string) => Promise<void>;
   calculateFolderSize:   (path: string) => Promise<void>;
   setOpProgress:   (v: FileState["opProgress"]) => void;
+  /**
+   * Say that `folders` changed elsewhere (a folder made in a dialog, say): what is kept of them
+   * is forgotten, and the one on screen is read again. `moved` are folders moved or deleted,
+   * whose insides are forgotten too.
+   */
+  refreshFolders:  (folders: string[], moved?: string[]) => Promise<void>;
   convertFlac:       (path: string, overwrite?: boolean) => Promise<void>;
   convertFlacFolder: (path: string) => Promise<void>;
 
@@ -1041,6 +1047,8 @@ export const useFileStore = create<FileState>((set, get) => ({
 
   /** Directly set (or clear) the copy/move progress dialog state. */
   setOpProgress: (v) => set({ opProgress: v }),
+
+  refreshFolders: (folders, moved) => refreshAfterChange(folders, moved),
 
   /** Convert every FLAC in a folder, streaming per-file progress into the shared dialog. */
   convertFlacFolder: async (path) => {

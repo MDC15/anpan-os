@@ -1,0 +1,60 @@
+import { test, expect, describe, beforeAll, afterAll } from "bun:test";
+import { transferProblem } from "../src/public/app/pages/files/helpers";
+import type { FileEntry } from "../src/public/app/pages/files/types";
+
+describe("where a copy or a move may go", () => {
+  test("anywhere else is fine", () => {
+    expect(transferProblem("move", ["/d/a", "/d/b"], "/e")).toBeNull();
+    expect(transferProblem("copy", ["/d/a"], "/d/other")).toBeNull();
+    // Segment-wise: /d/ab is not inside /d/a.
+    expect(transferProblem("move", ["/d/a"], "/d/ab")).toBeNull();
+  });
+
+  test("not the folder they are in", () => {
+    expect(transferProblem("move", ["/d/a"], "/d")).toBe("It is already in this folder");
+    expect(transferProblem("copy", ["/d/a", "/d/b"], "/d/")).toBe("They are already in this folder");
+  });
+
+  test("not a folder being moved or copied, nor anything inside it", () => {
+    expect(transferProblem("move", ["/d/a"], "/d/a")).toBe("A folder cannot be moved into itself");
+    expect(transferProblem("move", ["/d/x", "/d/a"], "/d/a/deep/er")).toBe("A folder cannot be moved into itself");
+    expect(transferProblem("copy", ["/d/a"], "/d/a/sub")).toBe("A folder cannot be copied into itself");
+  });
+});
+
+/** fetchListing keeps what it reads in the listing cache the Files page shares. */
+describe("fetchListing", () => {
+  const realFetch = globalThis.fetch;
+  const contents = new Map<string, FileEntry[]>();
+  const entry = (dir: string, name: string, isDir = false) => ({ name, path: `${dir}/${name}`, isDir }) as FileEntry;
+
+  beforeAll(() => {
+    globalThis.fetch = (async (input: Request | string | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const path = new URL(req.url).searchParams.get("path") ?? "/";
+      const found = contents.get(path);
+      return found ? Response.json(found) : Response.json({ error: "Access denied" }, { status: 403 });
+    }) as unknown as typeof fetch;
+  });
+  afterAll(async () => {
+    globalThis.fetch = realFetch;
+    (await import("../src/public/app/pages/files/listing-cache")).listingCache.clear();
+  });
+
+  test("a listing comes back sorted and is kept", async () => {
+    const { fetchListing } = await import("../src/public/app/pages/files/useFolderBrowser");
+    const { listingCache } = await import("../src/public/app/pages/files/listing-cache");
+    contents.set("/fb", [entry("/fb", "b.txt"), entry("/fb", "z", true), entry("/fb", "a.txt")]);
+    const answer = await fetchListing("/fb");
+    expect("entries" in answer && answer.entries.map(e => e.name)).toEqual(["z", "a.txt", "b.txt"]);
+    expect(listingCache.get("/fb")?.entries.map(e => e.name)).toEqual(["z", "a.txt", "b.txt"]);
+  });
+
+  test("a folder that cannot be read answers why, and is no longer kept", async () => {
+    const { fetchListing } = await import("../src/public/app/pages/files/useFolderBrowser");
+    const { listingCache } = await import("../src/public/app/pages/files/listing-cache");
+    contents.delete("/fb");
+    expect(await fetchListing("/fb")).toEqual({ error: "Access denied" });
+    expect(listingCache.get("/fb")).toBeUndefined();
+  });
+});

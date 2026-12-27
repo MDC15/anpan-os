@@ -306,6 +306,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
           root={filesRoot}
           onNavigate={openFromAddressBar}
           navError={navError}
+          readNavError={() => useFileStore.getState().navError}
           shortcutBlocked={!!ctxMenu || showBookmarkPopover}
         />
 

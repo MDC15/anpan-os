@@ -116,6 +116,23 @@ export function parentPath(p: string): string {
   return idx <= 0 ? "/" : clean.slice(0, idx);
 }
 
+/**
+ * Why `dest` cannot take a copy or a move of `sources`, or null when it can: not a folder
+ * being copied or moved, nor one inside it (it would copy into itself, without end), and not
+ * the folder they are already in (a move would do nothing, and a copy would meet itself).
+ */
+export function transferProblem(op: "copy" | "move", sources: readonly string[], dest: string): string | null {
+  const target = normalizePath(dest);
+  for (const source of sources.map(normalizePath)) {
+    const inside = source === "/" ? target.startsWith("/") : target === source || target.startsWith(`${source}/`);
+    if (inside) return `A folder cannot be ${op === "copy" ? "copied" : "moved"} into itself`;
+  }
+  if (sources.some(source => parentPath(source) === target)) {
+    return sources.length === 1 ? "It is already in this folder" : "They are already in this folder";
+  }
+  return null;
+}
+
 export function emojiForEntry(entry: FileEntry): string {
   if (entry.isDir) return "📁";
   if (IMAGE_EXTS.has(entry.ext))   return "🖼️";
