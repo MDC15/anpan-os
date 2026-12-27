@@ -1,0 +1,229 @@
+import { test, expect, describe, beforeAll, beforeEach, afterAll, spyOn } from "bun:test";
+import { mkdtempSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createApp } from "../src/app";
+import { config } from "../src/config";
+import { renameFs } from "../src/lib/rename-batch";
+import { TEST_JWT, loginAs } from "./helpers";
+
+/**
+ * The rename routes. A single rename never replaces what is at its destination; a batch is
+ * checked whole before anything is renamed, and when one rename fails part-way, those done
+ * are put back. Each test works in a fresh folder of its own.
+ */
+
+const app = createApp(TEST_JWT);
+let cookie: string;
+let root: string;
+let dir: string;
+let n = 0;
+
+function post(route: string, body: unknown) {
+  return app.handle(new Request(`http://localhost/api/files/${route}`, {
+    method:  "POST",
+    body:    JSON.stringify(body),
+    headers: { cookie, "content-type": "application/json" },
+  }));
+}
+
+/** POST a batch of renames given as names in `dir`. */
+function batch(pairs: [string, string][]) {
+  return post("rename-batch", { renames: pairs.map(([from, to]) => ({ from: join(dir, from), to: join(dir, to) })) });
+}
+
+/** What is in `dir`, sorted, with each file's contents: so a test sees which file went where. */
+async function state(): Promise<string[]> {
+  const names = readdirSync(dir).sort();
+  return Promise.all(names.map(async name => {
+    const file = Bun.file(join(dir, name));
+    return (await file.exists()) ? `${name}=${await file.text()}` : `${name}/`;
+  }));
+}
+
+/** Fill `dir` with files whose contents are their names, and the folders given with a "/". */
+async function fill(...names: string[]) {
+  for (const name of names) {
+    if (name.endsWith("/")) mkdirSync(join(dir, name.slice(0, -1)));
+    else await Bun.write(join(dir, name), name);
+  }
+}
+
+beforeAll(async () => {
+  cookie = await loginAs();
+  root = mkdtempSync(join(tmpdir(), "anpan-rename-"));
+});
+beforeEach(() => {
+  dir = join(root, `t${n++}`);
+  mkdirSync(dir);
+});
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+describe("POST /rename", () => {
+  test("renames to a free name", async () => {
+    await fill("a.txt");
+    const res = await post("rename", { from: join(dir, "a.txt"), to: join(dir, "b.txt") });
+    expect(res.status).toBe(200);
+    expect(await state()).toEqual(["b.txt=a.txt"]);
+  });
+
+  test("refuses a name already taken, by a file or an empty folder, and changes nothing", async () => {
+    await fill("a.txt", "b.txt", "empty/");
+    const onFile = await post("rename", { from: join(dir, "a.txt"), to: join(dir, "b.txt") });
+    expect(onFile.status).toBe(409);
+    expect(((await onFile.json()) as { error: string }).error).toContain("already exists");
+    expect((await post("rename", { from: join(dir, "a.txt"), to: join(dir, "empty") })).status).toBe(409);
+    expect(await state()).toEqual(["a.txt=a.txt", "b.txt=b.txt", "empty/"]);
+  });
+
+  test("a missing source is a 404", async () => {
+    expect((await post("rename", { from: join(dir, "gone"), to: join(dir, "x") })).status).toBe(404);
+  });
+});
+
+describe("POST /rename-batch", () => {
+  test("renames every entry and answers each result in the order given", async () => {
+    await fill("a.txt", "b.txt", "folder/");
+    const res = await batch([["a.txt", "1.txt"], ["b.txt", "2.txt"], ["folder", "renamed"]]);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { ok: boolean; results: { from: string; status: string }[] };
+    expect(body.ok).toBe(true);
+    expect(body.results.map(r => [r.from.slice(dir.length + 1), r.status])).toEqual([
+      ["a.txt", "renamed"], ["b.txt", "renamed"], ["folder", "renamed"],
+    ]);
+    expect(await state()).toEqual(["1.txt=a.txt", "2.txt=b.txt", "renamed/"]);
+  });
+
+  test("a chain runs in the order that frees each name first (a→b, b→c)", async () => {
+    await fill("a", "b");
+    expect((await batch([["a", "b"], ["b", "c"]])).status).toBe(200);
+    expect(await state()).toEqual(["b=a", "c=b"]);
+  });
+
+  test("a swap is refused with a clear message, and nothing is renamed", async () => {
+    await fill("a", "b", "c");
+    const res = await batch([["a", "b"], ["b", "c"], ["c", "a"]]);
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toContain("would swap names");
+    expect(await state()).toEqual(["a=a", "b=b", "c=c"]);
+  });
+
+  test("a name taken by an entry not being renamed is refused before anything is renamed", async () => {
+    await fill("a", "b", "taken");
+    const res = await batch([["a", "x"], ["b", "taken"]]);
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toBe('"taken" already exists');
+    expect(await state()).toEqual(["a=a", "b=b", "taken=taken"]);
+  });
+
+  test("two entries given one new name are refused", async () => {
+    await fill("a", "b");
+    const res = await batch([["a", "same"], ["b", "same"]]);
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toContain('Two entries would be named "same"');
+  });
+
+  test("invalid names are refused: empty, . and .., a NUL, one too long", async () => {
+    await fill("a");
+    for (const bad of [`${dir}/`, `${dir}/.`, `${dir}/..`, `${dir}/x\0y`, `${dir}/${"x".repeat(256)}`]) {
+      const res = await post("rename-batch", { renames: [{ from: join(dir, "a"), to: bad }] });
+      expect(res.status).toBe(400);
+    }
+    expect(await state()).toEqual(["a=a"]);
+  });
+
+  test("every entry must stay in one folder", async () => {
+    await fill("a", "sub/");
+    expect((await batch([["a", "sub/a"]])).status).toBe(400);
+    const elsewhere = await post("rename-batch", { renames: [{ from: join(dir, "a"), to: join(root, "a") }] });
+    expect(elsewhere.status).toBe(400);
+    expect(await state()).toEqual(["a=a", "sub/"]);
+  });
+
+  test("an unchanged name, a source listed twice, and an empty batch are refused", async () => {
+    await fill("a");
+    expect((await batch([["a", "a"]])).status).toBe(400);
+    expect((await batch([["a", "x"], ["a", "y"]])).status).toBe(400);
+    expect((await post("rename-batch", { renames: [] })).status).toBe(400);
+  });
+
+  test("a missing source is a 404, and the rest are not renamed", async () => {
+    await fill("a");
+    expect((await batch([["a", "x"], ["gone", "y"]])).status).toBe(404);
+    expect(await state()).toEqual(["a=a"]);
+  });
+
+  test("an entry outside the files root is refused", async () => {
+    await fill("a");
+    const spy = spyOn(config, "filesRoot", "get").mockReturnValue(join(dir, "sub"));
+    try {
+      expect((await batch([["a", "x"]])).status).toBe(403);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await state()).toEqual(["a=a"]);
+  });
+
+  test("a rename failing part-way puts back the ones done, and says which failed", async () => {
+    await fill("a", "b", "c");
+    const real = renameFs.renameNoReplace.bind(renameFs);
+    let calls = 0;
+    const spy = spyOn(renameFs, "renameNoReplace").mockImplementation(async (from, to) => {
+      if (++calls === 3) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      return real(from, to);
+    });
+    try {
+      const res = await batch([["a", "1"], ["b", "2"], ["c", "3"]]);
+      expect(res.status).toBe(409);
+      const body = (await res.json()) as { error: string; rolledBack: boolean; results: { status: string }[] };
+      expect(body.rolledBack).toBe(true);
+      expect(body.error).toBe('"c" could not be renamed: it is in use. Nothing was renamed.');
+      expect(body.results.map(r => r.status)).toEqual(["undone", "undone", "failed"]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await state()).toEqual(["a=a", "b=b", "c=c"]);
+  });
+
+  test("a name taken between the check and the rename stops the batch, and it is undone", async () => {
+    await fill("a", "b");
+    const real = renameFs.renameNoReplace.bind(renameFs);
+    let calls = 0;
+    const spy = spyOn(renameFs, "renameNoReplace").mockImplementation(async (from, to) => {
+      // Someone else creates "2" just before the second rename.
+      if (++calls === 2) await Bun.write(join(dir, "2"), "intruder");
+      return real(from, to);
+    });
+    try {
+      const res = await batch([["a", "1"], ["b", "2"]]);
+      expect(res.status).toBe(409);
+      expect(((await res.json()) as { error: string }).error).toStartWith('"2" already exists.');
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await state()).toEqual(["2=intruder", "a=a", "b=b"]);
+  });
+
+  test("a rename back that fails too is reported, with a 500 and the entry still renamed", async () => {
+    await fill("a", "b");
+    const real = renameFs.renameNoReplace.bind(renameFs);
+    let calls = 0;
+    const spy = spyOn(renameFs, "renameNoReplace").mockImplementation(async (from, to) => {
+      calls++;
+      if (calls === 2 || calls === 3) throw Object.assign(new Error("denied"), { code: "EACCES" });
+      return real(from, to);
+    });
+    try {
+      const res = await batch([["a", "1"], ["b", "2"]]);
+      expect(res.status).toBe(500);
+      const body = (await res.json()) as { error: string; rolledBack: boolean; results: { status: string; error?: string }[] };
+      expect(body.rolledBack).toBe(false);
+      expect(body.error).toContain("could not be undone");
+      expect(body.results[0]).toMatchObject({ status: "renamed", error: "could not be renamed back: permission denied" });
+      expect(body.results[1]).toMatchObject({ status: "failed" });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await state()).toEqual(["1=a", "b=b"]);
+  });
+});

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { ChevronRight, ChevronsLeft, Pencil, X } from "lucide-react";
 import { AnchoredMenu } from "../../components/AnchoredMenu";
 import { useFileStore } from "../../stores/fileStore";
+import { isTextEntry, overlayOpen } from "../../lib/keyboard";
 import { firstVisibleCrumb, pathCrumbs, submittedPath, type Crumb } from "./breadcrumbs";
 
 interface AddressBarProps {
@@ -15,13 +16,6 @@ interface AddressBarProps {
   navError: string;
   /** Something else owns the keyboard (a menu or popover is open): Ctrl+L is left alone. */
   shortcutBlocked: boolean;
-}
-
-/** Whether typing into `target` is in progress, so a shortcut there belongs to the field. */
-function isTextEntry(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  if (target.isContentEditable || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return true;
-  return target instanceof HTMLInputElement && !["button", "checkbox", "radio", "submit", "reset", "file", "range", "color"].includes(target.type);
 }
 
 const SEPARATOR = <ChevronRight size={14} aria-hidden="true" className="shrink-0 text-gray-600" />;
@@ -133,7 +127,7 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
       if (!e.ctrlKey || e.altKey || e.shiftKey || e.metaKey || e.key.toLowerCase() !== "l") return;
       if (e.defaultPrevented || blockedRef.current) return;
       if (e.target !== inputRef.current && isTextEntry(e.target)) return;
-      if (document.querySelector('[role="dialog"], dialog[open], [role="menu"]')) return;
+      if (overlayOpen()) return;
       e.preventDefault();
       startEditing();
     };

@@ -1,7 +1,8 @@
 import { create } from "zustand";
 import { api } from "../lib/api";
 import type { FileEntry, ViewMode, UploadItem, CtxMenu, SambaShare, ShareBackend, FileBrowserConfig } from "../pages/files/types";
-import { ListingGate, normalizePath } from "../pages/files/helpers";
+import { ListingGate, normalizePath, parentPath } from "../pages/files/helpers";
+import { joinName } from "../pages/files/batch-rename";
 import { useToastStore } from "./toastStore";
 import { UploadControl, newUploadId, uploadInChunks } from "../lib/chunked-upload";
 import { readStartAnswer, useJobsStore } from "./jobsStore";
@@ -202,8 +203,11 @@ interface FileState {
   saveMsg:      string;
 
   // ── Rename ────────────────────────────────────────────────────────────────
-  renamingPath: string | null;
-  renameValue:  string;
+  /**
+   * What the rename dialog is open for, in listing order: one entry opens the rename dialog,
+   * several the batch rename dialog; empty when neither is open.
+   */
+  renameTargets: FileEntry[];
 
   // ── Delete ────────────────────────────────────────────────────────────────
   deleteTargets: FileEntry[];
@@ -317,7 +321,16 @@ interface FileState {
   // File ops
   openFile:         (entry: FileEntry) => Promise<void>;
   saveFile:         () => Promise<void>;
-  commitRename:     (entry: FileEntry) => Promise<void>;
+  /**
+   * Rename `entry` to `newName` in its folder, then re-read the folder. Resolves to why the
+   * server refused (the dialog shows it and stays open), or null once renamed.
+   */
+  renameEntry:      (entry: FileEntry, newName: string) => Promise<string | null>;
+  /**
+   * Rename several entries of the folder on screen at once: all of them or, if one fails,
+   * none (the server puts back the ones done). Resolves like `renameEntry`.
+   */
+  renameEntries:    (renames: { entry: FileEntry; newName: string }[]) => Promise<string | null>;
   confirmDelete:    () => Promise<void>;
   setDeleteTargets: (entries: FileEntry[]) => void;
   commitNewFolder:  () => Promise<void>;
@@ -372,8 +385,7 @@ interface FileState {
   setDrawerEntry:       (e: FileEntry | null) => void;
   setFileContent:       (v: string) => void;
   setSaveMsg:           (v: string) => void;
-  setRenamingPath:      (v: string | null) => void;
-  setRenameValue:       (v: string) => void;
+  setRenameTargets:     (entries: FileEntry[]) => void;
   setDeleteTarget:      (e: FileEntry | null) => void; // kept for legacy single-item callers
   setCreatingFolder:    (v: boolean) => void;
   setNewFolderName:     (v: string) => void;
@@ -514,8 +526,7 @@ export const useFileStore = create<FileState>((set, get) => ({
   saving:       false,
   saveMsg:      "",
 
-  renamingPath: null,
-  renameValue:  "",
+  renameTargets: [],
 
   deleteTargets: [],
 
@@ -841,15 +852,35 @@ export const useFileStore = create<FileState>((set, get) => ({
     }
   },
 
-  commitRename: async (entry) => {
-    const { renameValue, currentPath, loadDirContent } = get();
-    if (!renameValue.trim() || renameValue === entry.name) { set({ renamingPath: null }); return; }
-    const to = (currentPath.endsWith("/") ? currentPath : currentPath + "/") + renameValue.trim();
+  renameEntry: async (entry, newName) => {
+    // The folder the entry is in, from its own path: the page may have moved on meanwhile.
+    const folder = parentPath(entry.path);
+    let failure: string | null = null;
     try {
-      const { error } = await api.api.files.rename.post({ from: entry.path, to });
-      if (!error) await loadDirContent(currentPath);
-    } catch { /* ignore */ }
-    set({ renamingPath: null });
+      const { error } = await api.api.files.rename.post({ from: entry.path, to: joinName(folder, newName) });
+      if (error) failure = answerError(error.value, `Could not rename "${entry.name}"`);
+    } catch {
+      failure = "Connection lost";
+    }
+    if (failure === null) await refreshAfterChange([folder], entry.isDir ? [entry.path] : []);
+    return failure;
+  },
+
+  renameEntries: async (renames) => {
+    if (renames.length === 0) return null;
+    const folder = parentPath(renames[0]!.entry.path);
+    let failure: string | null = null;
+    try {
+      const { error } = await api.api.files["rename-batch"].post({
+        renames: renames.map(r => ({ from: r.entry.path, to: joinName(folder, r.newName) })),
+      });
+      if (error) failure = answerError(error.value, "Could not rename the entries");
+    } catch {
+      failure = "Connection lost";
+    }
+    // Re-read even after a failure: a rename that could not be undone left the folder changed.
+    await refreshAfterChange([folder], renames.filter(r => r.entry.isDir).map(r => r.entry.path));
+    return failure;
   },
 
   confirmDelete: async () => {
@@ -1258,8 +1289,7 @@ export const useFileStore = create<FileState>((set, get) => ({
   setDrawerEntry:       (drawerEntry)  => set({ drawerEntry }),
   setFileContent:       (fileContent)  => set({ fileContent }),
   setSaveMsg:           (saveMsg)      => set({ saveMsg }),
-  setRenamingPath:      (renamingPath) => set({ renamingPath }),
-  setRenameValue:       (renameValue)  => set({ renameValue }),
+  setRenameTargets:     (renameTargets) => set({ renameTargets }),
   setDeleteTarget:      (e) => set({ deleteTargets: e ? [e] : [] }),
   setDeleteTargets:     (deleteTargets) => set({ deleteTargets }),
   setCreatingFolder:    (creatingFolder) => set({ creatingFolder }),
@@ -1294,6 +1324,22 @@ async function openFolder(path: string): Promise<ListingResult> {
   });
   updateLastPath(trimmed);
   return outcome;
+}
+
+/** The `error` a refusal carries, or `fallback` when it has none of ours (a proxy's page, say). */
+function answerError(value: unknown, fallback: string): string {
+  return (value as { error?: string } | null)?.error ?? fallback;
+}
+
+/**
+ * After a change made here (a rename, say): re-read the folders it touched that are on screen.
+ * `movedFolders` are folders that moved or went: listings of anything inside them are out of
+ * date wherever they are held.
+ */
+async function refreshAfterChange(folders: string[], movedFolders: string[] = []): Promise<void> {
+  void movedFolders;
+  const { currentPath, loadDirContent } = useFileStore.getState();
+  if (folders.some(f => normalizePath(f) === currentPath)) await loadDirContent(currentPath);
 }
 
 /** Ask the browser to confirm before a reload or close drops saves not yet answered. */

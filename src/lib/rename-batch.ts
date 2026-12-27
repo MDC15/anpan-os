@@ -1,0 +1,215 @@
+/**
+ * Renaming entries for the file manager, one or a batch, without replacing anything.
+ *
+ * Plain rename() replaces a file at the destination (and an empty folder), so a name the
+ * dialog checked a moment earlier could still be overwritten by one put there in between.
+ * Each rename here refuses an existing destination instead: in one step where the kernel
+ * can (renameat2 with RENAME_NOREPLACE), else with a check just before.
+ *
+ * A batch is checked whole before anything is renamed, runs one rename at a time, and puts
+ * back the ones done if a later one fails, so it ends either all renamed or as it began
+ * (short of a rename back failing too, which is reported by name).
+ */
+import { lstat, rename } from "node:fs/promises";
+import { constants } from "node:os";
+import { basename, dirname } from "node:path";
+import { entryNameProblem, renameOrder, type RenamePair } from "./entry-names";
+import { renameNoReplace as kernelRenameNoReplace } from "./rename-noreplace";
+
+/** Most renames one batch may hold: a bound on the work one request can ask for. */
+export const MAX_BATCH_RENAMES = 10_000;
+
+/**
+ * renameNoReplace's failures carry the raw errno number; given its name as `code` here, they
+ * read like any other filesystem error (ENOENT and so on) to the callers.
+ */
+function withErrnoCode(err: unknown): unknown {
+  const errno = (err as { errno?: number } | null)?.errno;
+  if (typeof errno !== "number" || (err as { code?: string }).code) return err;
+  const code = Object.entries(constants.errno).find(([, n]) => n === errno)?.[0];
+  return code ? Object.assign(err as object, { code }) : err;
+}
+
+/** Whether two lstat answers are the same entry. */
+function sameEntry(a: { dev: number; ino: number }, b: { dev: number; ino: number }): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+/**
+ * Whether `to` names the entry at `from` itself under another case, on a filesystem that
+ * ignores case (APFS, exFAT): "photo.JPG" to "photo.jpg". The destination then "exists",
+ * and is the entry being renamed. A hard link has the same inode under another name too,
+ * so the names must also match apart from case.
+ */
+async function isCaseOnlyRename(from: string, to: string): Promise<boolean> {
+  if (from === to || from.toLowerCase() !== to.toLowerCase()) return false;
+  const [a, b] = await Promise.all([lstat(from).catch(() => null), lstat(to).catch(() => null)]);
+  return a !== null && b !== null && sameEntry(a, b);
+}
+
+/**
+ * The filesystem steps a rename takes, an object so tests can stand in for them (a rename
+ * that fails half-way through a batch, say).
+ */
+export const renameFs = {
+  /**
+   * Rename `from` to `to` unless something is at `to`: "exists" leaves both untouched.
+   * Other failures throw.
+   */
+  async renameNoReplace(from: string, to: string): Promise<"renamed" | "exists"> {
+    let atomic: ReturnType<typeof kernelRenameNoReplace>;
+    try {
+      atomic = kernelRenameNoReplace(from, to);
+    } catch (err) {
+      throw withErrnoCode(err);
+    }
+    if (atomic === "renamed") return atomic;
+    if (atomic === "exists") {
+      if (!(await isCaseOnlyRename(from, to))) return "exists";
+      await rename(from, to);
+      return "renamed";
+    }
+    // No RENAME_NOREPLACE here (macOS, some network mounts): checked just before instead,
+    // which leaves a moment in which a new entry at `to` would be replaced.
+    if (await lstat(to).then(() => true, () => false)) {
+      if (!(await isCaseOnlyRename(from, to))) return "exists";
+    }
+    await rename(from, to);
+    return "renamed";
+  },
+};
+
+/** Why a rename failed, in words for the user. */
+function failureText(err: unknown): string {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  if (code === "ENOENT") return "it no longer exists";
+  if (code === "EACCES" || code === "EPERM") return "permission denied";
+  if (code === "EBUSY") return "it is in use";
+  if (code === "EXDEV") return "it is on another device";
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** A batch refused before anything was renamed: the HTTP status and why. */
+export interface BatchRefusal { status: 400 | 403 | 404 | 409; error: string }
+
+/** A batch checked and ready to run: its renames as guarded paths, and the order to run them. */
+export interface BatchPlan { pairs: RenamePair[]; order: number[] }
+
+/**
+ * Check a batch before anything is renamed. Every source is guarded as an entry (a link is
+ * renamed, not followed), every new name must be a valid one, all of them in one folder and
+ * staying in it, no source or new name twice, no ring of renames (a→b with b→a), every
+ * source still there, and no new name taken by an entry that is not itself renamed away.
+ *
+ * @param guard - Resolves a path acted on as an entry and throws when it is outside the root.
+ */
+export async function planRenameBatch(raw: readonly RenamePair[], guard: (path: string) => string): Promise<BatchPlan | BatchRefusal> {
+  if (raw.length === 0) return { status: 400, error: "Nothing to rename" };
+  if (raw.length > MAX_BATCH_RENAMES) return { status: 400, error: `At most ${MAX_BATCH_RENAMES} entries can be renamed at once` };
+
+  const pairs: RenamePair[] = [];
+  for (const r of raw) {
+    // The new name as sent, before resolving: "dir/.." would otherwise resolve to another folder.
+    const name = r.to.slice(r.to.lastIndexOf("/") + 1);
+    const problem = entryNameProblem(name);
+    if (problem) return { status: 400, error: `"${name}": ${problem}` };
+    try {
+      pairs.push({ from: guard(r.from), to: guard(r.to) });
+    } catch {
+      return { status: 403, error: "Access denied" };
+    }
+  }
+
+  const folder = dirname(pairs[0]!.from);
+  if (pairs.some(p => dirname(p.from) !== folder || dirname(p.to) !== folder)) {
+    return { status: 400, error: "Every entry must be in the same folder, and stay in it" };
+  }
+  const sources = new Set<string>();
+  const targets = new Set<string>();
+  for (const p of pairs) {
+    if (p.from === p.to) return { status: 400, error: `"${basename(p.from)}" keeps its name` };
+    if (sources.has(p.from)) return { status: 400, error: `"${basename(p.from)}" is listed twice` };
+    if (targets.has(p.to)) return { status: 400, error: `Two entries would be named "${basename(p.to)}"` };
+    sources.add(p.from);
+    targets.add(p.to);
+  }
+
+  const planned = renameOrder(pairs);
+  if ("cycle" in planned) {
+    const names = planned.cycle.map(p => `"${basename(p)}"`).join(", ");
+    return { status: 409, error: `${names} would swap names. Rename one of them to another name first.` };
+  }
+
+  for (const p of pairs) {
+    if (!(await lstat(p.from).then(() => true, () => false))) {
+      return { status: 404, error: `"${basename(p.from)}" no longer exists` };
+    }
+  }
+  for (const p of pairs) {
+    if (sources.has(p.to)) continue;   // freed by its own rename, which the order runs first
+    if (await lstat(p.to).then(() => true, () => false) && !(await isCaseOnlyRename(p.from, p.to))) {
+      return { status: 409, error: `"${basename(p.to)}" already exists` };
+    }
+  }
+  return { pairs, order: planned.order };
+}
+
+/** What became of one rename of a batch. */
+export interface BatchItemResult {
+  from: string;
+  to:   string;
+  /**
+   * "renamed"; "failed" (the one that stopped the batch); "undone" (renamed, then put back
+   * when a later one failed); "skipped" (not reached).
+   */
+  status: "renamed" | "failed" | "undone" | "skipped";
+  /** Why it failed, or why it could not be put back (its status then stays "renamed"). */
+  error?: string;
+}
+
+/** How a batch ended. On failure `error` names the rename that stopped it. */
+export type BatchOutcome =
+  | { ok: true; results: BatchItemResult[] }
+  | { ok: false; error: string; results: BatchItemResult[]; rolledBack: boolean };
+
+/**
+ * Run a checked batch: one rename at a time in the planned order, none replacing anything.
+ * When one fails, the ones done are renamed back, newest first, and the batch reports which
+ * stopped it. Results are in the order the renames were given.
+ */
+export async function runRenameBatch(plan: BatchPlan, fs = renameFs): Promise<BatchOutcome> {
+  const results: BatchItemResult[] = plan.pairs.map(p => ({ ...p, status: "skipped" }));
+  const done: number[] = [];
+  for (const i of plan.order) {
+    const p = plan.pairs[i]!;
+    let failure: string | null = null;
+    try {
+      if (await fs.renameNoReplace(p.from, p.to) === "exists") failure = `"${basename(p.to)}" already exists`;
+    } catch (err) {
+      failure = `"${basename(p.from)}" could not be renamed: ${failureText(err)}`;
+    }
+    if (failure === null) {
+      results[i]!.status = "renamed";
+      done.push(i);
+      continue;
+    }
+    results[i] = { ...results[i]!, status: "failed", error: failure };
+
+    let rolledBack = true;
+    for (const j of done.reverse()) {
+      const d = plan.pairs[j]!;
+      try {
+        if (await fs.renameNoReplace(d.to, d.from) === "exists") throw new Error(`"${basename(d.from)}" was taken meanwhile`);
+        results[j]!.status = "undone";
+      } catch (err) {
+        rolledBack = false;
+        results[j]!.error = `could not be renamed back: ${failureText(err)}`;
+      }
+    }
+    const tail = rolledBack
+      ? "Nothing was renamed."
+      : "Some renames could not be undone; see the list.";
+    return { ok: false, error: `${failure}. ${tail}`, results, rolledBack };
+  }
+  return { ok: true, results };
+}

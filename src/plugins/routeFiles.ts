@@ -1,6 +1,6 @@
 import { Elysia, t, sse } from "elysia";
 import { resolve, join, basename, dirname, extname } from "node:path";
-import { readdir, stat, lstat, mkdir, rename, rm, chmod, chown, realpath } from "node:fs/promises";
+import { readdir, stat, lstat, mkdir, rm, chmod, chown, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { authGuard } from "./authGuard";
 import { config } from "../config";
@@ -21,6 +21,7 @@ import type { SSEMsg } from "../lib/sse";
 import { SettingsStore } from "../stores/settings-store";
 import { UPLOAD_ID_RE } from "../constants/http";
 import { listDir } from "../lib/list-dir";
+import { planRenameBatch, renameFs, runRenameBatch } from "../lib/rename-batch";
 
 // ─── Path security ────────────────────────────────────────────────────────────
 
@@ -445,6 +446,10 @@ export function filesPlugin(jwtSecret: string) {
     }, { body: t.Object({ path: t.String() }) })
 
     // POST /api/files/rename
+    //
+    // Never replaces what is at `to` (409 instead): plain rename() would overwrite a file
+    // there, or an empty folder, and the Files dialog checks the name against a listing
+    // that may be out of date.
     .post("/rename", async ({ body }) => {
       let from: string, to: string;
       try {
@@ -452,12 +457,38 @@ export function filesPlugin(jwtSecret: string) {
         to   = guardEntry(body.to);
       } catch { return forbidden(); }
       try {
-        await rename(from, to);
+        if (await renameFs.renameNoReplace(from, to) === "exists") {
+          return Response.json({ error: `"${basename(to)}" already exists` }, { status: 409 });
+        }
         return { ok: true };
-      } catch {
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return notFound();
         return serverError();
       }
     }, { body: t.Object({ from: t.String(), to: t.String() }) })
+
+    /**
+     * POST /api/files/rename-batch — rename several entries of one folder at once.
+     *
+     * Checked whole first (see planRenameBatch): every path guarded as an entry, valid new
+     * names, one folder, no name twice, no swap (a→b with b→a: refused, not run through
+     * temporary names), no new name already taken unless its owner is renamed away too.
+     * Then one rename at a time, none replacing anything; if one fails, those done are put
+     * back. Answers each rename's result, in the order given.
+     */
+    .post("/rename-batch", async ({ body }) => {
+      const plan = await planRenameBatch(body.renames, guardEntry);
+      if ("status" in plan) return Response.json({ error: plan.error }, { status: plan.status });
+      const outcome = await runRenameBatch(plan);
+      if (outcome.ok) return { ok: true, results: outcome.results };
+      return Response.json(
+        { error: outcome.error, results: outcome.results, rolledBack: outcome.rolledBack },
+        { status: outcome.rolledBack ? 409 : 500 },
+      );
+    }, {
+      body: t.Object({ renames: t.Array(t.Object({ from: t.String(), to: t.String() })) }),
+      detail: { summary: "Rename several entries of one folder at once: all of them, or none" },
+    })
 
     // GET /api/files/download?path=
     // Range is served explicitly rather than left to Bun's implicit handling of

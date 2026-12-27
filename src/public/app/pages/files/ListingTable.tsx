@@ -8,16 +8,11 @@ export interface RowProps {
   entries:           FileEntry[];
   creatingFolder:    boolean;
   newFolderName:     string;
-  renamingPath:      string | null;
-  renameValue:       string;
   selectedPaths:     Set<string>;
   sharedPaths?:      Set<string>;
   clipboard?:        { op: "copy" | "cut"; paths: string[] } | null;
   onRowClick:        (e: React.MouseEvent, entry: FileEntry) => void;
   onRowCtx:          (e: React.MouseEvent, entry: FileEntry) => void;
-  onRenameChange:    (v: string) => void;
-  onRenameCommit:    (entry: FileEntry) => void;
-  onRenameCancel:    () => void;
   onFolderNameChange: (v: string) => void;
   onFolderCommit:    () => void;
   onFolderCancel:    () => void;
@@ -28,8 +23,8 @@ export interface RowProps {
 // ─── List view ────────────────────────────────────────────────────────────────
 
 export function ListingTable(props: RowProps) {
-  const { entries, creatingFolder, newFolderName, renamingPath, renameValue, selectedPaths, sharedPaths,
-          clipboard, onRowClick, onRowCtx, onRenameChange, onRenameCommit, onRenameCancel,
+  const { entries, creatingFolder, newFolderName, selectedPaths, sharedPaths,
+          clipboard, onRowClick, onRowCtx,
           onFolderNameChange, onFolderCommit, onFolderCancel,
           onToggleSelect, onToggleSelectAll } = props;
 
@@ -90,17 +85,10 @@ export function ListingTable(props: RowProps) {
                 />
               </td>
               <td className="py-2 pr-4">
-                {renamingPath === entry.path ? (
-                  <input autoFocus value={renameValue} onChange={(e) => onRenameChange(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === "Enter") onRenameCommit(entry); if (e.key === "Escape") onRenameCancel(); }}
-                    onBlur={() => onRenameCommit(entry)} onClick={(e) => e.stopPropagation()}
-                    className="bg-gray-800 border border-gray-600 rounded px-2 py-0.5 text-sm text-white outline-none" />
-                ) : (
-                  <span className="flex items-center gap-2">
-                    <FileIcon entry={entry} shared={sharedPaths?.has(entry.path)} />
-                    <span className="text-gray-200">{entry.name}</span>
-                  </span>
-                )}
+                <span className="flex items-center gap-2">
+                  <FileIcon entry={entry} shared={sharedPaths?.has(entry.path)} />
+                  <span className="text-gray-200">{entry.name}</span>
+                </span>
               </td>
               <td className="py-2 pr-4 text-gray-500 hidden sm:table-cell">{entry.isDir ? "dir" : (entry.ext || "—")}</td>
               <td className="py-2 pr-4 text-gray-500 text-right">{entry.isDir ? "—" : formatSize(entry.size)}</td>

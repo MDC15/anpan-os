@@ -31,6 +31,8 @@ import { FileInfoPanel }  from "./files/FileInfoPanel";
 import { FileBrowserConfigDialog } from "./files/FileBrowserConfigDialog";
 import { MusicMenuItems }  from "./files/MusicMenuItems";
 import { Id3EditorDialog } from "./files/Id3EditorDialog";
+import { RenameDialogs }   from "./files/RenameDialogs";
+import { isTextEntry, overlayOpen } from "../lib/keyboard";
 
 /**
  * Render the main file manager UI including navigation controls, the left side panel (bookmarks, drives, Samba, info), the file listing (list/grid), and all related dialogs and context menus.
@@ -48,7 +50,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
     drawerEntry, fileContent, fileBinary, saving, saveMsg,
     setDrawerEntry, setFileContent, openFile, saveFile,
     // Rename
-    renamingPath, renameValue, setRenamingPath, setRenameValue, commitRename,
+    setRenameTargets,
     // Delete
     deleteTargets, setDeleteTargets, confirmDelete,
     // New folder
@@ -156,6 +158,22 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
     return () => document.removeEventListener("mousedown", handler);
   }, [showBookmarkPopover]);
 
+  // F2 renames what is checked, as in Explorer: one entry in the rename dialog, several in the
+  // batch rename. Not from a text field, nor while a dialog or menu has the keyboard.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "F2" || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || e.defaultPrevented) return;
+      if (isTextEntry(e.target) || overlayOpen()) return;
+      const { entries: all, selectedPaths: checked, showHidden: hidden, filterQuery: query } = useFileStore.getState();
+      const targets = visibleEntries(all, hidden, query).filter(entry => checked.has(entry.path));
+      if (targets.length === 0) return;
+      e.preventDefault();
+      setRenameTargets(targets);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [setRenameTargets]);
+
   const canBack    = navHistory.idx > 0;
   const canForward = navHistory.idx < navHistory.stack.length - 1;
   // Up stops at the file manager's root: the server would refuse the folder above it.
@@ -164,7 +182,6 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
   // ── Row helpers ───────────────────────────────────────────────────────────
 
   function handleRowClick(e: React.MouseEvent, entry: FileEntry) {
-    if (renamingPath === entry.path) return;
     if (e.ctrlKey || e.metaKey) {
       toggleSelect(entry.path);
       return;
@@ -231,11 +248,9 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
   const hiddenCount = entries.length - filterableCount;
 
   const sharedRowProps = {
-    entries: shownEntries, creatingFolder, newFolderName, renamingPath, renameValue, selectedPaths,
+    entries: shownEntries, creatingFolder, newFolderName, selectedPaths,
     sharedPaths: allSharedPaths, clipboard,
     onRowClick: handleRowClick, onRowCtx: handleRowCtx,
-    onRenameChange: setRenameValue, onRenameCommit: commitRename,
-    onRenameCancel: () => setRenamingPath(null),
     onFolderNameChange: setNewFolderName, onFolderCommit: commitNewFolder,
     onFolderCancel: () => setCreatingFolder(false),
     onToggleSelect: toggleSelect, onToggleSelectAll: toggleSelectAll,
@@ -571,6 +586,8 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
         />
       )}
 
+      <RenameDialogs />
+
       <UploadProgressDialog />
       <OperationProgressDialog />
 
@@ -609,7 +626,8 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
                   </>
                 )}
                 <CtxItem label="Open"   icon={<FolderOpen   size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); e.isDir ? void navigateTo(e.path) : void openFile(e); }} />
-                <CtxItem label="Rename" icon={<Pencil        size={14} />} onClick={() => { const e = ctxMenu.entry!; setRenamingPath(e.path); setRenameValue(e.name); setCtxMenu(null); }} />
+                {/* Several checked: one dialog renames them all, by rules (the batch rename). */}
+                <CtxItem label={ctxCount ? `Rename${ctxCount}…` : "Rename…"} icon={<Pencil size={14} />} onClick={() => { setRenameTargets(ctxTargets); setCtxMenu(null); }} />
                 <CtxSep />
                 <MusicMenuItems entry={ctxMenu.entry} targets={ctxTargets} onClose={() => setCtxMenu(null)} />
                 <CtxItem label={`Copy${ctxCount}`} icon={<Copy size={14} />} onClick={() => {

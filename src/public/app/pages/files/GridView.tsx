@@ -4,8 +4,8 @@ import type { RowProps } from "./ListingTable";
 // ─── Grid view ────────────────────────────────────────────────────────────────
 
 export function GridView(props: RowProps) {
-  const { entries, creatingFolder, newFolderName, renamingPath, renameValue, selectedPaths, sharedPaths,
-          clipboard, onRowClick, onRowCtx, onRenameChange, onRenameCommit, onRenameCancel,
+  const { entries, creatingFolder, newFolderName, selectedPaths, sharedPaths,
+          clipboard, onRowClick, onRowCtx,
           onFolderNameChange, onFolderCommit, onFolderCancel,
           onToggleSelect } = props;
 
@@ -41,17 +41,8 @@ export function GridView(props: RowProps) {
                   anySelected ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 no-hover:opacity-100 focus-visible:opacity-100"
                 }`}
               />
-              {renamingPath === entry.path ? (
-                <input autoFocus value={renameValue} onChange={(e) => onRenameChange(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === "Enter") onRenameCommit(entry); if (e.key === "Escape") onRenameCancel(); }}
-                  onBlur={() => onRenameCommit(entry)} onClick={(e) => e.stopPropagation()}
-                  className="bg-gray-800 border border-gray-600 rounded px-2 py-0.5 text-xs text-white outline-none w-full" />
-              ) : (
-                <>
-                  <FileIcon entry={entry} size="lg" shared={sharedPaths?.has(entry.path)} />
-                  <span className="text-xs text-gray-300 text-center w-full truncate leading-tight">{entry.name}</span>
-                </>
-              )}
+              <FileIcon entry={entry} size="lg" shared={sharedPaths?.has(entry.path)} />
+              <span className="text-xs text-gray-300 text-center w-full truncate leading-tight">{entry.name}</span>
             </div>
           );
         })}

@@ -43,7 +43,8 @@ Manage Docker Compose stacks, browse files, monitor system resources, and instal
 - **External bookmarks** — pin arbitrary web app links on the dashboard alongside managed stacks
 
 ### File Manager
-- Browse, upload, download, rename, and delete files on the host
+- Browse, upload, download, rename, and delete files on the host. Right-clicking a checked entry keeps the selection; right-clicking any other selects only it, as in Explorer and Finder
+- **Rename and batch rename** — Rename… (or F2) opens a dialog with the name before the extension selected; with several entries checked it renames them all by rules that combine: find and replace (text or regular expression), prefix and suffix, numbering, letter case and the extension, with a live preview that marks clashing or invalid names. A rename never replaces an existing entry, and a batch renames all of its entries or none (a swap of two names is refused, not done through temporary names)
 - Copy / cut / paste across directories
 - **Compress to zip and extract** — compress a selection to `<name>.zip` (`Archive.zip` for several items), and extract `.zip`, `.tar`, `.tar.gz` and `.tgz` here or to another folder. Both run as server jobs, followed in the Jobs menu, so a large archive does not time out behind a reverse proxy. Nothing existing is replaced: a taken name becomes `name (2)`. Extraction checks the archive first and refuses entries that would land outside the folder, more than 100,000 entries, more than `files.extract_max_gb` (10 GB by default) or the free space, and password-protected archives; links that lead out of the folder are dropped. A `.tar` or `.tar.gz` is read into memory to extract, so one larger than a quarter of the machine's memory (at most 1 GB) is refused. Compressing skips symbolic links rather than following them
 - File info panel with metadata and recursive folder size
