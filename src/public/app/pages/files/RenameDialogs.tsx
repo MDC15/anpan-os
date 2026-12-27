@@ -179,7 +179,7 @@ export function BatchRenameDialog({ entries, folderNames, onClose }: { entries: 
           <div className="grid grid-cols-2 gap-2">
             <div>
               <label htmlFor={`${formId}-find`} className={LABEL}>Find</label>
-              <input id={`${formId}-find`} value={rules.find} onChange={(e) => patch({ find: e.target.value })}
+              <input id={`${formId}-find`} autoFocus value={rules.find} onChange={(e) => patch({ find: e.target.value })}
                 spellCheck={false} autoComplete="off" aria-invalid={preview.error ? true : undefined}
                 aria-describedby={`${formId}-pattern`} className={`${INPUT} font-mono`} />
             </div>

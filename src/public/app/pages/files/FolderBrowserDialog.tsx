@@ -82,7 +82,9 @@ export function FolderBrowserDialog({ title, initialPath, mode = "dir", verb, re
   const label = !verb ? "Select" : pickedEntry ? `${verb} into “${pickedEntry.name}”` : `${verb} here`;
 
   const choose = (path: string) => { onChoose(path); onClose(); };
-  const canGoUp = browser.listed && browser.path !== "/" && isWithinRoot(parentPath(browser.path), filesRoot);
+  // Also from a starting path that could not be opened (a volume folder not made yet): its
+  // parent may well exist. Not from a relative one, which has no parent to name.
+  const canGoUp = browser.path.startsWith("/") && normalizePath(browser.path) !== "/" && isWithinRoot(parentPath(browser.path), filesRoot);
 
   /** Open an entry: a folder is entered, a file (in "any" mode) chosen. */
   const activate = (entry: FileEntry) => {
@@ -114,6 +116,8 @@ export function FolderBrowserDialog({ title, initialPath, mode = "dir", verb, re
         break;
       }
       case "Backspace": if (canGoUp) { e.preventDefault(); browser.up(); } break;
+      // Back to choosing the folder shown; with nothing picked, Escape closes the dialog.
+      case "Escape": if (picked) { e.preventDefault(); e.stopPropagation(); setPicked(null); } break;
     }
   };
 
@@ -264,7 +268,8 @@ export function FolderBrowserDialog({ title, initialPath, mode = "dir", verb, re
                 aria-label={`Contents of ${browser.path}`}
                 aria-activedescendant={picked ? optionId(listId, picked) : undefined}
                 onKeyDown={onListKey}
-                onFocus={() => { if (!picked) { const first = shown.find(choosable); if (first) setPicked(first.path); } }}
+                // A click on the empty part of the list goes back to choosing the folder shown.
+                onClick={(e) => { if (e.target === e.currentTarget) setPicked(null); }}
                 className="flex-1 min-h-0 overflow-y-auto outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500/60"
               >
                 {shown.length === 0 && (
