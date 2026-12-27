@@ -3,6 +3,7 @@ import { api } from "../lib/api";
 import type { FileEntry, ViewMode, UploadItem, CtxMenu, SambaShare, ShareBackend, FileBrowserConfig } from "../pages/files/types";
 import { ListingGate, normalizePath, parentPath } from "../pages/files/helpers";
 import { joinName } from "../pages/files/batch-rename";
+import { listingCache, nextReadMark, sortEntries } from "../pages/files/listing-cache";
 import { useToastStore } from "./toastStore";
 import { UploadControl, newUploadId, uploadInChunks } from "../lib/chunked-upload";
 import { readStartAnswer, useJobsStore } from "./jobsStore";
@@ -310,8 +311,12 @@ interface FileState {
    * no error shown, and what is checked stays checked (a job finished; the user did nothing).
    * "superseded" when a newer navigation made this one moot: not a failure, so callers must
    * neither report it nor recover from it.
+   *
+   * A navigation to a folder held in the listing cache shows that listing at once and
+   * answers "shown", then reads the folder again with `revalidate`: a background refresh
+   * that, should the folder no longer be readable, says so in `navError`.
    */
-  loadDirContent:   (path: string, opts?: { navigation?: boolean; background?: boolean }) => Promise<ListingResult>;
+  loadDirContent:   (path: string, opts?: { navigation?: boolean; background?: boolean; revalidate?: boolean }) => Promise<ListingResult>;
   navigateTo:       (path: string) => Promise<void>;
   /** Go to the Home folder: the configured start path when set, else the user's home (see `homeFolder`). */
   goHome:           () => Promise<void>;
@@ -434,8 +439,6 @@ const listings = new ListingGate();
 const archiveJobDirs = new Map<string, string>();
 let unwatchArchiveJobs: (() => void) | null = null;
 
-/** Counts listing starts and job ends together, so either can tell which came first. */
-let listingClock = 0;
 /**
  * Folders a job finished writing into, with when it last ended. A listing of one of these that
  * set off before that may have read the folder before the job's output was there -- a
@@ -444,7 +447,7 @@ let listingClock = 0;
  * still be on their way. One entry per folder a job wrote into, so it stays small.
  */
 const jobEndedIn = new Map<string, number>();
-/** The listing on screen: its folder, and when that listing set off (on {@link listingClock}). */
+/** The listing on screen: its folder, and when that listing set off (on {@link nextReadMark}'s clock). */
 let displayed = { path: "", startedAt: 0 };
 
 /**
@@ -491,8 +494,9 @@ function settleArchiveJobs(jobs: ReturnType<typeof useJobsStore.getState>["jobs"
     if (!status || status === "running") continue;
     archiveJobDirs.delete(id);
     const files = useFileStore.getState();
-    jobEndedIn.set(dir, ++listingClock);
+    jobEndedIn.set(dir, nextReadMark());
     if (files.currentPath === dir) void files.loadDirContent(dir, { background: true });
+    else listingCache.invalidate(dir);
   }
   if (archiveJobDirs.size === 0) { unwatchArchiveJobs?.(); unwatchArchiveJobs = null; }
 }
@@ -652,10 +656,21 @@ export const useFileStore = create<FileState>((set, get) => ({
     const trimmed = normalizePath(path);
     if (!trimmed) return "failed";
     const navigation = opts?.navigation === true;
-    const background = !navigation && opts?.background === true;
+    const revalidate = !navigation && opts?.revalidate === true;
+    const background = !navigation && (opts?.background === true || revalidate);
     if (navigation) {
-      wantedPath = trimmed;
       listings.navigate();
+      const cached = listingCache.get(trimmed);
+      if (cached) {
+        // Shown at once, settling this navigation (and dropping any other on its way), then
+        // read again in the background: the user sees the folder without waiting for it.
+        wantedPath = null;
+        showListing(trimmed, cached.entries, cached.readAt, false);
+        set({ loadingDir: false });
+        void get().loadDirContent(trimmed, { revalidate: true });
+        return "shown";
+      }
+      wantedPath = trimmed;
     }
     /** The folder whose answer is shown now: the one being opened, else the one shown. */
     const target = () => wantedPath ?? get().currentPath;
@@ -668,7 +683,7 @@ export const useFileStore = create<FileState>((set, get) => ({
       if (wantedPath === trimmed) wantedPath = null;
       return true;
     };
-    const startedAt = ++listingClock;
+    const startedAt = nextReadMark();
     // A background refresh has no loading state, so it neither sets nor holds one.
     if (!background) {
       dirRequestsInFlight.set(trimmed, (dirRequestsInFlight.get(trimmed) ?? 0) + 1);
@@ -676,37 +691,25 @@ export const useFileStore = create<FileState>((set, get) => ({
     }
     try {
       const { data, error } = await api.api.files.list.get({ query: { path: trimmed } });
+      // Kept whether or not it is shown: a folder passed through on the way elsewhere opens
+      // at once next time. A folder that cannot be read is no longer kept at all.
+      const listed = error ? null : sortEntries(data as unknown as FileEntry[]);
+      if (listed) listingCache.set(trimmed, listed, startedAt);
+      else listingCache.invalidate(trimmed);
       if (!owns()) return "superseded";
-      if (error) {
+      if (!listed) {
+        const reason = (error?.value as { error?: string } | undefined)?.error ?? `Cannot open "${trimmed}"`;
+        // A folder shown from the cache that can no longer be read: say so, as opening it would.
+        if (revalidate) set({ navError: reason });
         if (background) return "failed";
-        set({ navError: (error.value as { error?: string })?.error ?? `Cannot open "${trimmed}"` });
+        set({ navError: reason });
         catchUpOnScreen();
         return "failed";
       }
       // A newer listing of this same folder is already on screen (a job's refresh that
       // answered first): this older answer read the folder earlier and must not replace it.
       if (displayed.path === trimmed && displayed.startedAt > startedAt) return "shown";
-      const data2 = data as unknown as FileEntry[];
-      data2.sort((a, b) => {
-        if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
-        return a.name.localeCompare(b.name);
-      });
-      // A filter belongs to the directory it was typed in, so changing directory clears
-      // it -- otherwise the next listing arrives silently filtered. Re-reading the *same*
-      // directory (after a rename or a delete) keeps it, since the user is still using it.
-      const samePath = get().currentPath === trimmed;
-      // A background refresh keeps what is checked, where it is still there: it runs on its
-      // own (a job finished) and may land while a context menu acts on those entries.
-      const listed = new Set(data2.map(e => e.path));
-      const selectedPaths = background
-        ? new Set([...get().selectedPaths].filter(p => listed.has(p)))
-        : new Set<string>();
-      set({
-        entries: data2, currentPath: trimmed,
-        selectedPaths,
-        ...(samePath ? {} : { filterQuery: "" }),
-      });
-      displayed = { path: trimmed, startedAt };
+      showListing(trimmed, listed, startedAt, background);
       // A job that wrote here ended after this listing set off: read the folder once more.
       // The refresh is dropped like any other if the user has moved on by the time it returns.
       if ((jobEndedIn.get(trimmed) ?? 0) > startedAt) void get().loadDirContent(trimmed, { background: true });
@@ -884,7 +887,7 @@ export const useFileStore = create<FileState>((set, get) => ({
   },
 
   confirmDelete: async () => {
-    const { deleteTargets, currentPath, loadDirContent } = get();
+    const { deleteTargets, currentPath } = get();
     if (!deleteTargets.length) return;
     const results: (string | null)[] = await Promise.all(deleteTargets.map(e => api.api.files.delete.delete({ path: e.path })
       .then(r => r.error ? ((r.error.value as { error?: string })?.error ?? `Could not delete ${e.name}`) : null)
@@ -894,7 +897,8 @@ export const useFileStore = create<FileState>((set, get) => ({
       const detail = failures.length === 1 ? failures[0]! : `${failures.length} items were not deleted. ${failures[0]}`;
       useToastStore.getState().push(detail, "error");
     }
-    await loadDirContent(currentPath);
+    // Folders deleted take whatever was kept of the folders inside them along.
+    await refreshAfterChange([currentPath], deleteTargets.filter(e => e.isDir).map(e => e.path));
     set({ deleteTargets: [], selectedPaths: new Set() });
   },
 
@@ -980,7 +984,7 @@ export const useFileStore = create<FileState>((set, get) => ({
    * streaming progress via SSE and refreshing the destination directory on completion.
    */
   pasteClipboard: async (destination) => {
-    const { clipboard, loadDirContent } = get();
+    const { clipboard } = get();
     if (!clipboard) return;
 
     const title = clipboard.op === "copy"
@@ -1013,7 +1017,9 @@ export const useFileStore = create<FileState>((set, get) => ({
           set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, logs: [...s.opProgress.logs, m.log!] } : null }));
         } else if (m.ok) {
           if (clipboard.op === "cut") set({ clipboard: null });
-          await loadDirContent(destination);
+          // A move changes the folders it took from as well, and moves folders away.
+          const moved = clipboard.op === "cut" ? clipboard.paths : [];
+          await refreshAfterChange([destination, ...moved.map(parentPath)], moved);
           set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, done: true } : null }));
         } else if (m.error) {
           set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, done: true, error: m.error! } : null }));
@@ -1062,7 +1068,7 @@ export const useFileStore = create<FileState>((set, get) => ({
         if (!m) continue;
         if (m.progress !== undefined) patch({ percent: m.progress });
         else if (m.log !== undefined) set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, logs: [...s.opProgress.logs, m.log!] } : null }));
-        else if (m.ok)                { await get().loadDirContent(get().currentPath); patch({ done: true, percent: 100 }); }
+        else if (m.ok)                { await refreshAfterChange([path, parentPath(path)]); patch({ done: true, percent: 100 }); }
         else if (m.error)             patch({ done: true, error: m.error, percent: undefined });
       }
     } catch (err) {
@@ -1104,7 +1110,7 @@ export const useFileStore = create<FileState>((set, get) => ({
         if (!m) continue;
         if (m.progress !== undefined)   patch({ percent: m.progress });
         else if (m.log !== undefined)   set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, logs: [...s.opProgress.logs, m.log!] } : null }));
-        else if (m.ok)                  { await get().loadDirContent(get().currentPath); patch({ done: true, percent: 100 }); }
+        else if (m.ok)                  { await refreshAfterChange([parentPath(path)]); patch({ done: true, percent: 100 }); }
         else if (m.error) {
           patch({
             done:  true,
@@ -1307,6 +1313,28 @@ export const useFileStore = create<FileState>((set, get) => ({
 
 export type { FileState };
 
+/**
+ * Put the listing of `path`, read at `readAt`, on screen. A filter belongs to the folder it
+ * was typed in, so moving to another folder clears it; re-reading the same folder (after a
+ * rename or a delete) keeps it, as the user is still using it. A `background` refresh keeps
+ * what is checked, where it is still listed: it runs on its own (a job finished) and may land
+ * while a context menu acts on those entries. Anything else starts with nothing checked.
+ */
+function showListing(path: string, entries: FileEntry[], readAt: number, background: boolean): void {
+  const state = useFileStore.getState();
+  const samePath = state.currentPath === path;
+  const listed = new Set(entries.map(e => e.path));
+  const selectedPaths = background
+    ? new Set([...state.selectedPaths].filter(p => listed.has(p)))
+    : new Set<string>();
+  useFileStore.setState({
+    entries, currentPath: path,
+    selectedPaths,
+    ...(samePath ? {} : { filterQuery: "" }),
+  });
+  displayed = { path, startedAt: readAt };
+}
+
 /** Open `path`, keeping it in the history and as the last path once it is shown. */
 async function openFolder(path: string): Promise<ListingResult> {
   // Not trimmed: a folder's own path (a breadcrumb, the history, a bookmark) is exact, and a
@@ -1337,7 +1365,8 @@ function answerError(value: unknown, fallback: string): string {
  * date wherever they are held.
  */
 async function refreshAfterChange(folders: string[], movedFolders: string[] = []): Promise<void> {
-  void movedFolders;
+  for (const folder of movedFolders) listingCache.invalidateTree(folder);
+  for (const folder of folders) listingCache.invalidate(folder);
   const { currentPath, loadDirContent } = useFileStore.getState();
   if (folders.some(f => normalizePath(f) === currentPath)) await loadDirContent(currentPath);
 }

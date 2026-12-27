@@ -1,0 +1,166 @@
+import { test, expect, beforeAll, afterAll, beforeEach } from "bun:test";
+import type { FileEntry } from "../src/public/app/pages/files/types";
+
+/**
+ * Going back to a folder opened before shows its listing at once, from the listing cache,
+ * and reads it again in the background. These drive the real store with the network
+ * replaced, holding answers in flight to see what is on screen meanwhile.
+ */
+
+const contents = new Map<string, FileEntry[]>();
+const gates = new Map<string, Promise<void>>();
+const listCount = new Map<string, number>();
+const realFetch = globalThis.fetch;
+let pending = 0;
+
+const entry = (dir: string, name: string, isDir = false) =>
+  ({ name, path: `${dir}/${name}`, isDir, size: 0, modified: 0, ext: "", mode: "644", uid: 0, gid: 0 }) as FileEntry;
+
+beforeAll(() => {
+  globalThis.fetch = (async (input: Request | string | URL, init?: RequestInit) => {
+    pending++;
+    try {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      if (url.pathname === "/api/files/list") {
+        const path = url.searchParams.get("path") ?? "/";
+        listCount.set(path, (listCount.get(path) ?? 0) + 1);
+        const snapshot = contents.has(path) ? [...contents.get(path)!] : null;
+        const gate = gates.get(path);
+        gates.delete(path);
+        if (gate) await gate;
+        if (!snapshot) return Response.json({ error: `No such folder: ${path}` }, { status: 404 });
+        return Response.json(snapshot);
+      }
+      if (url.pathname === "/api/files/rename") return Response.json({ ok: true });
+      return Response.json({ error: "offline" }, { status: 401 });
+    } finally {
+      pending--;
+    }
+  }) as unknown as typeof fetch;
+});
+
+beforeEach(async () => {
+  const { listingCache } = await import("../src/public/app/pages/files/listing-cache");
+  listingCache.clear();
+});
+
+afterAll(async () => {
+  for (let quiet = 0, end = Date.now() + 3000; quiet < 5 && Date.now() < end; await Bun.sleep(10)) {
+    quiet = pending === 0 ? quiet + 1 : 0;
+  }
+  globalThis.fetch = realFetch;
+  const { useFileStore } = await import("../src/public/app/stores/fileStore");
+  const { listingCache } = await import("../src/public/app/pages/files/listing-cache");
+  useFileStore.setState(useFileStore.getInitialState(), true);
+  listingCache.clear();
+});
+
+async function waitFor(cond: () => boolean, ms: number): Promise<boolean> {
+  for (const end = Date.now() + ms; Date.now() < end; await Bun.sleep(10)) if (cond()) return true;
+  return cond();
+}
+
+function holdNext(path: string): () => void {
+  let open = () => {};
+  gates.set(path, new Promise<void>(r => { open = r; }));
+  return () => open();
+}
+
+async function store() {
+  const { useFileStore } = await import("../src/public/app/stores/fileStore");
+  return { useFileStore, names: () => useFileStore.getState().entries.map(e => e.name) };
+}
+
+test("a folder opened before shows at once, then its fresh listing replaces it", async () => {
+  const { useFileStore, names } = await store();
+  contents.set("/k1", [entry("/k1", "one.txt")]);
+  contents.set("/k2", [entry("/k2", "other.txt")]);
+  await useFileStore.getState().navigateTo("/k1");
+  await useFileStore.getState().navigateTo("/k2");
+
+  // /k1 changed since; its re-read is held, so what shows meanwhile is the cached listing.
+  contents.set("/k1", [entry("/k1", "one.txt"), entry("/k1", "two.txt")]);
+  const release = holdNext("/k1");
+  const result = await useFileStore.getState().loadDirContent("/k1", { navigation: true });
+  expect(result).toBe("shown");
+  expect(useFileStore.getState().currentPath).toBe("/k1");
+  expect(useFileStore.getState().loadingDir).toBe(false);
+  expect(names()).toEqual(["one.txt"]);
+
+  release();
+  expect(await waitFor(() => names().includes("two.txt"), 1000)).toBe(true);
+});
+
+test("the background re-read keeps what is checked and the filter", async () => {
+  const { useFileStore } = await store();
+  contents.set("/s1", [entry("/s1", "a"), entry("/s1", "b")]);
+  contents.set("/s2", []);
+  await useFileStore.getState().navigateTo("/s1");
+  await useFileStore.getState().navigateTo("/s2");
+
+  const release = holdNext("/s1");
+  await useFileStore.getState().loadDirContent("/s1", { navigation: true });
+  // Arriving clears the selection and the filter, as any move does; then the user acts.
+  expect(useFileStore.getState().selectedPaths.size).toBe(0);
+  useFileStore.getState().toggleSelect("/s1/a");
+  useFileStore.getState().setFilterQuery("a");
+  const before = listCount.get("/s1") ?? 0;
+  release();
+  expect(await waitFor(() => (listCount.get("/s1") ?? 0) >= before && pending === 0, 1000)).toBe(true);
+  await Bun.sleep(20);
+  expect([...useFileStore.getState().selectedPaths]).toEqual(["/s1/a"]);
+  expect(useFileStore.getState().filterQuery).toBe("a");
+});
+
+test("a cached folder that can no longer be read says so", async () => {
+  const { useFileStore } = await store();
+  contents.set("/g1", [entry("/g1", "x")]);
+  contents.set("/g2", []);
+  await useFileStore.getState().navigateTo("/g1");
+  await useFileStore.getState().navigateTo("/g2");
+  contents.delete("/g1");
+  useFileStore.setState({ navError: "" });
+
+  await useFileStore.getState().loadDirContent("/g1", { navigation: true });
+  expect(await waitFor(() => useFileStore.getState().navError.includes("No such folder"), 1000)).toBe(true);
+
+  // Gone from the cache: opening it again waits for the server, and fails as before.
+  useFileStore.setState({ navError: "" });
+  await useFileStore.getState().navigateTo("/g2");
+  expect(await useFileStore.getState().loadDirContent("/g1", { navigation: true })).toBe("failed");
+});
+
+test("a cached folder opened while another is loading wins over it", async () => {
+  const { useFileStore } = await store();
+  contents.set("/w1", [entry("/w1", "cached")]);
+  contents.set("/w2", [entry("/w2", "slow")]);
+  await useFileStore.getState().navigateTo("/w1");
+  await useFileStore.getState().navigateTo("/w2");
+  contents.set("/w3", [entry("/w3", "never")]);
+
+  const release = holdNext("/w3");
+  const slow = useFileStore.getState().loadDirContent("/w3", { navigation: true });
+  expect(useFileStore.getState().loadingDir).toBe(true);
+  await useFileStore.getState().loadDirContent("/w1", { navigation: true });
+  expect(useFileStore.getState().loadingDir).toBe(false);
+  release();
+  expect(await slow).toBe("superseded");
+  expect(useFileStore.getState().currentPath).toBe("/w1");
+});
+
+test("a rename forgets what was kept inside a renamed folder", async () => {
+  const { useFileStore } = await store();
+  const { listingCache } = await import("../src/public/app/pages/files/listing-cache");
+  contents.set("/r", [entry("/r", "dir", true)]);
+  contents.set("/r/dir", [entry("/r/dir", "inner")]);
+  contents.set("/r/dir/deep", []);
+  await useFileStore.getState().navigateTo("/r/dir/deep");
+  await useFileStore.getState().navigateTo("/r/dir");
+  await useFileStore.getState().navigateTo("/r");
+  expect(listingCache.paths()).toEqual(["/r/dir/deep", "/r/dir", "/r"]);
+
+  const failure = await useFileStore.getState().renameEntry(entry("/r", "dir", true), "moved");
+  expect(failure).toBeNull();
+  expect(listingCache.paths()).toEqual(["/r"]);
+});

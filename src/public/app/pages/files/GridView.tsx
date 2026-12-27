@@ -1,6 +1,11 @@
 import { FileIcon } from "./FileIcon";
 import type { RowProps } from "./ListingTable";
 
+/** Tiles from this one on are laid out only when scrolled near; see DEFER_ROWS_FROM. */
+const DEFER_TILES_FROM = 80;
+/** The deferred tiles' estimated height: padding, a 30 px icon, the gap and one line of name. */
+const DEFERRED_TILE = "[content-visibility:auto] [contain-intrinsic-size:auto_none_auto_86px]";
+
 // ─── Grid view ────────────────────────────────────────────────────────────────
 
 export function GridView(props: RowProps) {
@@ -23,7 +28,7 @@ export function GridView(props: RowProps) {
         <p className="py-6 text-center text-gray-600 text-xs">Empty directory</p>
       )}
       <div className="grid gap-2" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(96px, 1fr))" }}>
-        {entries.map((entry) => {
+        {entries.map((entry, i) => {
           const isSelected = selectedPaths.has(entry.path);
           const isCut = clipboard?.op === "cut" && clipboard.paths.includes(entry.path);
           return (
@@ -32,7 +37,7 @@ export function GridView(props: RowProps) {
               onContextMenu={(e) => onRowCtx(e, entry)}
               className={`relative group flex flex-col items-center gap-2 p-3 rounded-xl cursor-pointer transition-colors select-none ${
                 isSelected ? "bg-blue-950 hover:bg-blue-900" : "hover:bg-gray-800"
-              } ${isCut ? "opacity-40" : ""}`}
+              } ${isCut ? "opacity-40" : ""} ${i >= DEFER_TILES_FROM ? DEFERRED_TILE : ""}`}
             >
               <input type="checkbox" checked={isSelected}
                 onChange={() => onToggleSelect(entry.path)}
