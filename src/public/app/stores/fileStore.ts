@@ -943,9 +943,14 @@ export const useFileStore = create<FileState>((set, get) => ({
       });
       if (error) {
         const body = error.value as { error?: unknown; results?: BatchItemResult[]; rolledBack?: boolean } | null;
-        if (typeof body?.error !== "string") {
-          // Not an answer of ours: the connection failed (Eden reports that as a bare 503) or
-          // a proxy answered. Nothing says what the server did.
+        const status = (error as { status?: number }).status ?? 0;
+        const hasReport = Array.isArray(body?.results);
+        // The route refuses a batch before renaming any with one of these, and no report.
+        const refusedBeforeRun = PREFLIGHT_REFUSALS.has(status) && !hasReport;
+        if (typeof body?.error !== "string" || (!hasReport && !refusedBeforeRun)) {
+          // Not an answer of ours: the connection failed (Eden reports that as a bare 503), or
+          // a layer in front answered (a proxy's 502, even with an `error` of its own), maybe
+          // after the batch ran. Nothing says what the server did.
           failure = unknownOutcome();
         } else {
           const results = Array.isArray(body.results) ? body.results : [];
@@ -1477,6 +1482,9 @@ function dropFromCutClipboard(paths: readonly string[]): void {
     useFileStore.setState({ clipboard: left.length ? { ...clipboard, paths: left } : null });
   }
 }
+
+/** The statuses /rename-batch refuses a batch with before renaming anything (without a report). */
+const PREFLIGHT_REFUSALS = new Set([400, 403, 404, 409]);
 
 /** A batch rename whose answer never came: what it did is not known. */
 function unknownOutcome(): BatchRenameFailure {

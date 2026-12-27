@@ -20,11 +20,29 @@ export async function fetchListing(path: string): Promise<ListingAnswer> {
       return { error: (error.value as { error?: string } | null)?.error ?? `Cannot open "${path}"` };
     }
     const entries = sortEntries(data as unknown as FileEntry[]);
-    listingCache.set(path, entries, readAt);
-    return { entries };
+    if (listingCache.set(path, entries, readAt)) return { entries };
+    // Refused by the cache: a newer listing is held (shown instead), or the folder was
+    // forgotten after this read set off (a job wrote into it, say), so the folder as read may
+    // be out of date. It is read once more rather than shown as it was.
+    const newer = listingCache.get(path);
+    if (newer && newer.readAt > readAt) return { entries: newer.entries };
+    return await readAgain(path);
   } catch (e) {
     return { error: e instanceof Error ? e.message : String(e) };
   }
+}
+
+/** A second read, after the first came back out of date; its answer is shown whatever the cache does. */
+async function readAgain(path: string): Promise<ListingAnswer> {
+  const readAt = nextReadMark();
+  const { data, error } = await api.api.files.list.get({ query: { path } });
+  if (error) {
+    listingCache.failed(path, readAt);
+    return { error: (error.value as { error?: string } | null)?.error ?? `Cannot open "${path}"` };
+  }
+  const entries = sortEntries(data as unknown as FileEntry[]);
+  listingCache.set(path, entries, readAt);
+  return { entries };
 }
 
 /** The state of one folder browser, and what it can do. */

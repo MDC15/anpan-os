@@ -315,6 +315,12 @@ test("a batch rename that failed part-way hands back the server's report", async
   expect(await useFileStore.getState().renameEntries([{ entry: entry("/br", "a"), newName: "x" }]))
     .toEqual({ error: '"x" already exists', results: [], rolledBack: true, unknown: false });
 
+  // A layer in front of the route (a proxy's 502) answering with an `error` of its own and no
+  // report: the batch may have run, so the outcome is unknown, not "nothing renamed".
+  batchAnswer = { status: 502, body: { error: "Bad Gateway" } };
+  const proxied = await useFileStore.getState().renameEntries([{ entry: entry("/br", "a"), newName: "w" }]);
+  expect(proxied).toMatchObject({ unknown: true, rolledBack: false });
+
   batchAnswer = "drop";
   const lost = await useFileStore.getState().renameEntries([{ entry: entry("/br", "a"), newName: "y" }]);
   expect(lost?.unknown).toBe(true);

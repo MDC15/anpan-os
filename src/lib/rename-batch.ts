@@ -14,7 +14,7 @@
  */
 import { lstat, readdir, rename } from "node:fs/promises";
 import { constants } from "node:os";
-import { basename, dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { entryNameProblem, renameOrder, type RenamePair } from "./entry-names";
 import { renameNoReplace as kernelRenameNoReplace } from "./rename-noreplace";
 
@@ -54,6 +54,24 @@ async function isCaseAlias(a: string, b: string): Promise<boolean> {
   const names = await renameFs.readdir(dirname(a)).catch(() => null);
   if (!names) return false;
   return !(names.includes(basename(a)) && names.includes(basename(b)));
+}
+
+/** `name` with the case of each letter swapped ("Photo" → "pHOTO"); itself when it has no cased letters. */
+function swapCase(name: string): string {
+  return [...name].map(c => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase())).join("");
+}
+
+/**
+ * Whether `folder` ignores case in names, found from an entry of it with cased letters: the
+ * same entry under its name with the case swapped means it does. A folder with no such entry
+ * is taken to keep case: a clash missed that way is still refused by the rename itself when
+ * it runs, and the renames done are put back.
+ */
+async function folderIgnoresCase(folder: string): Promise<boolean> {
+  const names = await renameFs.readdir(folder).catch(() => [] as string[]);
+  const probe = names.find(n => swapCase(n) !== n && !names.includes(swapCase(n)));
+  if (probe === undefined) return false;
+  return isCaseAlias(join(folder, probe), join(folder, swapCase(probe)));
 }
 
 /** Whether something is at `path` (a link counts, whatever it points to). */
@@ -141,14 +159,18 @@ export async function planRenameBatch(raw: readonly RenamePair[], guard: (path: 
   if (pairs.some(p => dirname(p.from) !== folder || dirname(p.to) !== folder)) {
     return { status: 400, error: "Every entry must be in the same folder, and stay in it" };
   }
+  // In a folder that ignores case, "Photo" and "photo" are one name: two renames to them
+  // would clash only when the second runs, after the first is done.
+  const ignoresCase = await folderIgnoresCase(folder);
+  const nameKey = (path: string) => (ignoresCase ? path.toLowerCase() : path);
   const sources = new Set<string>();
   const targets = new Set<string>();
   for (const p of pairs) {
     if (p.from === p.to) return { status: 400, error: `"${basename(p.from)}" keeps its name` };
     if (sources.has(p.from)) return { status: 400, error: `"${basename(p.from)}" is listed twice` };
-    if (targets.has(p.to)) return { status: 400, error: `Two entries would be named "${basename(p.to)}"` };
+    if (targets.has(nameKey(p.to))) return { status: 400, error: `Two entries would be named "${basename(p.to)}"` };
     sources.add(p.from);
-    targets.add(p.to);
+    targets.add(nameKey(p.to));
   }
 
   for (const p of pairs) {

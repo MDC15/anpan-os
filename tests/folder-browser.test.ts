@@ -75,3 +75,35 @@ describe("the folder browser's history", () => {
     expect(nextHistory(h, "keep", "/b")).toBe(h);
   });
 });
+
+/** A read the cache refuses (its folder was forgotten after it set off) is read once more. */
+describe("fetchListing after the folder was forgotten mid-read", () => {
+  const realFetch = globalThis.fetch;
+  afterAll(async () => {
+    globalThis.fetch = realFetch;
+    (await import("../src/public/app/pages/files/listing-cache")).listingCache.clear();
+  });
+
+  test("the out-of-date answer is not shown: the folder is read again", async () => {
+    const { fetchListing } = await import("../src/public/app/pages/files/useFolderBrowser");
+    const { listingCache } = await import("../src/public/app/pages/files/listing-cache");
+    let reads = 0;
+    globalThis.fetch = (async () => {
+      reads++;
+      if (reads === 1) {
+        // A job writes into the folder while the first read is on its way.
+        listingCache.invalidate("/fx");
+        return Response.json([{ name: "old.txt", path: "/fx/old.txt", isDir: false }]);
+      }
+      return Response.json([
+        { name: "old.txt", path: "/fx/old.txt", isDir: false },
+        { name: "extracted", path: "/fx/extracted", isDir: true },
+      ]);
+    }) as unknown as typeof fetch;
+    const answer = await fetchListing("/fx");
+    expect(reads).toBe(2);
+    expect("entries" in answer && answer.entries.map(e => e.name)).toEqual(["extracted", "old.txt"]);
+    expect(listingCache.get("/fx")?.entries.map(e => e.name)).toEqual(["extracted", "old.txt"]);
+  });
+});
+

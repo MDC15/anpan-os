@@ -306,5 +306,31 @@ describe("POST /rename-batch", () => {
     }
     expect(await state()).toEqual(["A=a", "b=b"]);
   });
+
+  test("in a folder that ignores case, two new names differing only in case are refused before any rename", async () => {
+    await fill("a", "b");
+    const entryNamed = (path: string) => {
+      const found = readdirSync(dirname(path)).find(n => n.toLowerCase() === basename(path).toLowerCase());
+      if (!found) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      return join(dirname(path), found);
+    };
+    const lstat = spyOn(renameFs, "lstat").mockImplementation(async (path) => lstatSync(entryNamed(path)));
+    const move = spyOn(renameFs, "renameNoReplace");
+    try {
+      const res = await batch([["a", "Photo"], ["b", "photo"]]);
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toBe('Two entries would be named "photo"');
+      expect(move).not.toHaveBeenCalled();
+    } finally {
+      lstat.mockRestore();
+      move.mockRestore();
+    }
+    expect(await state()).toEqual(["a=a", "b=b"]);
+  });
+
+  test("in a folder that keeps case, those two names are two entries", async () => {
+    await fill("a", "b");
+    expect((await batch([["a", "Photo"], ["b", "photo"]])).status).toBe(caseSensitiveTmp ? 200 : 400);
+  });
 });
 
