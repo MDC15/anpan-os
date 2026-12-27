@@ -1,7 +1,7 @@
 import { test, expect, describe, beforeAll, beforeEach, afterAll, spyOn } from "bun:test";
-import { mkdtempSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { linkSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { createApp } from "../src/app";
 import { config } from "../src/config";
 import { renameFs } from "../src/lib/rename-batch";
@@ -226,4 +226,58 @@ describe("POST /rename-batch", () => {
     }
     expect(await state()).toEqual(["1=a", "b=b"]);
   });
+
+  test("two hard links whose names differ only in case are two entries: the rename is refused", async () => {
+    // On a filesystem that keeps case these are separate names for one file. rename() from
+    // one to the other does nothing and reports success, so it must not pass for a case-only rename.
+    await fill("photo.JPG");
+    linkSync(join(dir, "photo.JPG"), join(dir, "photo.jpg"));
+    const res = await batch([["photo.JPG", "photo.jpg"]]);
+    expect(res.status).toBe(409);
+    expect((await post("rename", { from: join(dir, "photo.JPG"), to: join(dir, "photo.jpg") })).status).toBe(409);
+    expect(readdirSync(dir).sort()).toEqual(["photo.JPG", "photo.jpg"]);
+  });
+
+  test("on a filesystem that ignores case, A→b with B→C is a chain: B is renamed first", async () => {
+    await fill("A", "B");
+    // Stand in for a case-insensitive filesystem over the real folder: a name finds the entry
+    // spelled any way, and a rename onto a name another entry has in any case is refused.
+    const entryNamed = (path: string) => {
+      const found = readdirSync(dirname(path)).find(n => n.toLowerCase() === basename(path).toLowerCase());
+      if (!found) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      return join(dirname(path), found);
+    };
+    const lstat = spyOn(renameFs, "lstat").mockImplementation(async (path) => lstatSync(entryNamed(path)));
+    const move = spyOn(renameFs, "renameNoReplace").mockImplementation(async (from, to) => {
+      const clash = readdirSync(dir).some(n => n.toLowerCase() === basename(to).toLowerCase() && n !== basename(from));
+      if (clash) return "exists";
+      renameSync(from, to);
+      return "renamed";
+    });
+    try {
+      expect((await batch([["A", "b"], ["B", "C"]])).status).toBe(200);
+    } finally {
+      lstat.mockRestore();
+      move.mockRestore();
+    }
+    expect(await state()).toEqual(["C=B", "b=A"]);
+  });
+
+  test("on such a filesystem a case-only rename of an entry is allowed, a swap by case is not", async () => {
+    await fill("a", "b");
+    const entryNamed = (path: string) => {
+      const found = readdirSync(dirname(path)).find(n => n.toLowerCase() === basename(path).toLowerCase());
+      if (!found) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      return join(dirname(path), found);
+    };
+    const lstat = spyOn(renameFs, "lstat").mockImplementation(async (path) => lstatSync(entryNamed(path)));
+    try {
+      expect((await batch([["a", "B"], ["b", "A"]])).status).toBe(409);
+      expect((await batch([["a", "A"]])).status).toBe(200);
+    } finally {
+      lstat.mockRestore();
+    }
+    expect(await state()).toEqual(["A=a", "b=b"]);
+  });
 });
+

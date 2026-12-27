@@ -10,7 +10,7 @@
  * back the ones done if a later one fails, so it ends either all renamed or as it began
  * (short of a rename back failing too, which is reported by name).
  */
-import { lstat, rename } from "node:fs/promises";
+import { lstat, readdir, rename } from "node:fs/promises";
 import { constants } from "node:os";
 import { basename, dirname } from "node:path";
 import { entryNameProblem, renameOrder, type RenamePair } from "./entry-names";
@@ -36,15 +36,27 @@ function sameEntry(a: { dev: number; ino: number }, b: { dev: number; ino: numbe
 }
 
 /**
- * Whether `to` names the entry at `from` itself under another case, on a filesystem that
- * ignores case (APFS, exFAT): "photo.JPG" to "photo.jpg". The destination then "exists",
- * and is the entry being renamed. A hard link has the same inode under another name too,
- * so the names must also match apart from case.
+ * Whether `a` and `b` are two spellings of one directory entry, on a filesystem that ignores
+ * case (APFS, exFAT): "photo.JPG" and "photo.jpg". Renaming one to the other is then a
+ * case-only rename of the entry itself, although the destination "exists".
+ *
+ * The same inode is not enough: on a filesystem that keeps case, "photo.JPG" and "photo.jpg"
+ * can be two hard links to one file, and rename() between them does nothing and reports
+ * success. So the folder is listed as well: one entry is listed under one spelling only,
+ * two links under both.
  */
-async function isCaseOnlyRename(from: string, to: string): Promise<boolean> {
-  if (from === to || from.toLowerCase() !== to.toLowerCase()) return false;
-  const [a, b] = await Promise.all([lstat(from).catch(() => null), lstat(to).catch(() => null)]);
-  return a !== null && b !== null && sameEntry(a, b);
+async function isCaseAlias(a: string, b: string): Promise<boolean> {
+  if (a === b || a.toLowerCase() !== b.toLowerCase() || dirname(a) !== dirname(b)) return false;
+  const [sa, sb] = await Promise.all([renameFs.lstat(a).catch(() => null), renameFs.lstat(b).catch(() => null)]);
+  if (!sa || !sb || !sameEntry(sa, sb)) return false;
+  const names = await renameFs.readdir(dirname(a)).catch(() => null);
+  if (!names) return false;
+  return !(names.includes(basename(a)) && names.includes(basename(b)));
+}
+
+/** Whether something is at `path` (a link counts, whatever it points to). */
+function exists(path: string): Promise<boolean> {
+  return renameFs.lstat(path).then(() => true, () => false);
 }
 
 /**
@@ -52,6 +64,9 @@ async function isCaseOnlyRename(from: string, to: string): Promise<boolean> {
  * that fails half-way through a batch, say).
  */
 export const renameFs = {
+  lstat:   (path: string) => lstat(path),
+  readdir: (path: string) => readdir(path),
+
   /**
    * Rename `from` to `to` unless something is at `to`: "exists" leaves both untouched.
    * Other failures throw.
@@ -65,15 +80,13 @@ export const renameFs = {
     }
     if (atomic === "renamed") return atomic;
     if (atomic === "exists") {
-      if (!(await isCaseOnlyRename(from, to))) return "exists";
+      if (!(await isCaseAlias(from, to))) return "exists";
       await rename(from, to);
       return "renamed";
     }
     // No RENAME_NOREPLACE here (macOS, some network mounts): checked just before instead,
     // which leaves a moment in which a new entry at `to` would be replaced.
-    if (await lstat(to).then(() => true, () => false)) {
-      if (!(await isCaseOnlyRename(from, to))) return "exists";
-    }
+    if (await exists(to) && !(await isCaseAlias(from, to))) return "exists";
     await rename(from, to);
     return "renamed";
   },
@@ -134,22 +147,31 @@ export async function planRenameBatch(raw: readonly RenamePair[], guard: (path: 
     targets.add(p.to);
   }
 
-  const planned = renameOrder(pairs);
+  for (const p of pairs) {
+    if (!(await exists(p.from))) return { status: 404, error: `"${basename(p.from)}" no longer exists` };
+  }
+
+  /**
+   * Each new name that is an entry of the batch under another spelling (on a filesystem that
+   * ignores case, "b" is source "B"), by the source it is: that name is freed by the source's
+   * own rename, so the order must run that one first, as for an exact match.
+   */
+  const ownerOf = new Map<string, string>();
+  for (const p of pairs) {
+    if (sources.has(p.to) || !(await exists(p.to))) continue;
+    let owner: string | undefined;
+    for (const q of pairs) {
+      if (await isCaseAlias(q.from, p.to)) { owner = q.from; break; }
+    }
+    if (owner === undefined) return { status: 409, error: `"${basename(p.to)}" already exists` };
+    // Its own entry under another case is a case-only rename, which depends on nothing.
+    if (owner !== p.from) ownerOf.set(p.to, owner);
+  }
+
+  const planned = renameOrder(pairs.map(p => ({ from: p.from, to: ownerOf.get(p.to) ?? p.to })));
   if ("cycle" in planned) {
     const names = planned.cycle.map(p => `"${basename(p)}"`).join(", ");
     return { status: 409, error: `${names} would swap names. Rename one of them to another name first.` };
-  }
-
-  for (const p of pairs) {
-    if (!(await lstat(p.from).then(() => true, () => false))) {
-      return { status: 404, error: `"${basename(p.from)}" no longer exists` };
-    }
-  }
-  for (const p of pairs) {
-    if (sources.has(p.to)) continue;   // freed by its own rename, which the order runs first
-    if (await lstat(p.to).then(() => true, () => false) && !(await isCaseOnlyRename(p.from, p.to))) {
-      return { status: 409, error: `"${basename(p.to)}" already exists` };
-    }
   }
   return { pairs, order: planned.order };
 }
