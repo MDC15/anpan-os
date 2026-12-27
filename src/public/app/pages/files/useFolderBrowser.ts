@@ -74,7 +74,7 @@ export function useFolderBrowser(initialPath: string): FolderBrowser {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [failedPath, setFailedPath] = useState<string | null>(null);
-  const [history, setHistory] = useState<{ stack: string[]; idx: number }>({ stack: [], idx: -1 });
+  const [history, setHistory] = useState<BrowseHistory>({ stack: [], idx: -1 });
 
   /** Counts requests: only the newest may change what is shown. */
   const requestRef = useRef(0);
@@ -84,9 +84,10 @@ export function useFolderBrowser(initialPath: string): FolderBrowser {
 
   /**
    * Show `target`: from the cache at once when it is there, then as the server answers.
-   * `record` says what happens to the history once it is shown.
+   * `record` says what happens to the history once it is shown (see nextHistory); nothing
+   * happens to it when it is not, so a Back to a folder that fails leaves the history as it was.
    */
-  const open = useCallback(async (target: string, record: "push" | "keep"): Promise<boolean> => {
+  const open = useCallback(async (target: string, record: HistoryRecord): Promise<boolean> => {
     const key = normalizePath(target);
     const id = ++requestRef.current;
     const cached = listingCache.get(key);
@@ -98,16 +99,19 @@ export function useFolderBrowser(initialPath: string): FolderBrowser {
       setFailedPath(null);
       errorRef.current = "";
     };
-    if (cached) show(cached.entries);
-    else setLoading(true);
-    if (record === "push" && cached) pushHistory(setHistory, key);
+    // A listing to show means nothing is loading, whatever an earlier request left behind.
+    setLoading(!cached);
+    if (cached) {
+      show(cached.entries);
+      setHistory(h => nextHistory(h, record, key));
+    }
 
     const answer = await fetchListing(key);
     if (id !== requestRef.current) return "entries" in answer;
     setLoading(false);
     if ("entries" in answer) {
       show(answer.entries);
-      if (record === "push" && !cached) pushHistory(setHistory, key);
+      if (!cached) setHistory(h => nextHistory(h, record, key));
       return true;
     }
     setError(answer.error);
@@ -124,14 +128,12 @@ export function useFolderBrowser(initialPath: string): FolderBrowser {
   const back = () => {
     if (history.idx <= 0) return;
     const idx = history.idx - 1;
-    setHistory(h => ({ ...h, idx }));
-    void open(history.stack[idx]!, "keep");
+    void open(history.stack[idx]!, { idx });
   };
   const forward = () => {
     if (history.idx >= history.stack.length - 1) return;
     const idx = history.idx + 1;
-    setHistory(h => ({ ...h, idx }));
-    void open(history.stack[idx]!, "keep");
+    void open(history.stack[idx]!, { idx });
   };
 
   return {
@@ -147,11 +149,22 @@ export function useFolderBrowser(initialPath: string): FolderBrowser {
   };
 }
 
-/** Add `path` after the current place in the history, dropping what was ahead of it. */
-function pushHistory(set: React.Dispatch<React.SetStateAction<{ stack: string[]; idx: number }>>, path: string): void {
-  set(({ stack, idx }) => {
-    if (stack[idx] === path) return { stack, idx };
-    const next = [...stack.slice(0, idx + 1), path];
-    return { stack: next, idx: next.length - 1 };
-  });
+/** A browser's history: the folders visited, and where in them it is. */
+export interface BrowseHistory { stack: string[]; idx: number }
+
+/**
+ * What a shown folder does to the history: "push" adds it after the current place, dropping
+ * what was ahead (not twice in a row); `{ idx }` moves to that place (Back, Forward); "keep"
+ * leaves it (a refresh).
+ */
+export type HistoryRecord = "push" | "keep" | { idx: number };
+
+/** The history once `path` has been shown with `record`. */
+export function nextHistory(history: BrowseHistory, record: HistoryRecord, path: string): BrowseHistory {
+  if (record === "keep") return history;
+  if (record !== "push") return record.idx === history.idx ? history : { ...history, idx: record.idx };
+  const { stack, idx } = history;
+  if (stack[idx] === path) return history;
+  const next = [...stack.slice(0, idx + 1), path];
+  return { stack: next, idx: next.length - 1 };
 }

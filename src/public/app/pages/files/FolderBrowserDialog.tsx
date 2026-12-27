@@ -256,6 +256,7 @@ export function FolderBrowserDialog({ title, initialPath, mode = "dir", verb, re
                   setPicked(made);
                   listboxRef.current?.focus();
                 }}
+                onMadeAfterCancel={() => void browser.refresh()}
               />
             )}
             {browser.loading && browser.entries.length === 0 ? (
@@ -338,14 +339,22 @@ function BrowserRow({ id, entry, choosable, picked, deferred, onPick, onOpen }: 
 
 /**
  * Make a folder in `folder`: its name checked as it is typed (valid, and not taken), then
- * made on the server. `onDone` gets the new folder's path, or null when cancelled.
+ * made on the server. `onDone` gets the new folder's path, or null when cancelled. Cancelled
+ * (or gone) while the folder was being made, the form picks nothing when it is made: the
+ * user has moved on. `onMadeAfterCancel` then only lets the listing catch up.
  */
-function NewFolderForm({ folder, names, onDone }: { folder: string; names: string[]; onDone: (made: string | null) => void }) {
+function NewFolderForm({ folder, names, onDone, onMadeAfterCancel }: {
+  folder: string; names: string[]; onDone: (made: string | null) => void; onMadeAfterCancel: () => void;
+}) {
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const problem = name === "" ? null : entryNameProblem(name) ?? (names.includes(name) ? "An entry with this name already exists" : null);
   const hintId = useId();
+  /** Whether the form is still in use: false once cancelled or unmounted. */
+  const active = useRef(true);
+  useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
+  const cancel = () => { active.current = false; onDone(null); };
 
   const create = async () => {
     if (name === "" || problem || busy) return;
@@ -363,7 +372,8 @@ function NewFolderForm({ folder, names, onDone }: { folder: string; names: strin
     }
     // The Files page may be showing this folder: it is read again there too.
     await useFileStore.getState().refreshFolders([folder]);
-    onDone(normalizePath(path));
+    if (active.current) onDone(normalizePath(path));
+    else onMadeAfterCancel();
   };
 
   return (
@@ -372,7 +382,7 @@ function NewFolderForm({ folder, names, onDone }: { folder: string; names: strin
         autoFocus
         value={name}
         onChange={(e) => { setName(e.target.value); setFailure(null); }}
-        onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onDone(null); } }}
+        onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); cancel(); } }}
         placeholder="New folder name"
         aria-label="New folder name"
         aria-invalid={problem || failure ? true : undefined}
@@ -385,7 +395,7 @@ function NewFolderForm({ folder, names, onDone }: { folder: string; names: strin
         className="px-3 py-1.5 pointer-coarse:min-h-11 rounded-lg text-xs font-medium bg-gray-700 hover:bg-gray-600 text-white disabled:opacity-40">
         {busy ? "Making…" : "Make folder"}
       </button>
-      <button type="button" onClick={() => onDone(null)} className="px-2 py-1.5 pointer-coarse:min-h-11 text-xs text-gray-400 hover:text-white">
+      <button type="button" onClick={cancel} className="px-2 py-1.5 pointer-coarse:min-h-11 text-xs text-gray-400 hover:text-white">
         Cancel
       </button>
       <p id={hintId} aria-live="polite" className="basis-full text-xs text-red-400 empty:hidden">{failure ?? problem ?? ""}</p>

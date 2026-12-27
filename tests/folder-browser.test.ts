@@ -58,3 +58,20 @@ describe("fetchListing", () => {
     expect(listingCache.get("/fb")).toBeUndefined();
   });
 });
+
+describe("the folder browser's history", () => {
+  test("a shown folder is pushed after the current place, dropping what was ahead", async () => {
+    const { nextHistory } = await import("../src/public/app/pages/files/useFolderBrowser");
+    const h = { stack: ["/a", "/b", "/c"], idx: 1 };
+    expect(nextHistory(h, "push", "/x")).toEqual({ stack: ["/a", "/b", "/x"], idx: 2 });
+    expect(nextHistory(h, "push", "/b")).toBe(h);   // not twice in a row
+    expect(nextHistory({ stack: [], idx: -1 }, "push", "/a")).toEqual({ stack: ["/a"], idx: 0 });
+  });
+
+  test("Back and Forward move only once their folder is shown; a refresh leaves the history", async () => {
+    const { nextHistory } = await import("../src/public/app/pages/files/useFolderBrowser");
+    const h = { stack: ["/a", "/b"], idx: 1 };
+    expect(nextHistory(h, { idx: 0 }, "/a")).toEqual({ stack: ["/a", "/b"], idx: 0 });
+    expect(nextHistory(h, "keep", "/b")).toBe(h);
+  });
+});
