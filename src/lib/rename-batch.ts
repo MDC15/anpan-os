@@ -47,8 +47,13 @@ function sameEntry(a: { dev: number; ino: number }, b: { dev: number; ino: numbe
  * success. So the folder is listed as well: one entry is listed under one spelling only,
  * two links under both.
  */
+/** Whether `a` and `b` are different spellings that are equal apart from case (as far as toLowerCase tells). */
+function differOnlyInCase(a: string, b: string): boolean {
+  return a !== b && a.toLowerCase() === b.toLowerCase();
+}
+
 async function isCaseAlias(a: string, b: string): Promise<boolean> {
-  if (a === b || a.toLowerCase() !== b.toLowerCase() || dirname(a) !== dirname(b)) return false;
+  if (!differOnlyInCase(a, b) || dirname(a) !== dirname(b)) return false;
   const [sa, sb] = await Promise.all([renameFs.lstat(a).catch(() => null), renameFs.lstat(b).catch(() => null)]);
   if (!sa || !sb || !sameEntry(sa, sb)) return false;
   const names = await renameFs.readdir(dirname(a)).catch(() => null);
@@ -72,7 +77,9 @@ async function folderIgnoresCase(folder: string): Promise<boolean> {
   // A Set, not names.includes: a folder of case pairs (photo.jpg beside PHOTO.JPG) would make
   // the scan quadratic in its size, on the request's own event loop.
   const listed = new Set(names);
-  const probe = names.find(n => swapCase(n) !== n && !listed.has(swapCase(n)));
+  // Only a name isCaseAlias can test: "ß" swaps to "SS" and "ς" to "Σ", which toLowerCase
+  // does not bring back, and would read a folder that ignores case as one that keeps it.
+  const probe = names.find(n => differOnlyInCase(n, swapCase(n)) && !listed.has(swapCase(n)));
   if (probe === undefined) return false;
   return isCaseAlias(join(folder, probe), join(folder, swapCase(probe)));
 }
@@ -170,9 +177,10 @@ export async function planRenameBatch(raw: readonly RenamePair[], guard: (path: 
   const targets = new Set<string>();
   for (const p of pairs) {
     if (p.from === p.to) return { status: 400, error: `"${basename(p.from)}" keeps its name` };
-    if (sources.has(p.from)) return { status: 400, error: `"${basename(p.from)}" is listed twice` };
+    // Under the folder's rule too: in one that ignores case, "A" and "a" are one entry.
+    if (sources.has(nameKey(p.from))) return { status: 400, error: `"${basename(p.from)}" is listed twice` };
     if (targets.has(nameKey(p.to))) return { status: 400, error: `Two entries would be named "${basename(p.to)}"` };
-    sources.add(p.from);
+    sources.add(nameKey(p.from));
     targets.add(nameKey(p.to));
   }
 
@@ -186,8 +194,9 @@ export async function planRenameBatch(raw: readonly RenamePair[], guard: (path: 
    * own rename, so the order must run that one first, as for an exact match.
    */
   const ownerOf = new Map<string, string>();
+  const exactSources = new Set(pairs.map(p => p.from));
   for (const p of pairs) {
-    if (sources.has(p.to) || !(await exists(p.to))) continue;
+    if (exactSources.has(p.to) || !(await exists(p.to))) continue;
     let owner: string | undefined;
     for (const q of pairs) {
       if (await isCaseAlias(q.from, p.to)) { owner = q.from; break; }

@@ -107,3 +107,24 @@ describe("fetchListing after the folder was forgotten mid-read", () => {
   });
 });
 
+describe("fetchListing when the second read is refused too", () => {
+  const realFetch = globalThis.fetch;
+  afterAll(async () => {
+    globalThis.fetch = realFetch;
+    (await import("../src/public/app/pages/files/listing-cache")).listingCache.clear();
+  });
+
+  test("its entries are not shown as current: it says the folder changed", async () => {
+    const { fetchListing } = await import("../src/public/app/pages/files/useFolderBrowser");
+    const { listingCache } = await import("../src/public/app/pages/files/listing-cache");
+    globalThis.fetch = (async () => {
+      // The folder changes during every read.
+      listingCache.invalidate("/fy");
+      return Response.json([{ name: "stale.txt", path: "/fy/stale.txt", isDir: false }]);
+    }) as unknown as typeof fetch;
+    const answer = await fetchListing("/fy");
+    expect("error" in answer && answer.error).toContain("changed while it was being read");
+    expect(listingCache.get("/fy")).toBeUndefined();
+  });
+});
+

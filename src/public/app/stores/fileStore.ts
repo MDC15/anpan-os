@@ -1105,25 +1105,33 @@ export const useFileStore = create<FileState>((set, get) => ({
       if (!data) { finish("No stream received"); return false; }
 
       let ok = false;
+      /** Whether the stream said how it ended: done, or why it stopped. */
+      let ended = false;
       for await (const event of data as AsyncIterable<SSEEvent>) {
         const m = event.data;
         if (!m) continue;
         if (m.log !== undefined) {
           set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, logs: [...s.opProgress.logs, m.log!] } : null }));
         } else if (m.ok) {
-          ok = true;
+          ok = ended = true;
           if (op === "move") dropFromCutClipboard(paths);
           await refresh();
           finish();
         } else if (m.error) {
+          ended = true;
           // Part of it may have been done before it stopped: the folders are read again.
           await refresh();
           finish(m.error);
         }
       }
+      // The stream closed without saying how it ended (the connection dropped, a proxy cut
+      // it): part of it may have run. The folders are read again and the dialog says so.
+      if (!ended) { await refresh(); finish(lostTransfer(op)); }
       return ok;
     } catch (err) {
-      finish(err instanceof Error ? err.message : String(err));
+      // The stream broke while being read: as above, nothing says how far it got.
+      await refresh().catch(() => {});
+      finish(`${lostTransfer(op)} (${err instanceof Error ? err.message : String(err)})`);
       return false;
     }
   },
@@ -1481,6 +1489,11 @@ function dropFromCutClipboard(paths: readonly string[]): void {
   if (left.length !== clipboard.paths.length) {
     useFileStore.setState({ clipboard: left.length ? { ...clipboard, paths: left } : null });
   }
+}
+
+/** What the progress dialog says when a copy or move stream ended without saying how it went. */
+function lostTransfer(op: "copy" | "move"): string {
+  return `The connection was lost before the ${op} said it had finished: the result is unknown. The folders have been read again; check them.`;
 }
 
 /** The statuses /rename-batch refuses a batch with before renaming anything (without a report). */

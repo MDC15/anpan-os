@@ -332,5 +332,49 @@ describe("POST /rename-batch", () => {
     await fill("a", "b");
     expect((await batch([["a", "Photo"], ["b", "photo"]])).status).toBe(caseSensitiveTmp ? 200 : 400);
   });
+
+  test("the case probe passes over a name whose swapped case toLowerCase does not undo (ß)", async () => {
+    // "ß" swaps to "SS", whose lower case is "ss": it cannot tell whether the folder ignores
+    // case, and taking it as the probe would read this folder as one that keeps case.
+    await fill("ß", "a", "b");
+    const entryNamed = (path: string) => {
+      const found = readdirSync(dirname(path)).find(n => n.toLowerCase() === basename(path).toLowerCase());
+      if (!found) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      return join(dirname(path), found);
+    };
+    const readdir = spyOn(renameFs, "readdir").mockImplementation(async () => ["ß", "a", "b"]);
+    const lstat = spyOn(renameFs, "lstat").mockImplementation(async (path) => lstatSync(entryNamed(path)));
+    const move = spyOn(renameFs, "renameNoReplace");
+    try {
+      const res = await batch([["a", "Photo"], ["b", "photo"]]);
+      expect(res.status).toBe(400);
+      expect(move).not.toHaveBeenCalled();
+    } finally {
+      readdir.mockRestore();
+      lstat.mockRestore();
+      move.mockRestore();
+    }
+  });
+
+  test("in a folder that ignores case, two spellings of one entry are one source, listed twice", async () => {
+    await fill("a", "b");
+    const entryNamed = (path: string) => {
+      const found = readdirSync(dirname(path)).find(n => n.toLowerCase() === basename(path).toLowerCase());
+      if (!found) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      return join(dirname(path), found);
+    };
+    const lstat = spyOn(renameFs, "lstat").mockImplementation(async (path) => lstatSync(entryNamed(path)));
+    const move = spyOn(renameFs, "renameNoReplace");
+    try {
+      const res = await batch([["a", "x"], ["A", "y"]]);
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toBe('"A" is listed twice');
+      expect(move).not.toHaveBeenCalled();
+    } finally {
+      lstat.mockRestore();
+      move.mockRestore();
+    }
+    expect(await state()).toEqual(["a=a", "b=b"]);
+  });
 });
 

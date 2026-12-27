@@ -122,3 +122,21 @@ test("a destination the server refuses as not a folder is said so", async () => 
   }
   expect(useFileStore.getState().opProgress?.error).toContain("not a folder");
 });
+
+test("a stream that ends without saying how is an unknown outcome: the folders are read again", async () => {
+  const { useFileStore, listingCache } = await load();
+  contents.set("/u-src", [entry("/u-src", "f")]);
+  contents.set("/u-dst", []);
+  await useFileStore.getState().navigateTo("/u-dst");
+  await useFileStore.getState().navigateTo("/u-src");
+  expect(listingCache.get("/u-dst")).toBeDefined();
+  const before = listCount.get("/u-src") ?? 0;
+  answer = [{ log: "moving f" }];   // and then the stream just ends
+  expect(await useFileStore.getState().transfer("move", ["/u-src/f"], "/u-dst")).toBe(false);
+  const progress = useFileStore.getState().opProgress;
+  expect(progress?.done).toBe(true);
+  expect(progress?.error).toContain("the result is unknown");
+  expect(listCount.get("/u-src")).toBeGreaterThan(before);
+  expect(listingCache.get("/u-dst")).toBeUndefined();
+});
+

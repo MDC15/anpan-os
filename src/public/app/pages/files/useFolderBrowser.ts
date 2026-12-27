@@ -41,8 +41,12 @@ async function readAgain(path: string): Promise<ListingAnswer> {
     return { error: (error.value as { error?: string } | null)?.error ?? `Cannot open "${path}"` };
   }
   const entries = sortEntries(data as unknown as FileEntry[]);
-  listingCache.set(path, entries, readAt);
-  return { entries };
+  if (listingCache.set(path, entries, readAt)) return { entries };
+  // Refused again: a newer listing is held (shown instead), or the folder changed during this
+  // read too. Not shown as current: it says so, and Refresh reads it once more.
+  const newer = listingCache.get(path);
+  if (newer && newer.readAt > readAt) return { entries: newer.entries };
+  return { error: "The folder changed while it was being read. Refresh to see it as it is now." };
 }
 
 /** The state of one folder browser, and what it can do. */
