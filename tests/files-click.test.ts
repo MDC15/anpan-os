@@ -80,6 +80,8 @@ describe("the store's anchor", () => {
 
   test("Ctrl+click moves the anchor; clearing the selection drops it", async () => {
     const { useFileStore } = await import("../src/public/app/stores/fileStore");
+    // Its own listing: the test must pass when run on its own, not only after the one above.
+    useFileStore.setState({ entries: ["a", "b", ".c", "d", "e"].map(entry), showHidden: false, filterQuery: "", selectedPaths: new Set(), selectionAnchor: null });
     const s = useFileStore.getState;
     s().selectOnly("/d/a");
     s().toggleSelect("/d/d");

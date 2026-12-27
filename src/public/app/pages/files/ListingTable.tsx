@@ -106,7 +106,9 @@ export function ListingTable(props: RowProps) {
             >
               {/* The whole cell toggles the checkbox: on a touch screen, where a tap on the row
                   opens it, this is how an entry is selected, and the checkbox alone is small. */}
-              <label role="cell" className="self-stretch py-2 pr-3 flex items-center cursor-pointer" onClick={(e) => e.stopPropagation()}>
+              <label role="cell" className="self-stretch py-2 pr-3 flex items-center cursor-pointer" onClick={(e) => e.stopPropagation()}
+                // A double-click is its own event: stopping the click does not stop it from opening the entry.
+                onDoubleClick={(e) => e.stopPropagation()}>
                 <input type="checkbox" checked={isSelected}
                   onChange={() => onToggleSelect(entry.path)}
                   aria-label={`Select ${entry.name}`}

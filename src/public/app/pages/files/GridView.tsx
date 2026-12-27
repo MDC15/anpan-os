@@ -46,6 +46,8 @@ export function GridView(props: RowProps) {
               <input type="checkbox" checked={isSelected}
                 onChange={() => onToggleSelect(entry.path)}
                 onClick={(e) => e.stopPropagation()}
+                // A double-click is its own event: stopping the click does not stop it from opening the entry.
+                onDoubleClick={(e) => e.stopPropagation()}
                 className={`absolute top-1.5 left-1.5 w-3.5 h-3.5 pointer-coarse:w-5 pointer-coarse:h-5 rounded accent-blue-500 cursor-pointer transition-opacity ${
                   anySelected ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 no-hover:opacity-100 focus-visible:opacity-100"
                 }`}

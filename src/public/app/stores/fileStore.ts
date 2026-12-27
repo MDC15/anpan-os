@@ -688,8 +688,9 @@ export const useFileStore = create<FileState>((set, get) => ({
     const navigation = opts?.navigation === true;
     const revalidate = !navigation && opts?.revalidate === true;
     const background = !navigation && (opts?.background === true || revalidate);
+    /** Stale once another navigation starts: an answer to this one is then not acted on. */
+    const navToken = navigation ? listings.navigate() : null;
     if (navigation) {
-      listings.navigate();
       const cached = listingCache.get(trimmed);
       if (cached) {
         // Shown at once, settling this navigation (and dropping any other on its way), then
@@ -698,9 +699,11 @@ export const useFileStore = create<FileState>((set, get) => ({
         showListing(trimmed, cached.entries, cached.readAt, false, true);
         set({ loadingDir: false });
         const check = get().loadDirContent(trimmed, { revalidate: true });
-        if (opts?.validate) return check;
-        void check;
-        return "shown";
+        if (!opts?.validate) { void check; return "shown"; }
+        // A validation answers the navigation it was part of: once another has started (even
+        // back to this same folder), its failure must not send the user elsewhere.
+        const result = await check;
+        return navToken && !listings.current(navToken) ? "superseded" : result;
       }
       wantedPath = trimmed;
     }
@@ -729,6 +732,8 @@ export const useFileStore = create<FileState>((set, get) => ({
       if (listed) listingCache.set(trimmed, listed, startedAt);
       else listingCache.invalidate(trimmed);
       if (!owns()) return "superseded";
+      // Another navigation started since, even back to this same folder: this one is over.
+      if (navToken && !listings.current(navToken)) return "superseded";
       if (!listed) {
         const reason = (error?.value as { error?: string } | undefined)?.error ?? `Cannot open "${trimmed}"`;
         // A folder shown from the cache that can no longer be read: say so, as opening it would.

@@ -198,6 +198,31 @@ test("Home to a configured start folder that is cached but gone falls back to th
   useFileStore.setState({ fileBrowserConfig: { startPath: "", persistLastPath: false, lastPath: "", bookmarks: [] } });
 });
 
+test("a start folder's late failed check does not override a navigation made after it", async () => {
+  const { useFileStore } = await store();
+  contents.set("/start", [entry("/start", "s")]);
+  contents.set("/other", [entry("/other", "o")]);
+  contents.set("/home/me", [entry("/home/me", "h")]);
+  for (const dir of ["/start", "/other", "/home/me"]) await useFileStore.getState().navigateTo(dir);
+  useFileStore.setState({
+    configLoaded: true, homeLoaded: true, homePath: "/home/me",
+    fileBrowserConfig: { startPath: "/start", persistLastPath: false, lastPath: "", bookmarks: [] },
+  });
+  // Home's check of the start folder reads it as gone, and is held in flight.
+  contents.delete("/start");
+  const release = holdNext("/start");
+  const home = useFileStore.getState().goHome();
+  expect(await waitFor(() => !gates.has("/start"), 2000)).toBe(true);
+  // Meanwhile the folder is back, and the user goes elsewhere and back to it.
+  contents.set("/start", [entry("/start", "s")]);
+  await useFileStore.getState().navigateTo("/other");
+  await useFileStore.getState().navigateTo("/start");
+  release();
+  await home;
+  expect(useFileStore.getState().currentPath).toBe("/start");
+  useFileStore.setState({ fileBrowserConfig: { startPath: "", persistLastPath: false, lastPath: "", bookmarks: [] } });
+});
+
 test("moving to another folder drops the Shift+click anchor", async () => {
   const { useFileStore } = await store();
   contents.set("/n1", [entry("/n1", "a")]);
