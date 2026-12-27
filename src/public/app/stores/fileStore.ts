@@ -1090,7 +1090,13 @@ export const useFileStore = create<FileState>((set, get) => ({
         : (api.api.files as unknown as { move: { post: (b: { sources: string[]; destination: string }) => Promise<{ data: unknown; error: unknown }> } }).move;
 
       const { data, error } = await endpoint.post({ sources: paths, destination });
-      if (error) { finish((error as { value?: { error?: string } }).value?.error ?? "Request failed"); return false; }
+      if (error) {
+        const { status, value } = error as { status?: number; value?: { error?: string } };
+        // A refused stream's own message does not reach here (Eden reads an error's body as
+        // JSON); 409 is the routes' refusal of a destination that is not a folder now.
+        finish(value?.error ?? (status === 409 ? "The destination is not a folder, or no longer exists" : "Request failed"));
+        return false;
+      }
       if (!data) { finish("No stream received"); return false; }
 
       let ok = false;

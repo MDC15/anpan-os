@@ -358,6 +358,20 @@ function isBinaryContent(bytes: Uint8Array): boolean {
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
+/**
+ * Why `destination` cannot take a copy or a move, or null when it can: it must be a folder
+ * that exists now. cp, mv and rsync given a path that is not a folder take it as the new name
+ * of the source instead (replacing a file there), so a stale choice, or a folder replaced by a
+ * file since, would rename or overwrite rather than put the source inside it. Followed
+ * through links, as the guard has already resolved them within the root.
+ */
+async function destinationProblem(destination: string): Promise<string | null> {
+  const st = await stat(destination).catch(() => null);
+  if (!st) return `The destination folder no longer exists: ${destination}`;
+  if (!st.isDirectory()) return `The destination is not a folder: ${destination}`;
+  return null;
+}
+
 // ─── Plugin ───────────────────────────────────────────────────────────────────
 
 
@@ -1282,7 +1296,7 @@ export function filesPlugin(jwtSecret: string) {
     // POST /api/files/copy — SSE streaming copy (rsync or cp fallback)
     .post(
       "/copy",
-      async function*({ body, request }) {
+      async function*({ body, request, set }) {
         let sources: string[];
         let destination: string;
         try {
@@ -1290,6 +1304,12 @@ export function filesPlugin(jwtSecret: string) {
           destination = guardPath(body.destination);
         } catch {
           yield sse({ data: { error: "Access denied" } satisfies SSEMsg });
+          return;
+        }
+        const notFolder = await destinationProblem(destination);
+        if (notFolder) {
+          set.status = 409;
+          yield sse({ data: { error: notFolder } satisfies SSEMsg });
           return;
         }
 
@@ -1333,6 +1353,9 @@ export function filesPlugin(jwtSecret: string) {
 
             for (const src of sources) {
               if (aborted) return;
+              // Checked again before each: the folder may have gone, or become a file, since.
+              const gone = await destinationProblem(destination);
+              if (gone) { await agg.push({ error: gone }); agg.end(); return; }
               // Same stale-clipboard case as move: name the missing file rather than
               // letting rsync report it as an opaque exit code.
               if (!(await stat(src).catch(() => null))) {
@@ -1376,7 +1399,7 @@ export function filesPlugin(jwtSecret: string) {
     // POST /api/files/move — SSE streaming move (same-device: mv; cross-device: rsync/cp+rm)
     .post(
       "/move",
-      async function*({ body, request }) {
+      async function*({ body, request, set }) {
         let sources: string[];
         let destination: string;
         try {
@@ -1384,6 +1407,12 @@ export function filesPlugin(jwtSecret: string) {
           destination = guardPath(body.destination);
         } catch {
           yield sse({ data: { error: "Access denied" } satisfies SSEMsg });
+          return;
+        }
+        const notFolder = await destinationProblem(destination);
+        if (notFolder) {
+          set.status = 409;
+          yield sse({ data: { error: notFolder } satisfies SSEMsg });
           return;
         }
 
@@ -1420,6 +1449,9 @@ export function filesPlugin(jwtSecret: string) {
 
             for (const src of sources) {
               if (aborted) return;
+              // Checked again before each: the folder may have gone, or become a file, since.
+              const gone = await destinationProblem(destination);
+              if (gone) { await agg.push({ error: gone }); agg.end(); return; }
               const [srcStat, destStat] = await Promise.all([
                 stat(src).catch(() => null),
                 stat(destination).catch(() => null),

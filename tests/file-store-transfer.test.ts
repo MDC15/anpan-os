@@ -109,3 +109,16 @@ test("a copy into a folder holding one of the same name forgets what was kept in
   expect(await useFileStore.getState().transfer("copy", ["/src/album"], "/dst")).toBe(true);
   expect(listingCache.get("/dst/album")).toBeUndefined();
 });
+
+test("a destination the server refuses as not a folder is said so", async () => {
+  const { useFileStore } = await load();
+  const original = globalThis.fetch;
+  globalThis.fetch = (async () => new Response('data: {"error":"The destination is not a folder: /dst/f"}\n\n',
+    { status: 409, headers: { "content-type": "text/event-stream" } })) as unknown as typeof fetch;
+  try {
+    expect(await useFileStore.getState().transfer("copy", ["/src/b"], "/dst/f")).toBe(false);
+  } finally {
+    globalThis.fetch = original;
+  }
+  expect(useFileStore.getState().opProgress?.error).toContain("not a folder");
+});
