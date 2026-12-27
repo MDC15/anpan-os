@@ -164,3 +164,36 @@ test("a rename forgets what was kept inside a renamed folder", async () => {
   expect(failure).toBeNull();
   expect(listingCache.paths()).toEqual(["/r"]);
 });
+
+test("a folder opened after one that failed leaves that failure behind, cached or not", async () => {
+  const { useFileStore } = await store();
+  contents.set("/e1", [entry("/e1", "x")]);
+  contents.set("/e2", [entry("/e2", "y")]);
+  await useFileStore.getState().navigateTo("/e1");
+  expect(await useFileStore.getState().loadDirContent("/nowhere", { navigation: true })).toBe("failed");
+  expect(useFileStore.getState().navError).not.toBe("");
+  await useFileStore.getState().navigateTo("/e2");
+  expect(useFileStore.getState().navError).toBe("");
+
+  expect(await useFileStore.getState().loadDirContent("/nowhere", { navigation: true })).toBe("failed");
+  await useFileStore.getState().loadDirContent("/e1", { navigation: true });   // from the cache
+  expect(useFileStore.getState().navError).toBe("");
+});
+
+test("Home to a configured start folder that is cached but gone falls back to the home folder", async () => {
+  const { useFileStore } = await store();
+  contents.set("/start", [entry("/start", "s")]);
+  contents.set("/home/me", [entry("/home/me", "h")]);
+  await useFileStore.getState().navigateTo("/start");
+  await useFileStore.getState().navigateTo("/home/me");
+  contents.delete("/start");
+  useFileStore.setState({
+    configLoaded: true, homeLoaded: true, homePath: "/home/me",
+    fileBrowserConfig: { startPath: "/start", persistLastPath: false, lastPath: "", bookmarks: [] },
+  });
+
+  await useFileStore.getState().goHome();
+  expect(useFileStore.getState().currentPath).toBe("/home/me");
+  expect(useFileStore.getState().navError).toBe("");
+  useFileStore.setState({ fileBrowserConfig: { startPath: "", persistLastPath: false, lastPath: "", bookmarks: [] } });
+});

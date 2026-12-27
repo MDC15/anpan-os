@@ -314,9 +314,11 @@ interface FileState {
    *
    * A navigation to a folder held in the listing cache shows that listing at once and
    * answers "shown", then reads the folder again with `revalidate`: a background refresh
-   * that, should the folder no longer be readable, says so in `navError`.
+   * that, should the folder no longer be readable, says so in `navError`. With `validate`
+   * (a configured start folder, which falls back to home when it cannot be opened) the
+   * cached listing still shows at once, but the answer is that re-read's.
    */
-  loadDirContent:   (path: string, opts?: { navigation?: boolean; background?: boolean; revalidate?: boolean }) => Promise<ListingResult>;
+  loadDirContent:   (path: string, opts?: { navigation?: boolean; background?: boolean; revalidate?: boolean; validate?: boolean }) => Promise<ListingResult>;
   navigateTo:       (path: string) => Promise<void>;
   /** Go to the Home folder: the configured start path when set, else the user's home (see `homeFolder`). */
   goHome:           () => Promise<void>;
@@ -628,7 +630,9 @@ export const useFileStore = create<FileState>((set, get) => ({
         // failure fall back to homePath and warn the user. Overtaken by a folder opened
         // meanwhile, it is neither a failure nor a reason to go home: that folder stays.
         const tryNavigate = async (path: string, label: string): Promise<boolean> => {
-          const result = await get().loadDirContent(path, { navigation: true });
+          // Validated: a listing kept from before shows at once, but only the server's answer
+          // says the folder can still be opened.
+          const result = await get().loadDirContent(path, { navigation: true, validate: true });
           if (result === "failed") {
             set({ navError: "" });
             useToastStore.getState().push(`Configured ${label} "${path}" is inaccessible — returning to home`, "error");
@@ -677,9 +681,11 @@ export const useFileStore = create<FileState>((set, get) => ({
         // Shown at once, settling this navigation (and dropping any other on its way), then
         // read again in the background: the user sees the folder without waiting for it.
         wantedPath = null;
-        showListing(trimmed, cached.entries, cached.readAt, false);
+        showListing(trimmed, cached.entries, cached.readAt, false, true);
         set({ loadingDir: false });
-        void get().loadDirContent(trimmed, { revalidate: true });
+        const check = get().loadDirContent(trimmed, { revalidate: true });
+        if (opts?.validate) return check;
+        void check;
         return "shown";
       }
       wantedPath = trimmed;
@@ -721,7 +727,7 @@ export const useFileStore = create<FileState>((set, get) => ({
       // A newer listing of this same folder is already on screen (a job's refresh that
       // answered first): this older answer read the folder earlier and must not replace it.
       if (displayed.path === trimmed && displayed.startedAt > startedAt) return "shown";
-      showListing(trimmed, listed, startedAt, background);
+      showListing(trimmed, listed, startedAt, background, navigation);
       // A job that wrote here ended after this listing set off: read the folder once more.
       // The refresh is dropped like any other if the user has moved on by the time it returns.
       if ((jobEndedIn.get(trimmed) ?? 0) > startedAt) void get().loadDirContent(trimmed, { background: true });
@@ -757,7 +763,7 @@ export const useFileStore = create<FileState>((set, get) => ({
     if (startPath.trim()) {
       if (!listings.current(mine)) return;
       // A start path that is gone, or no longer allowed, leaves Home at the home folder.
-      if (await openFolder(startPath) !== "failed") return;
+      if (await openFolder(startPath, { validate: true }) !== "failed") return;
       set({ navError: "" });
       useToastStore.getState().push(`Configured start path "${startPath}" is inaccessible — returning to home`, "error");
       mine = listings.mark();
@@ -1338,7 +1344,7 @@ export type { FileState };
  * what is checked, where it is still listed: it runs on its own (a job finished) and may land
  * while a context menu acts on those entries. Anything else starts with nothing checked.
  */
-function showListing(path: string, entries: FileEntry[], readAt: number, background: boolean): void {
+function showListing(path: string, entries: FileEntry[], readAt: number, background: boolean, navigation = false): void {
   const state = useFileStore.getState();
   const samePath = state.currentPath === path;
   const listed = new Set(entries.map(e => e.path));
@@ -1349,17 +1355,21 @@ function showListing(path: string, entries: FileEntry[], readAt: number, backgro
     entries, currentPath: path,
     selectedPaths,
     ...(samePath ? {} : { filterQuery: "" }),
+    // A folder the user moved to: an error left from an earlier move is no longer about where
+    // they are. A refresh leaves it (the user may not have read it yet); a re-read of a cached
+    // folder that fails afterwards sets its own.
+    ...(navigation ? { navError: "" } : {}),
   });
   displayed = { path, startedAt: readAt };
 }
 
 /** Open `path`, keeping it in the history and as the last path once it is shown. */
-async function openFolder(path: string): Promise<ListingResult> {
+async function openFolder(path: string, opts?: { validate?: boolean }): Promise<ListingResult> {
   // Not trimmed: a folder's own path (a breadcrumb, the history, a bookmark) is exact, and a
   // name may end in a space. The address bar trims what was typed, before it gets here.
   const trimmed = normalizePath(path);
   const { loadDirContent, updateLastPath } = useFileStore.getState();
-  const outcome = await loadDirContent(trimmed, { navigation: true });
+  const outcome = await loadDirContent(trimmed, { navigation: true, validate: opts?.validate });
   // Overtaken, it is not where the user is: kept out of the history and the last path.
   if (outcome !== "shown") return outcome;
   useFileStore.setState((state) => {
