@@ -352,6 +352,12 @@ interface FileState {
   setClipboard:          (op: "copy" | "cut", paths: string[]) => void;
   clearClipboard:        () => void;
   pasteClipboard:        (destination: string) => Promise<void>;
+  /**
+   * Copy or move `paths` into `destination` as the server's streamed copy and move do (the
+   * paste's way, with its progress dialog and its handling of names already there), then
+   * re-read what changed. Resolves to whether it all went through.
+   */
+  transfer:              (op: "copy" | "move", paths: string[], destination: string) => Promise<boolean>;
   calculateFolderSize:   (path: string) => Promise<void>;
   setOpProgress:   (v: FileState["opProgress"]) => void;
   /**
@@ -985,54 +991,58 @@ export const useFileStore = create<FileState>((set, get) => ({
   /** Clear the clipboard state. */
   clearClipboard: () => set({ clipboard: null }),
 
-  /**
-   * Execute the pending clipboard operation (copy or move) into `destination`,
-   * streaming progress via SSE and refreshing the destination directory on completion.
-   */
+  /** Paste what the clipboard holds into `destination`: a copy, or a move for what was cut. */
   pasteClipboard: async (destination) => {
     const { clipboard } = get();
     if (!clipboard) return;
+    const done = await get().transfer(clipboard.op === "copy" ? "copy" : "move", clipboard.paths, destination);
+    // What was cut is pasted once: the clipboard empties when the move went through.
+    if (done && clipboard.op === "cut" && get().clipboard === clipboard) set({ clipboard: null });
+  },
 
-    const title = clipboard.op === "copy"
-      ? `Copying ${clipboard.paths.length} item(s)…`
-      : `Moving ${clipboard.paths.length} item(s)…`;
-
+  transfer: async (op, paths, destination) => {
+    if (paths.length === 0) return false;
+    const title = op === "copy" ? `Copying ${paths.length} item(s)…` : `Moving ${paths.length} item(s)…`;
     set({ opProgress: { title, logs: [], done: false, error: "" } });
 
     type SSEEvent = { data: { log?: string; ok?: boolean; error?: string } };
+    const finish = (error = "") => set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, done: true, error } : null }));
+    /** Re-read what changed: the destination, and for a move the folders taken from (and those moved). */
+    const refresh = () => {
+      const moved = op === "move" ? paths : [];
+      return refreshAfterChange([destination, ...moved.map(parentPath)], moved);
+    };
 
     try {
-      const endpoint = clipboard.op === "copy"
+      const endpoint = op === "copy"
         ? (api.api.files as unknown as { copy: { post: (b: { sources: string[]; destination: string }) => Promise<{ data: unknown; error: unknown }> } }).copy
         : (api.api.files as unknown as { move: { post: (b: { sources: string[]; destination: string }) => Promise<{ data: unknown; error: unknown }> } }).move;
 
-      const { data, error } = await endpoint.post({ sources: clipboard.paths, destination });
-      if (error) {
-        set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, done: true, error: (error as { value?: { error?: string } }).value?.error ?? "Request failed" } : null }));
-        return;
-      }
-      if (!data) {
-        set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, done: true, error: "No stream received" } : null }));
-        return;
-      }
+      const { data, error } = await endpoint.post({ sources: paths, destination });
+      if (error) { finish((error as { value?: { error?: string } }).value?.error ?? "Request failed"); return false; }
+      if (!data) { finish("No stream received"); return false; }
 
+      let ok = false;
       for await (const event of data as AsyncIterable<SSEEvent>) {
         const m = event.data;
         if (!m) continue;
         if (m.log !== undefined) {
           set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, logs: [...s.opProgress.logs, m.log!] } : null }));
         } else if (m.ok) {
-          if (clipboard.op === "cut") set({ clipboard: null });
-          // A move changes the folders it took from as well, and moves folders away.
-          const moved = clipboard.op === "cut" ? clipboard.paths : [];
-          await refreshAfterChange([destination, ...moved.map(parentPath)], moved);
-          set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, done: true } : null }));
+          ok = true;
+          if (op === "move") dropFromCutClipboard(paths);
+          await refresh();
+          finish();
         } else if (m.error) {
-          set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, done: true, error: m.error! } : null }));
+          // Part of it may have been done before it stopped: the folders are read again.
+          await refresh();
+          finish(m.error);
         }
       }
+      return ok;
     } catch (err) {
-      set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, done: true, error: err instanceof Error ? err.message : String(err) } : null }));
+      finish(err instanceof Error ? err.message : String(err));
+      return false;
     }
   },
 
@@ -1360,6 +1370,20 @@ async function openFolder(path: string): Promise<ListingResult> {
   });
   updateLastPath(trimmed);
   return outcome;
+}
+
+/**
+ * Take moved `paths` out of a clipboard holding them as cut: pasting them again would name
+ * entries that are no longer there. A clipboard left with nothing is emptied.
+ */
+function dropFromCutClipboard(paths: readonly string[]): void {
+  const { clipboard } = useFileStore.getState();
+  if (clipboard?.op !== "cut") return;
+  const moved = new Set(paths);
+  const left = clipboard.paths.filter(p => !moved.has(p));
+  if (left.length !== clipboard.paths.length) {
+    useFileStore.setState({ clipboard: left.length ? { ...clipboard, paths: left } : null });
+  }
 }
 
 /** The `error` a refusal carries, or `fallback` when it has none of ours (a proxy's page, say). */

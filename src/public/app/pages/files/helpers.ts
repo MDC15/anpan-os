@@ -1,5 +1,6 @@
 import type { FileEntry } from "./types";
 import { IMAGE_EXTS, VIDEO_EXTS, AUDIO_EXTS, ARCHIVE_EXTS } from "./constants";
+import { splitName } from "../../../../lib/entry-names";
 
 /**
  * The checked entries once the context menu opens on `path`, the way Explorer and Finder do
@@ -131,6 +132,17 @@ export function transferProblem(op: "copy" | "move", sources: readonly string[],
     return sources.length === 1 ? "It is already in this folder" : "They are already in this folder";
   }
   return null;
+}
+
+/** What Copy Path copies of each entry: its full path, its name, or its name without the extension. */
+export type CopyPathKind = "path" | "name" | "stem";
+
+/**
+ * The text Copy Path puts on the clipboard for `entries`: one per line, in the order given.
+ * A folder's or a dotfile's name has no extension, so "without the extension" is its whole name.
+ */
+export function copyPathText(entries: readonly Pick<FileEntry, "name" | "path" | "isDir">[], kind: CopyPathKind): string {
+  return entries.map(e => kind === "path" ? e.path : kind === "name" ? e.name : splitName(e.name, e.isDir).stem).join("\n");
 }
 
 export function emojiForEntry(entry: FileEntry): string {

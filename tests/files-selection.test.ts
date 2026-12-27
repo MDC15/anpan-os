@@ -1,5 +1,5 @@
 import { test, expect, describe } from "bun:test";
-import { contextTargets, itemCount, normalizePath, selectionWithContextEntry, summarizeNames } from "../src/public/app/pages/files/helpers";
+import { contextTargets, copyPathText, itemCount, normalizePath, selectionWithContextEntry, summarizeNames } from "../src/public/app/pages/files/helpers";
 import type { FileEntry } from "../src/public/app/pages/files/types";
 
 /**
@@ -76,5 +76,26 @@ describe("folder keys", () => {
     expect(normalizePath("/../x")).toBe("/x");
     // A name that only looks like one is a name.
     expect(normalizePath("/a/..b/.c/...")).toBe("/a/..b/.c/...");
+  });
+});
+
+describe("Copy Path", () => {
+  const e = (name: string, isDir = false) => ({ name, path: `/data/media/${name}`, isDir });
+
+  test("full path, name, and name without the extension", () => {
+    const one = [e("song.flac")];
+    expect(copyPathText(one, "path")).toBe("/data/media/song.flac");
+    expect(copyPathText(one, "name")).toBe("song.flac");
+    expect(copyPathText(one, "stem")).toBe("song");
+  });
+
+  test("several entries: one per line, in listing order", () => {
+    const many = [e("Albums", true), e("a.tar.gz"), e(".env")];
+    expect(copyPathText(many, "path")).toBe("/data/media/Albums\n/data/media/a.tar.gz\n/data/media/.env");
+    expect(copyPathText(many, "stem")).toBe("Albums\na.tar\n.env");
+  });
+
+  test("a folder whose name has a dot keeps it whole", () => {
+    expect(copyPathText([e("v1.2", true)], "stem")).toBe("v1.2");
   });
 });
