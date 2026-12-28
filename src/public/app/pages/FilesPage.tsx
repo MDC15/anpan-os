@@ -686,7 +686,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
               <div className="flex gap-3 items-center">
                 <dt className="w-20 shrink-0 text-gray-500">Size</dt>
                 <dd className="text-gray-200 font-mono">
-                  <FolderSize path={infoTarget.path} />
+                  <FolderSize key={infoTarget.path} path={infoTarget.path} />
                 </dd>
               </div>
             )}

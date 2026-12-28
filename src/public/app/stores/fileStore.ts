@@ -1033,6 +1033,10 @@ export const useFileStore = create<FileState>((set, get) => ({
     void refreshAfterChange([folder]);
     // Dismissed while the folder was being made: nothing is moved into it.
     if (isCancelled?.()) return wrapCancelledMessage(name);
+    // Another copy or move started meanwhile (a paste from the listing): the progress dialog is
+    // one for both, so this one does not start under it. The folder stays, empty.
+    const running = get().opProgress;
+    if (running && !running.done) return `"${name}" was made, but another copy or move is running, so nothing was moved into it. Move the entries once it has finished.`;
     void get().transfer("move", paths, target);
     return null;
   },

@@ -295,12 +295,38 @@ test("Wrap in new folder dismissed while its folder was being made moves nothing
   mkdirAnswer = { status: 200, body: { ok: true } };
   const before = posted.length;
   const listedBefore = listCount.get("/wc") ?? 0;
+  // The server makes the folder: the next listing has it.
+  contents.set("/wc", [entry("/wc", "a.jpg"), entry("/wc", "Kept", true)]);
   const result = await useFileStore.getState().wrapInFolder([entry("/wc", "a.jpg")], "Kept", () => true);
   expect(result).toBe('"Kept" was made; nothing was moved into it.');
   await Bun.sleep(30);
   expect(posted.slice(before).map(p => p.route)).toEqual(["/api/files/mkdir"]);
-  // The folder it made is shown all the same.
+  // The folder it made is shown all the same, on the page and in the cache.
+  const { listingCache } = await load();
+  const shown = () => useFileStore.getState().entries.some(e => e.name === "Kept")
+    && (listingCache.get("/wc")?.entries ?? []).some(e => e.name === "Kept");
+  for (let i = 0; i < 100 && !shown(); i++) await Bun.sleep(10);
   expect(listCount.get("/wc")).toBeGreaterThan(listedBefore);
+  expect(shown()).toBe(true);
+});
+
+test("Wrap in new folder does not start its move under another copy or move that is running", async () => {
+  const { useFileStore } = await load();
+  contents.set("/wr", [entry("/wr", "a.jpg")]);
+  await useFileStore.getState().navigateTo("/wr");
+  mkdirAnswer = { status: 200, body: { ok: true } };
+  useFileStore.setState({ opProgress: { title: "Pasting 3 items", logs: [], done: false, error: "" } });
+  const before = posted.length;
+  try {
+    const result = await useFileStore.getState().wrapInFolder([entry("/wr", "a.jpg")], "Later");
+    expect(result).toContain("another copy or move is running");
+    await Bun.sleep(30);
+    expect(posted.slice(before).map(p => p.route)).toEqual(["/api/files/mkdir"]);
+    // The running one's progress is left as it was.
+    expect(useFileStore.getState().opProgress?.title).toBe("Pasting 3 items");
+  } finally {
+    useFileStore.setState({ opProgress: null });
+  }
 });
 
 

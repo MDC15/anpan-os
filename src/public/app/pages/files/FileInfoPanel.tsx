@@ -113,7 +113,7 @@ function PropertiesWidget({ entry }: { entry: FileEntry }) {
       <div className={rowClass}><span className={keyClass}>Type</span><span className={valClass}>{entry.isDir ? "Directory" : entry.ext ? `.${entry.ext}` : "File"}</span></div>
       <div className={rowClass}>
         <span className={keyClass}>Size</span>
-        <span className={valClass}>{entry.isDir ? <FolderSize path={entry.path} /> : formatSize(entry.size)}</span>
+        <span className={valClass}>{entry.isDir ? <FolderSize key={entry.path} path={entry.path} /> : formatSize(entry.size)}</span>
       </div>
       <div className={rowClass}><span className={keyClass}>Modified</span><span className={valClass}>{formatDate(entry.modified)}</span></div>
       <div className={rowClass}><span className={keyClass}>Mode</span><span className={valClass}>{entry.mode}</span></div>
