@@ -1,10 +1,10 @@
 /**
  * What Files' context menu on an entry holds, worked out from what it acts on: the icon row
- * at the top (Cut, Copy, Paste, Rename, Delete), then the list grouped by topic, with only the
- * items that apply. Pure, so its structure is tested without a DOM (tests/context-menu-model.test.ts);
+ * at the top (Cut, Copy, Rename, Delete, and Paste when opened on one folder), then the list
+ * grouped by topic, with only the items that apply. Pure, so its structure is tested without a DOM (tests/context-menu-model.test.ts);
  * FilesPage gives each item its icon and its action.
  */
-import { isExtractable, itemCount, normalizePath, transferProblem } from "./helpers";
+import { isExtractable, itemCount, transferProblem } from "./helpers";
 
 /** A button of the icon row. */
 export interface RowButton {
@@ -18,7 +18,7 @@ export interface RowButton {
 
 /** Every item the list can hold. */
 export type ItemId =
-  | "open" | "download"
+  | "open" | "download" | "paste-here"
   | "copy-to" | "move-to" | "wrap"
   | "copy-path-full" | "copy-path-name" | "copy-path-stem"
   | "compress" | "extract-here" | "extract-to"
@@ -50,26 +50,42 @@ export interface MenuInput {
   shared: boolean;
 }
 
-/** Where Paste from the entry's menu puts things: into the folder right-clicked, else the folder on screen. */
-export function pasteDestination(input: Pick<MenuInput, "entry" | "currentPath">): string {
-  return input.entry.isDir ? input.entry.path : input.currentPath;
+/**
+ * Whether Paste goes into the entry the menu was opened on: only when that is one folder, on
+ * its own. Then Paste is an icon of the row, named after the folder. Anything else (a file,
+ * several entries) offers "Paste Here" in the list instead, into the folder on screen, so
+ * where a paste lands is never a guess.
+ */
+export function pastesIntoEntry(input: Pick<MenuInput, "entry" | "targets">): boolean {
+  return input.entry.isDir && input.targets.length <= 1;
 }
 
-/** The icon row: Cut, Copy, Paste, Rename, Delete. */
+/** Where Paste from the entry's menu puts things: into the one folder right-clicked, else the folder on screen. */
+export function pasteDestination(input: Pick<MenuInput, "entry" | "targets" | "currentPath">): string {
+  return pastesIntoEntry(input) ? input.entry.path : input.currentPath;
+}
+
+/** Why the clipboard cannot be pasted into `dest`, or undefined when it can. */
+function pasteProblem(clip: MenuInput["clipboard"], dest: string): string | undefined {
+  if (!clip || clip.paths.length === 0) return "Nothing to paste";
+  return transferProblem(clip.op === "copy" ? "copy" : "move", clip.paths, dest) ?? undefined;
+}
+
+/** The icon row: Cut, Copy, Paste (only into one right-clicked folder), Rename, Delete. */
 export function iconRow(input: MenuInput): RowButton[] {
   const n = input.targets.length;
   const count = n > 1 ? ` ${itemCount(n)}` : "";
   const clip = input.clipboard;
-  const dest = pasteDestination(input);
-  let pasteReason: string | undefined;
-  if (!clip || clip.paths.length === 0) pasteReason = "Nothing to paste";
-  else pasteReason = transferProblem(clip.op === "copy" ? "copy" : "move", clip.paths, dest) ?? undefined;
-  const into = input.entry.isDir && normalizePath(dest) !== normalizePath(input.currentPath) ? ` into “${input.entry.name}”` : "";
-  const pasteLabel = clip ? `Paste ${itemCount(clip.paths.length)}${into}` : "Paste";
+  const paste: RowButton[] = [];
+  if (pastesIntoEntry(input)) {
+    const reason = pasteProblem(clip, input.entry.path);
+    const what = clip && clip.paths.length > 0 ? ` ${itemCount(clip.paths.length)}` : "";
+    paste.push({ id: "paste", label: `Paste${what} into “${input.entry.name}”`, disabled: reason !== undefined, reason });
+  }
   return [
     { id: "cut",    label: `Cut${count}`, disabled: false },
     { id: "copy",   label: `Copy${count}`, disabled: false },
-    { id: "paste",  label: pasteLabel, disabled: pasteReason !== undefined, reason: pasteReason },
+    ...paste,
     // Several checked: one dialog renames them all, by rules (the batch rename).
     { id: "rename", label: n > 1 ? `Rename${count}…` : "Rename…", disabled: false },
     { id: "delete", label: `Delete${count}…`, disabled: false },
@@ -107,6 +123,11 @@ export function entryMenu(input: MenuInput): MenuNode[] {
 
   const top: MenuNode[] = [item("open", "Open")];
   if (!entry.isDir) top.push(item("download", "Download"));
+  // Not into the entry (see pastesIntoEntry): into the folder on screen, said in words.
+  const clip = input.clipboard;
+  if (!pastesIntoEntry(input) && clip && clip.paths.length > 0 && pasteProblem(clip, input.currentPath) === undefined) {
+    top.push(item("paste-here", `Paste ${itemCount(clip.paths.length)} Here`));
+  }
 
   const organize = group("organize", "Organize", [
     item("copy-to", `Copy${count} to…`),

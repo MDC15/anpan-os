@@ -60,7 +60,7 @@ const GROUP_ICONS: Record<MenuGroup["id"], React.ReactNode> = {
 
 /** Each list item's icon; items of a submenu have none of their own. */
 const ITEM_ICONS: Partial<Record<ItemId, React.ReactNode>> = {
-  open: <FolderOpen size={14} />, download: <Download size={14} />,
+  open: <FolderOpen size={14} />, download: <Download size={14} />, "paste-here": <ClipboardPaste size={14} />,
   "copy-to": <FolderInput size={14} />, "move-to": <FolderOutput size={14} />, wrap: <FolderPlus size={14} />,
   compress: <Archive size={14} />, "extract-here": <PackageOpen size={14} />, "extract-to": <FolderInput size={14} />,
   "music-open": <Music size={14} />, "music-next": <ListStart size={14} />, "music-queue": <ListEnd size={14} />,
@@ -314,6 +314,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
     switch (id) {
       case "open":           e.isDir ? void navigateTo(e.path) : void openFile(e); break;
       case "download":       window.open(`/api/files/download?path=${encodeURIComponent(e.path)}`); break;
+      case "paste-here":     void pasteClipboard(currentPath); break;
       case "copy-to":        setTransferring({ op: "copy", entries: ctxTargets }); break;
       case "move-to":        setTransferring({ op: "move", entries: ctxTargets }); break;
       case "wrap":           setWrapTargets(ctxTargets); break;
@@ -781,7 +782,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
               <CtxItem label="New Folder"    icon={<FolderPlus size={14} />} onClick={() => { setCreatingFolder(true); setNewFolderName(""); setCtxMenu(null); }} />
               <CtxItem label="Upload files…" icon={<Upload      size={14} />} onClick={() => { fileInputRef.current?.click(); setCtxMenu(null); }} />
               {clipboard && (
-                <CtxItem label={`Paste ${clipboard.paths.length} item(s)`} icon={<ClipboardPaste size={14} />}
+                <CtxItem label={`Paste ${itemCount(clipboard.paths.length)} Here`} icon={<ClipboardPaste size={14} />}
                   onClick={() => { void pasteClipboard(currentPath); setCtxMenu(null); }} />
               )}
             </>

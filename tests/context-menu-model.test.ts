@@ -72,29 +72,43 @@ describe("the entry menu's list", () => {
 });
 
 describe("the icon row", () => {
-  test("Cut, Copy, Paste, Rename, Delete, counted; Paste off with an empty clipboard", () => {
-    const row = iconRow(input({ targets: [{ path: "/d/a" }, { path: "/d/b" }] }));
+  test("Cut, Copy, Rename, Delete, counted; no Paste icon unless the menu is on one folder", () => {
+    const row = iconRow(input({ targets: [{ path: "/d/a" }, { path: "/d/b" }], clipboard: { op: "copy", paths: ["/e/x"] } }));
     expect(row.map(b => [b.id, b.label, b.disabled])).toEqual([
-      ["cut", "Cut 2 items", false], ["copy", "Copy 2 items", false], ["paste", "Paste", true],
+      ["cut", "Cut 2 items", false], ["copy", "Copy 2 items", false],
       ["rename", "Rename 2 items…", false], ["delete", "Delete 2 items…", false],
     ]);
-    expect(row[2]!.reason).toBe("Nothing to paste");
-    expect(iconRow(input())[3]!.label).toBe("Rename…");
+    expect(iconRow(input())[2]!.label).toBe("Rename…");
   });
 
-  test("Paste on a folder goes into it; on a file, into the folder on screen", () => {
+  test("on one folder, Paste is an icon that goes into it, named after it; off with nothing to paste", () => {
     const folder = input({ name: "Inbox", isDir: true, clipboard: { op: "copy", paths: ["/e/x"] } });
     expect(pasteDestination(folder)).toBe("/d/Inbox");
-    expect(iconRow(folder)[2]).toMatchObject({ label: "Paste 1 item into “Inbox”", disabled: false });
-    const file = input({ clipboard: { op: "copy", paths: ["/e/x"] } });
-    expect(pasteDestination(file)).toBe("/d");
-    expect(iconRow(file)[2]).toMatchObject({ label: "Paste 1 item", disabled: false });
+    expect(iconRow(folder)[2]).toMatchObject({ id: "paste", label: "Paste 1 item into “Inbox”", disabled: false });
+    const empty = input({ name: "Inbox", isDir: true });
+    expect(iconRow(empty)[2]).toMatchObject({ id: "paste", label: "Paste into “Inbox”", disabled: true, reason: "Nothing to paste" });
+    // And no "Paste Here" in the list: one way to paste, so where it lands is never a guess.
+    expect(entryMenu(folder).some(n => n.kind === "item" && n.id === "paste-here")).toBe(false);
   });
 
-  test("Paste is off where it cannot go: into a folder being moved, or back where it came from", () => {
+  test("on a file, or several entries, Paste is \"Paste Here\" in the list, into the folder on screen", () => {
+    const clipboard = { op: "copy" as const, paths: ["/e/x", "/e/y"] };
+    for (const opened of [
+      input({ clipboard }),
+      input({ name: "Inbox", isDir: true, targets: [{ path: "/d/Inbox" }, { path: "/d/Other" }], clipboard }),
+    ]) {
+      expect(pasteDestination(opened)).toBe("/d");
+      expect(iconRow(opened).some(b => b.id === "paste")).toBe(false);
+      expect(entryMenu(opened).find(n => n.kind === "item" && n.id === "paste-here")).toMatchObject({ label: "Paste 2 items Here" });
+    }
+    // Nothing on the clipboard, or nowhere it can go: no Paste Here at all.
+    expect(entryMenu(input()).some(n => n.kind === "item" && n.id === "paste-here")).toBe(false);
+    const back = input({ clipboard: { op: "cut", paths: ["/d/other.txt"] } });
+    expect(entryMenu(back).some(n => n.kind === "item" && n.id === "paste-here")).toBe(false);
+  });
+
+  test("Paste into a folder is off where it cannot go: into a folder being moved", () => {
     const intoItself = input({ name: "Inbox", isDir: true, clipboard: { op: "cut", paths: ["/d/Inbox"] } });
-    expect(iconRow(intoItself)[2]).toMatchObject({ disabled: true, reason: "A folder cannot be moved into itself" });
-    const sameFolder = input({ clipboard: { op: "cut", paths: ["/d/other.txt"] } });
-    expect(iconRow(sameFolder)[2]).toMatchObject({ disabled: true, reason: "It is already in this folder" });
+    expect(iconRow(intoItself)[2]).toMatchObject({ id: "paste", disabled: true, reason: "A folder cannot be moved into itself" });
   });
 });
