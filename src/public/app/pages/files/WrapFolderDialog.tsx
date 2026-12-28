@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Dialog } from "../../components/Dialog";
-import { useFileStore } from "../../stores/fileStore";
+import { useFileStore, wrapCancelledMessage } from "../../stores/fileStore";
+import { useToastStore } from "../../stores/toastStore";
 import { renameFolderNames } from "./batch-rename";
 import { itemCount } from "./helpers";
 import { folderNameProblem, suggestFolderName } from "./wrap-folder";
@@ -53,8 +54,13 @@ export function WrapFolderDialog({ entries, folderNames, onClose }: { entries: F
     if (problem || busy) return;
     setBusy(true);
     setServerError(null);
-    const failure = await wrapInFolder(entries, name);
-    if (!stillOpen.current) return;
+    // Asked once the folder is made: a dialog dismissed meanwhile moves nothing into it.
+    const failure = await wrapInFolder(entries, name, () => !stillOpen.current);
+    if (!stillOpen.current) {
+      // Closed while it ran: what happened is still said, but nothing open now is touched.
+      if (failure) useToastStore.getState().push(failure, failure === wrapCancelledMessage(name) ? "info" : "error");
+      return;
+    }
     setBusy(false);
     if (failure) setServerError(failure);
     else onClose();

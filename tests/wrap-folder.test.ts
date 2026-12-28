@@ -1,5 +1,5 @@
 import { test, expect, describe } from "bun:test";
-import { baseFolderName, commonNamePrefix, firstFreeName, folderNameProblem, suggestFolderName } from "../src/public/app/pages/files/wrap-folder";
+import { baseFolderName, commonNamePrefix, firstFreeName, folderNameProblem, suggestFolderName, truncateToBytes } from "../src/public/app/pages/files/wrap-folder";
 
 const file = (name: string) => ({ name, isDir: false });
 const dir = (name: string) => ({ name, isDir: true });
@@ -66,3 +66,33 @@ describe("firstFreeName and folderNameProblem", () => {
     expect(folderNameProblem("..", [])).toContain("cannot be a name");
   });
 });
+
+describe("a numbered suggestion stays within the 255-byte name limit", () => {
+  const bytes = (s: string) => new TextEncoder().encode(s).length;
+
+  test("a long base is shortened to make room for the number", () => {
+    const base = "x".repeat(252);
+    const name = firstFreeName(base, [base]);
+    expect(name).toBe(`${"x".repeat(251)} (2)`);
+    expect(folderNameProblem(name, [base])).toBeNull();
+  });
+
+  test("a multibyte base is cut a whole character at a time", () => {
+    const base = "日".repeat(85);   // 255 bytes
+    const name = firstFreeName(base, [base]);
+    expect(bytes(name)).toBeLessThanOrEqual(255);
+    expect(name).toBe(`${"日".repeat(83)} (2)`);
+    // An accent typed as its own character stays with its letter.
+    expect(truncateToBytes("e\u0301".repeat(100), 10)).toBe("e\u0301".repeat(3));
+  });
+
+  test("after shortening, a name that is taken too moves on to the next number", () => {
+    const base = "x".repeat(252);
+    const taken = [base, `${"x".repeat(251)} (2)`];
+    expect(firstFreeName(base, taken)).toBe(`${"x".repeat(251)} (3)`);
+    // Past (9) the suffix grows, and the base shrinks with it.
+    const many = [base, ...Array.from({ length: 8 }, (_, i) => `${"x".repeat(251)} (${i + 2})`)];
+    expect(firstFreeName(base, many)).toBe(`${"x".repeat(250)} (10)`);
+  });
+});
+

@@ -361,7 +361,7 @@ interface FileState {
    * could not be made, or null once it is, the move then running as any move does, with its
    * progress dialog. A move that fails part-way leaves the folder with what was moved.
    */
-  wrapInFolder:     (entries: FileEntry[], name: string) => Promise<string | null>;
+  wrapInFolder:     (entries: FileEntry[], name: string, isCancelled?: () => boolean) => Promise<string | null>;
   handleUpload:     (files: FileList | null) => void;
   /** Abort the file in flight and skip the rest of the batch. */
   cancelUpload:     () => void;
@@ -1009,7 +1009,7 @@ export const useFileStore = create<FileState>((set, get) => ({
     set({ deleteTargets: [], selectedPaths: new Set() });
   },
 
-  wrapInFolder: async (entries, name) => {
+  wrapInFolder: async (entries, name, isCancelled) => {
     if (entries.length === 0) return "Nothing to wrap";
     const folder = parentPath(entries[0]!.path);
     const target = joinName(folder, name);
@@ -1028,6 +1028,10 @@ export const useFileStore = create<FileState>((set, get) => ({
     } catch {
       return await uncertainFolder(folder, name);
     }
+    // The folder is made: shown now, whether or not the move manages to start.
+    void refreshAfterChange([folder]);
+    // Dismissed while the folder was being made: nothing is moved into it.
+    if (isCancelled?.()) return wrapCancelledMessage(name);
     void get().transfer("move", paths, target);
     return null;
   },
@@ -1581,6 +1585,11 @@ export function transferOutcome(op: "copy" | "move", heard: TransferHeard, broke
 
 /** The statuses /rename and /rename-batch refuse with before renaming anything (a batch: without a report). */
 const PREFLIGHT_REFUSALS = new Set([400, 403, 404, 409]);
+
+/** What a wrap dismissed while its folder was being made reports: the folder is there, empty. */
+export function wrapCancelledMessage(name: string): string {
+  return `"${name}" was made; nothing was moved into it.`;
+}
 
 /**
  * A new folder whose answer did not say whether it was made (lost, or from a proxy in front):

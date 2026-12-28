@@ -7,7 +7,7 @@ import { TopBar }        from "./home/TopBar";
 import { ChevronLeft, ChevronRight, FolderUp, House, LayoutGrid, List,
          FolderOpen, FolderInput, Pencil, Download, Archive, PackageOpen, ShieldCheck, Info,
          Trash2, FolderPlus, Upload, Share2, FolderMinus,
-         Copy, Scissors, ClipboardPaste, PanelLeft, FolderSearch, RefreshCw,
+         Copy, Scissors, ClipboardPaste, PanelLeft, RefreshCw,
          Bookmark, X, Settings2, Check, Eye, EyeOff, AudioLines, Search, Tags,
          FolderOutput, Link, Music, ListStart, ListEnd, ListPlus } from "lucide-react";
 import { ConfirmDialog } from "../components/ConfirmDialog";
@@ -37,6 +37,7 @@ import { entryMenu, iconRow, pasteDestination, type ItemId, type MenuGroup, type
 import { Id3EditorDialog } from "./files/Id3EditorDialog";
 import { RenameDialogs }   from "./files/RenameDialogs";
 import { WrapFolderDialogs } from "./files/WrapFolderDialog";
+import { FolderSize } from "./files/FolderSize";
 import { isTextEntry, overlayOpen } from "../lib/keyboard";
 
 /**
@@ -101,7 +102,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
     // Archive
     archiveJob, setArchiveJob, compress, extract,
     // Clipboard
-    clipboard, setClipboard, pasteClipboard, transfer, calculateFolderSize, folderSizes,
+    clipboard, setClipboard, pasteClipboard, transfer,
     // Samba
     shares, sambaSetupPresent, removeShare,
     // Config / bookmarks
@@ -685,12 +686,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
               <div className="flex gap-3 items-center">
                 <dt className="w-20 shrink-0 text-gray-500">Size</dt>
                 <dd className="text-gray-200 font-mono">
-                  {folderSizes[infoTarget.path] ?? (
-                    <button type="button" onClick={() => void calculateFolderSize(infoTarget.path)}
-                      className="inline-flex items-center gap-1.5 px-2 py-1 pointer-coarse:min-h-11 rounded-md font-sans text-xs bg-gray-800 hover:bg-gray-700 text-gray-300">
-                      <FolderSearch size={12} aria-hidden="true" /> Calculate size
-                    </button>
-                  )}
+                  <FolderSize path={infoTarget.path} />
                 </dd>
               </div>
             )}

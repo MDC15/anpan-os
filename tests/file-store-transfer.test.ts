@@ -18,6 +18,8 @@ let mkdirAnswer: { status: number; body: unknown } = { status: 200, body: { ok: 
 let listGate: { path: string; gate: Promise<void> } | null = null;
 /** When set, the copy/move answer is this body instead of `answer`. */
 let rawBody: ReadableStream<Uint8Array> | null = null;
+/** When set, the next copy/move answers with this status and no stream. */
+let transferStatus: number | null = null;
 
 const entry = (dir: string, name: string, isDir = false) => ({ name, path: `${dir}/${name}`, isDir }) as FileEntry;
 
@@ -38,6 +40,7 @@ beforeAll(() => {
     }
     if (url.pathname === "/api/files/move" || url.pathname === "/api/files/copy") {
       posted.push({ route: url.pathname, body: await req.json() });
+      if (transferStatus !== null) { const status = transferStatus; transferStatus = null; return Response.json({}, { status }); }
       if (rawBody) { const body = rawBody; rawBody = null; return new Response(body, { headers: { "content-type": "text/event-stream" } }); }
       const text = answer.map(m => `data: ${JSON.stringify(m)}\n\n`).join("");
       return new Response(text, { headers: { "content-type": "text/event-stream" } });
@@ -261,5 +264,33 @@ test("Wrap in new folder with nothing to wrap, or only the folder itself, does n
   expect(await useFileStore.getState().wrapInFolder([], "X")).toBe("Nothing to wrap");
   expect(await useFileStore.getState().wrapInFolder([entry("/w", "X", true)], "X")).toBe("Nothing to wrap");
   expect(posted.length).toBe(before);
+});
+
+test("Wrap in new folder shows the new folder even when the move cannot start", async () => {
+  const { useFileStore, listingCache } = await load();
+  contents.set("/wm", [entry("/wm", "a.jpg")]);
+  await useFileStore.getState().navigateTo("/wm");
+  const before = listCount.get("/wm") ?? 0;
+  mkdirAnswer = { status: 200, body: { ok: true } };
+  transferStatus = 503;
+  expect(await useFileStore.getState().wrapInFolder([entry("/wm", "a.jpg")], "New")).toBeNull();
+  for (let i = 0; i < 50 && (listCount.get("/wm") ?? 0) <= before; i++) await Bun.sleep(10);
+  expect(listCount.get("/wm")).toBeGreaterThan(before);
+  expect(listingCache.get("/wm")?.readAt ?? 0).toBeGreaterThan(0);
+});
+
+test("Wrap in new folder dismissed while its folder was being made moves nothing into it", async () => {
+  const { useFileStore } = await load();
+  contents.set("/wc", [entry("/wc", "a.jpg")]);
+  await useFileStore.getState().navigateTo("/wc");
+  mkdirAnswer = { status: 200, body: { ok: true } };
+  const before = posted.length;
+  const listedBefore = listCount.get("/wc") ?? 0;
+  const result = await useFileStore.getState().wrapInFolder([entry("/wc", "a.jpg")], "Kept", () => true);
+  expect(result).toBe('"Kept" was made; nothing was moved into it.');
+  await Bun.sleep(30);
+  expect(posted.slice(before).map(p => p.route)).toEqual(["/api/files/mkdir"]);
+  // The folder it made is shown all the same.
+  expect(listCount.get("/wc")).toBeGreaterThan(listedBefore);
 });
 

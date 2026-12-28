@@ -2,7 +2,7 @@
  * The name "Wrap in new folder…" suggests for the entries it wraps. Pure, so it is tested
  * without a DOM (tests/wrap-folder.test.ts).
  */
-import { entryNameProblem, splitName } from "../../../../lib/entry-names";
+import { MAX_NAME_BYTES, entryNameProblem, splitName } from "../../../../lib/entry-names";
 
 /** What the suggestion falls back to. */
 export const DEFAULT_FOLDER_NAME = "New folder";
@@ -60,12 +60,38 @@ export function baseFolderName(entries: readonly { name: string; isDir: boolean 
   return base !== "" && entryNameProblem(base) === null ? base : DEFAULT_FOLDER_NAME;
 }
 
-/** `base`, or the first of "base (2)", "base (3)", … that no entry of the folder has. */
+/** `text`'s length in UTF-8 bytes, what the filesystem's name limit counts. */
+function byteLength(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+/**
+ * `text` cut to at most `max` UTF-8 bytes, a whole character at a time (a grapheme: an
+ * accent stays with its letter, an emoji with its modifiers), then rid of trailing separators.
+ */
+export function truncateToBytes(text: string, max: number): string {
+  if (byteLength(text) <= max) return text;
+  let out = "";
+  let used = 0;
+  for (const { segment } of new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text)) {
+    const size = byteLength(segment);
+    if (used + size > max) break;
+    out += segment;
+    used += size;
+  }
+  return trimEnd(out);
+}
+
+/**
+ * `base`, or the first of "base (2)", "base (3)", … that no entry of the folder has. A base
+ * too long to take the number within the 255-byte name limit is shortened to make room for it.
+ */
 export function firstFreeName(base: string, taken: Iterable<string>): string {
   const names = new Set(taken);
   if (!names.has(base)) return base;
   for (let n = 2; ; n++) {
-    const candidate = `${base} (${n})`;
+    const suffix = ` (${n})`;
+    const candidate = `${truncateToBytes(base, MAX_NAME_BYTES - byteLength(suffix))}${suffix}`;
     if (!names.has(candidate)) return candidate;
   }
 }
