@@ -1018,9 +1018,15 @@ export const useFileStore = create<FileState>((set, get) => ({
     if (paths.length === 0) return "Nothing to wrap";
     try {
       const { error } = await api.api.files.mkdir.post({ path: target, exclusive: true });
-      if (error) return answerError(error.value, `Could not make "${name}"`);
+      if (error) {
+        const status = (error as { status?: number }).status ?? 0;
+        const body = error.value as { error?: unknown } | null;
+        // One of the route's own refusals: nothing was made.
+        if (PREFLIGHT_REFUSALS.has(status) && typeof body?.error === "string") return answerError(error.value, `Could not make "${name}"`);
+        return await uncertainFolder(folder, name);
+      }
     } catch {
-      return "Connection lost";
+      return await uncertainFolder(folder, name);
     }
     void get().transfer("move", paths, target);
     return null;
@@ -1575,6 +1581,16 @@ export function transferOutcome(op: "copy" | "move", heard: TransferHeard, broke
 
 /** The statuses /rename and /rename-batch refuse with before renaming anything (a batch: without a report). */
 const PREFLIGHT_REFUSALS = new Set([400, 403, 404, 409]);
+
+/**
+ * A new folder whose answer did not say whether it was made (lost, or from a proxy in front):
+ * nothing is moved into it, and `folder` is read again so a folder that was made shows (and a
+ * retry is not refused for a reason the user cannot see).
+ */
+async function uncertainFolder(folder: string, name: string): Promise<string> {
+  await refreshAfterChange([folder], []);
+  return `No answer came from the server: whether "${name}" was made is not known, and nothing was moved. The folder has been read again.`;
+}
 
 /** A single rename whose answer did not say what happened (lost, or from a proxy in front). */
 function uncertainRename(name: string): string {

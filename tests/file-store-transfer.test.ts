@@ -237,6 +237,24 @@ test("Wrap in new folder refused by the server moves nothing and says why", asyn
   mkdirAnswer = { status: 200, body: { ok: true } };
 });
 
+test("Wrap in new folder whose answer says nothing certain moves nothing and re-reads the folder", async () => {
+  const { useFileStore } = await load();
+  contents.set("/w", [entry("/w", "a.jpg")]);
+  await useFileStore.getState().navigateTo("/w");
+  // A proxy in front answered: the folder may have been made.
+  mkdirAnswer = { status: 502, body: { error: "Bad Gateway" } };
+  const before = posted.length;
+  const lists = listCount.get("/w") ?? 0;
+  try {
+    expect(await useFileStore.getState().wrapInFolder([entry("/w", "a.jpg")], "Trip")).toContain("not known");
+  } finally {
+    mkdirAnswer = { status: 200, body: { ok: true } };
+  }
+  await Bun.sleep(20);
+  expect(posted.slice(before).map(p => p.route)).toEqual(["/api/files/mkdir"]);
+  expect(listCount.get("/w") ?? 0).toBeGreaterThan(lists);
+});
+
 test("Wrap in new folder with nothing to wrap, or only the folder itself, does nothing", async () => {
   const { useFileStore } = await load();
   const before = posted.length;
