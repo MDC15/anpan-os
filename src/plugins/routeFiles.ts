@@ -1303,7 +1303,10 @@ export function filesPlugin(jwtSecret: string) {
           sources     = body.sources.map(guardEntry);
           destination = guardPath(body.destination);
         } catch {
+          // Refused before anything ran: the last word too, so the client does not take the
+          // closed stream for a lost connection with an unknown result.
           yield sse({ data: { error: "Access denied" } satisfies SSEMsg });
+          yield sse({ data: { end: true } satisfies SSEMsg });
           return;
         }
         const notFolder = await destinationProblem(destination);
@@ -1408,7 +1411,10 @@ export function filesPlugin(jwtSecret: string) {
           sources     = body.sources.map(guardEntry);
           destination = guardPath(body.destination);
         } catch {
+          // Refused before anything ran: the last word too, so the client does not take the
+          // closed stream for a lost connection with an unknown result.
           yield sse({ data: { error: "Access denied" } satisfies SSEMsg });
+          yield sse({ data: { end: true } satisfies SSEMsg });
           return;
         }
         const notFolder = await destinationProblem(destination);

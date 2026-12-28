@@ -1512,7 +1512,7 @@ export interface TransferHeard {
 
 /** What the progress dialog says when a copy or move stream ended without saying how it went. */
 function lostTransfer(op: "copy" | "move"): string {
-  return `The connection was lost before the ${op} said it had finished: the result is unknown. The folders have been read again; check them.`;
+  return `The connection was lost before the ${op} said it had finished: the result is unknown. The folders are being read again; check them once they show.`;
 }
 
 /**
@@ -1529,7 +1529,7 @@ export function transferOutcome(op: "copy" | "move", heard: TransferHeard, broke
   if (heard.errors.length > 0) {
     return { ok: false, error: heard.end ? heard.errors.join("\n") : `${heard.errors.join("\n")}\n${lost}` };
   }
-  if (heard.end) return { ok: false, error: `The ${op} ended without saying it went through. The folders have been read again; check them.` };
+  if (heard.end) return { ok: false, error: `The ${op} ended without saying it went through. The folders are being read again; check them once they show.` };
   return { ok: false, error: lost };
 }
 

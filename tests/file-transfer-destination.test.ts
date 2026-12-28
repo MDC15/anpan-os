@@ -1,8 +1,9 @@
-import { test, expect, describe, beforeAll, afterAll } from "bun:test";
+import { test, expect, describe, beforeAll, afterAll, spyOn } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../src/app";
+import { config } from "../src/config";
 import { TEST_JWT, loginAs } from "./helpers";
 
 /**
@@ -85,6 +86,22 @@ describe("the stream's last word", () => {
     expect(events.some(e => e.ok)).toBe(false);
     expect(readdirSync(join(dir, "into"))).toEqual(["a.txt"]);
   });
+
+  for (const op of ["copy", "move"] as const) {
+    test(`${op}: a source outside the files root is refused with end as the last word, not left open`, async () => {
+      const dir = await scene();
+      mkdirSync(join(dir, "inside"));
+      const spy = spyOn(config, "filesRoot", "get").mockReturnValue(join(dir, "inside"));
+      try {
+        const res = await transfer(op, [join(dir, "a.txt")], join(dir, "inside"));
+        const events = res.text.split("\n").filter(l => l.startsWith("data: ")).map(l => JSON.parse(l.slice(6)) as Record<string, unknown>);
+        expect(events).toEqual([{ error: "Access denied" }, { end: true }]);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await Bun.file(join(dir, "a.txt")).text()).toBe("source");
+    });
+  }
 
   test("a move that went through says ok, then end", async () => {
     const dir = await scene();
