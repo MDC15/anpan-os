@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, ChevronsLeft, Pencil, X } from "lucide-react";
 import { AnchoredMenu } from "../../components/AnchoredMenu";
-import { useFileStore } from "../../stores/fileStore";
+import { isTextEntry, overlayOpen } from "../../lib/keyboard";
 import { firstVisibleCrumb, pathCrumbs, submittedPath, type Crumb } from "./breadcrumbs";
 
 interface AddressBarProps {
@@ -13,15 +13,18 @@ interface AddressBarProps {
   onNavigate: (path: string) => Promise<boolean>;
   /** The "Cannot open path" error on screen, if any: the bar stays in edit mode behind it. */
   navError: string;
+  /**
+   * The error as it stands right now, read after a path has been opened: the prop above is
+   * only as fresh as the last render.
+   */
+  readNavError: () => string;
   /** Something else owns the keyboard (a menu or popover is open): Ctrl+L is left alone. */
   shortcutBlocked: boolean;
-}
-
-/** Whether typing into `target` is in progress, so a shortcut there belongs to the field. */
-function isTextEntry(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  if (target.isContentEditable || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return true;
-  return target instanceof HTMLInputElement && !["button", "checkbox", "radio", "submit", "reset", "file", "range", "color"].includes(target.type);
+  /**
+   * For a bar inside a dialog: Ctrl+L is its own only while the focus is within this element.
+   * Without it, the bar is the page's, and leaves Ctrl+L alone while any dialog is open.
+   */
+  scope?: React.RefObject<HTMLElement | null>;
 }
 
 const SEPARATOR = <ChevronRight size={14} aria-hidden="true" className="shrink-0 text-gray-600" />;
@@ -38,7 +41,7 @@ const SEPARATOR = <ChevronRight size={14} aria-hidden="true" className="shrink-0
  * A path too long for the bar collapses from the start into a « button whose menu lists
  * the hidden folders, nearest first; the current folder always stays in view.
  */
-export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBlocked }: AddressBarProps) {
+export function AddressBar({ currentPath, root, onNavigate, navError, readNavError, shortcutBlocked, scope }: AddressBarProps) {
   const crumbs = useMemo(() => pathCrumbs(currentPath, root), [currentPath, root]);
 
   const [editing, setEditing] = useState(false);
@@ -116,7 +119,7 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
     const inUse = formRef.current?.contains(document.activeElement) ?? false;
     if (mine === session.current && opened && ticket === submission.current && (draftRef.current === submitted || !inUse)) {
       stopEditing(document.activeElement === inputRef.current);
-    } else if (pendingRef.current === 0 && !inUse && !useFileStore.getState().navError) {
+    } else if (pendingRef.current === 0 && !inUse && !readNavError()) {
       // The last of the paths asked for has answered, with focus gone from the field (the blur
       // was ignored while they were out, and an answer that was overtaken closes nothing
       // itself): the field is done with, unless the newest path failed and its text is kept.
@@ -133,13 +136,19 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
       if (!e.ctrlKey || e.altKey || e.shiftKey || e.metaKey || e.key.toLowerCase() !== "l") return;
       if (e.defaultPrevented || blockedRef.current) return;
       if (e.target !== inputRef.current && isTextEntry(e.target)) return;
-      if (document.querySelector('[role="dialog"], dialog[open], [role="menu"]')) return;
+      if (scope) {
+        // In a dialog: only with the focus in it, and no menu open over it.
+        if (!(e.target instanceof Node && scope.current?.contains(e.target))) return;
+        if (document.querySelector('[role="menu"]')) return;
+      } else if (overlayOpen()) {
+        return;
+      }
       e.preventDefault();
       startEditing();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [startEditing]);
+  }, [startEditing, scope]);
 
   // How many leading crumbs fit: measured from an invisible copy of every crumb, against the
   // width the list has. Measured again when the bar is resized and when fonts change widths.
@@ -171,7 +180,8 @@ export function AddressBar({ currentPath, root, onNavigate, navError, shortcutBl
         className={`${barClass} focus-within:border-blue-500`}
         onSubmit={(e) => { e.preventDefault(); void submit(); }}
         // Escape from either control (the field, or the X after it).
-        onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); stopEditing(true); } }}
+        // Kept from the window, where a dialog around this bar would take it as its own Escape.
+        onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); stopEditing(true); } }}
         // Focus leaving the form (the field, or the X after it) ends the editing; moving
         // between the two (Tab from the field to the X) does not. Kept while a path is being
         // opened, while its error is up (the dialog took focus, and gives it back), and while

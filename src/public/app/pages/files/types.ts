@@ -32,6 +32,8 @@ export interface CtxMenu {
    * cannot leave them acting on nothing.
    */
   targets?: FileEntry[];
+  /** Opened from the keyboard (the menu key, Shift+F10): its first item takes the focus. */
+  keyboard?: boolean;
 }
 
 export interface SambaShare {

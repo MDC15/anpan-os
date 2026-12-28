@@ -54,10 +54,15 @@ const labelClass = "text-[10px] font-semibold text-gray-600 uppercase tracking-w
  * current directory — useful as a readout, useless for getting to a second disk or a
  * thumbdrive, which is what this panel is for.
  */
-export function DrivesPanel({ currentPath }: { currentPath: string }) {
+export function DrivesPanel({ currentPath, onOpen }: {
+  currentPath: string;
+  /** Open a drive's mount point; the Files page's own navigation when not given. */
+  onOpen?: (path: string) => void;
+}) {
   const [drives,   setDrives]   = useState<Drive[] | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const navigateTo = useFileStore(s => s.navigateTo);
+  const open = onOpen ?? ((path: string) => void navigateTo(path));
 
   const load = useCallback(async () => {
     try {
@@ -119,7 +124,7 @@ export function DrivesPanel({ currentPath }: { currentPath: string }) {
           return (
             <button
               key={d.device}
-              onClick={() => { if (d.browsable && d.mount) void navigateTo(d.mount); }}
+              onClick={() => { if (d.browsable && d.mount) open(d.mount); }}
               disabled={!d.browsable}
               // The reason is on the element itself, so an unmounted drive explains
               // why it cannot be opened rather than looking broken.

@@ -8,17 +8,20 @@ import { ChevronLeft, ChevronRight, FolderUp, House, LayoutGrid, List,
          FolderOpen, FolderInput, Pencil, Download, Archive, PackageOpen, ShieldCheck, Info,
          Trash2, FolderPlus, Upload, Share2, FolderMinus,
          Copy, Scissors, ClipboardPaste, PanelLeft, FolderSearch, RefreshCw,
-         Bookmark, X, Settings2, Check, Eye, EyeOff, AudioLines, Search, Tags } from "lucide-react";
+         Bookmark, X, Settings2, Check, Eye, EyeOff, AudioLines, Search, Tags,
+         FolderOutput, Link } from "lucide-react";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Dialog }        from "../components/Dialog";
 import { SidePanel, useSidePanel } from "../components/SidePanel";
 import type { FileEntry } from "./files/types";
-import { contextTargets, formatSize, isExtractable, itemCount, parentPath, selectionWithContextEntry, summarizeNames } from "./files/helpers";
+import { clickIntent, contextTargets, copyPathText, formatSize, isExtractable, itemCount, parentPath, selectionWithContextEntry, summarizeNames, transferProblem, type CopyPathKind } from "./files/helpers";
 import { AddressBar }    from "./files/AddressBar";
 import { isWithinRoot }  from "./files/breadcrumbs";
 import { JobView }       from "../components/JobView";
 import { PathPickerDialog } from "../components/PathPickerDialog";
-import { CtxItem, CtxSep } from "./files/ContextMenu";
+import { ContextMenu, CtxItem, CtxSep, CtxSubmenu } from "./files/ContextMenu";
+import { FolderBrowserDialog } from "./files/FolderBrowserDialog";
+import { copyText } from "../lib/clipboard";
 import { FilePreview }   from "./files/FilePreview";
 import { ChmodDialog }   from "./files/ChmodDialog";
 import { ListingTable }  from "./files/ListingTable";
@@ -31,6 +34,8 @@ import { FileInfoPanel }  from "./files/FileInfoPanel";
 import { FileBrowserConfigDialog } from "./files/FileBrowserConfigDialog";
 import { MusicMenuItems }  from "./files/MusicMenuItems";
 import { Id3EditorDialog } from "./files/Id3EditorDialog";
+import { RenameDialogs }   from "./files/RenameDialogs";
+import { isTextEntry, overlayOpen } from "../lib/keyboard";
 
 /**
  * Render the main file manager UI including navigation controls, the left side panel (bookmarks, drives, Samba, info), the file listing (list/grid), and all related dialogs and context menus.
@@ -48,7 +53,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
     drawerEntry, fileContent, fileBinary, saving, saveMsg,
     setDrawerEntry, setFileContent, openFile, saveFile,
     // Rename
-    renamingPath, renameValue, setRenamingPath, setRenameValue, commitRename,
+    setRenameTargets,
     // Delete
     deleteTargets, setDeleteTargets, confirmDelete,
     // New folder
@@ -70,7 +75,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
     // Archive
     archiveJob, setArchiveJob, compress, extract,
     // Clipboard
-    clipboard, setClipboard, pasteClipboard, calculateFolderSize,
+    clipboard, setClipboard, pasteClipboard, transfer, calculateFolderSize,
     // Samba
     shares, sambaSetupPresent, removeShare,
     // Config / bookmarks
@@ -156,6 +161,22 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
     return () => document.removeEventListener("mousedown", handler);
   }, [showBookmarkPopover]);
 
+  // F2 renames what is checked, as in Explorer: one entry in the rename dialog, several in the
+  // batch rename. Not from a text field, nor while a dialog or menu has the keyboard.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "F2" || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || e.defaultPrevented) return;
+      if (isTextEntry(e.target) || overlayOpen()) return;
+      const { entries: all, selectedPaths: checked, showHidden: hidden, filterQuery: query } = useFileStore.getState();
+      const targets = visibleEntries(all, hidden, query).filter(entry => checked.has(entry.path));
+      if (targets.length === 0) return;
+      e.preventDefault();
+      setRenameTargets(targets);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [setRenameTargets]);
+
   const canBack    = navHistory.idx > 0;
   const canForward = navHistory.idx < navHistory.stack.length - 1;
   // Up stops at the file manager's root: the server would refuse the folder above it.
@@ -163,20 +184,35 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
 
   // ── Row helpers ───────────────────────────────────────────────────────────
 
-  function handleRowClick(e: React.MouseEvent, entry: FileEntry) {
-    if (renamingPath === entry.path) return;
-    if (e.ctrlKey || e.metaKey) {
-      toggleSelect(entry.path);
-      return;
-    }
-    useFileStore.setState({ selectedPaths: new Set() });
+  /** Open an entry: a folder is entered, a file previewed. */
+  function openEntry(entry: FileEntry) {
+    useFileStore.getState().clearSelection();
     if (entry.isDir) void navigateTo(entry.path);
     else void openFile(entry);
   }
 
   /**
-   * Open the context menu on `entry`, adding it to the checked entries (see
-   * selectionWithContextEntry). Opened from the keyboard (the menu key, or Shift+F10 on a
+   * A click on an entry, as in Explorer and Finder (see clickIntent): a plain click selects
+   * it alone, Ctrl/Cmd toggles it, Shift selects the range from the anchor (Ctrl+Shift adds
+   * it); a double-click or Enter opens it. A tap on a touch screen opens it, as a double tap
+   * is no gesture there; the row's checkbox selects.
+   */
+  function handleRowClick(e: React.MouseEvent, entry: FileEntry) {
+    const pointerType = (e.nativeEvent as PointerEvent).pointerType;
+    const coarse = window.matchMedia("(pointer: coarse)").matches;
+    const store = useFileStore.getState();
+    switch (clickIntent({ ctrlKey: e.ctrlKey, metaKey: e.metaKey, shiftKey: e.shiftKey, pointerType }, coarse)) {
+      case "open":      openEntry(entry); break;
+      case "select":    store.selectOnly(entry.path); break;
+      case "toggle":    store.toggleSelect(entry.path); break;
+      case "range":     store.selectRange(entry.path, false); break;
+      case "range-add": store.selectRange(entry.path, true); break;
+    }
+  }
+
+  /**
+   * Open the context menu on `entry`: a checked entry keeps the selection, any other becomes
+   * the only checked one (see selectionWithContextEntry). Opened from the keyboard (the menu key, or Shift+F10 on a
    * row's checkbox) the event has no pointer position, so the menu goes under the row.
    */
   function handleRowCtx(e: React.MouseEvent, entry: FileEntry) {
@@ -185,12 +221,13 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
     const selected = selectionWithContextEntry(state.selectedPaths, entry.path);
     if (selected !== state.selectedPaths) useFileStore.setState({ selectedPaths: selected });
     let { clientX: x, clientY: y } = e;
-    if (x === 0 && y === 0) {
+    const keyboard = x === 0 && y === 0;
+    if (keyboard) {
       const box = e.currentTarget.getBoundingClientRect();
       x = box.left + 24;
       y = box.bottom;
     }
-    setCtxMenu({ x, y, entry, targets: contextTargets(state.entries, selected, entry) });
+    setCtxMenu({ x, y, entry, targets: contextTargets(state.entries, selected, entry), keyboard });
   }
 
   /**
@@ -202,6 +239,20 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
   const ctxPaths = ctxTargets.map(e => e.path);
   /** " 4 items" after a multi-entry action's name when it applies to more than one. */
   const ctxCount = ctxTargets.length > 1 ? ` ${itemCount(ctxTargets.length)}` : "";
+
+  /** What "Copy to…" or "Move to…" is choosing a destination for. */
+  const [transferring, setTransferring] = useState<{ op: "copy" | "move"; entries: FileEntry[] } | null>(null);
+
+  /** Copy the menu's entries' paths or names, one per line, and say whether it worked. */
+  const copyPaths = (kind: CopyPathKind) => {
+    const text = copyPathText(ctxTargets, kind);
+    const what = kind === "path" ? (ctxTargets.length > 1 ? `${ctxTargets.length} paths` : "Path")
+      : ctxTargets.length > 1 ? `${ctxTargets.length} names` : "Name";
+    setCtxMenu(null);
+    void copyText(text).then((copied) => {
+      useToastStore.getState().push(copied ? `${what} copied` : "Could not copy to the clipboard", copied ? "success" : "error");
+    });
+  };
 
   /** The archive "Extract to…" is choosing a folder for. */
   const [extractToEntry, setExtractToEntry] = useState<FileEntry | null>(null);
@@ -231,11 +282,9 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
   const hiddenCount = entries.length - filterableCount;
 
   const sharedRowProps = {
-    entries: shownEntries, creatingFolder, newFolderName, renamingPath, renameValue, selectedPaths,
+    entries: shownEntries, creatingFolder, newFolderName, selectedPaths,
     sharedPaths: allSharedPaths, clipboard,
-    onRowClick: handleRowClick, onRowCtx: handleRowCtx,
-    onRenameChange: setRenameValue, onRenameCommit: commitRename,
-    onRenameCancel: () => setRenamingPath(null),
+    onRowClick: handleRowClick, onRowOpen: openEntry, onRowCtx: handleRowCtx,
     onFolderNameChange: setNewFolderName, onFolderCommit: commitNewFolder,
     onFolderCancel: () => setCreatingFolder(false),
     onToggleSelect: toggleSelect, onToggleSelectAll: toggleSelectAll,
@@ -291,6 +340,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
           root={filesRoot}
           onNavigate={openFromAddressBar}
           navError={navError}
+          readNavError={() => useFileStore.getState().navError}
           shortcutBlocked={!!ctxMenu || showBookmarkPopover}
         />
 
@@ -439,6 +489,11 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
           // through the gap. The header's own padding keeps the same space before scrolling.
           className={`wp-surface flex-1 min-w-0 px-3 sm:px-5 pb-4 overflow-auto ${viewMode === "list" && !loadingDir ? "" : "pt-4"}`}
           onContextMenu={(e) => { e.preventDefault(); setCtxMenu({ x: e.clientX, y: e.clientY, entry: null }); }}
+          // A click on the listing's empty space (not an entry, nor a control) clears the selection.
+          onClick={(e) => {
+            if (!(e.target instanceof Element) || e.target.closest("[data-entry], input, button, label")) return;
+            useFileStore.getState().clearSelection();
+          }}
         >
           {loadingDir ? (
             <p className="text-gray-500 text-sm">Loading…</p>
@@ -571,117 +626,132 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
         />
       )}
 
+      <RenameDialogs />
+
       <UploadProgressDialog />
       <OperationProgressDialog />
 
       <FileBrowserConfigDialog open={configOpen} onClose={() => setConfigOpen(false)} />
 
+      {/* Copy to… / Move to…: a destination picked in the folder browser, then the paste's own job. */}
+      {transferring && (
+        <FolderBrowserDialog
+          title={`${transferring.op === "copy" ? "Copy" : "Move"} ${transferring.entries.length === 1 ? `“${transferring.entries[0]!.name}”` : itemCount(transferring.entries.length)} to…`}
+          initialPath={currentPath}
+          verb={transferring.op === "copy" ? "Copy" : "Move"}
+          requireListed
+          problem={(dest) => transferProblem(transferring.op, transferring.entries.map(e => e.path), dest)}
+          onChoose={(dest) => { void transfer(transferring.op, transferring.entries.map(e => e.path), dest); }}
+          onClose={() => setTransferring(null)}
+        />
+      )}
+
       {/* Context menu */}
       {ctxMenu && (
-        <>
-          <div
-            className="fixed inset-0 z-90"
-            tabIndex={-1}
-            ref={(el) => el?.focus()}
-            onClick={() => setCtxMenu(null)}
-            onKeyDown={(e) => { if (e.key === "Escape") setCtxMenu(null); }}
-            onContextMenu={(e) => { e.preventDefault(); setCtxMenu(null); }}
-          />
-          <div
-            className="fixed z-91 min-w-42 bg-gray-800 border border-gray-700 rounded-lg shadow-2xl py-1 overflow-y-auto"
-            // A file's menu is taller than a phone's screen below most rows: it is kept on
-            // screen and scrolls rather than running off the bottom.
-            style={(() => {
-              const top = Math.max(8, Math.min(ctxMenu.y, window.innerHeight - 260));
-              return { left: Math.max(8, Math.min(ctxMenu.x, window.innerWidth - 180)), top, maxHeight: window.innerHeight - top - 8 };
-            })()}
-          >
-            {ctxMenu.entry ? (
-              <>
-                {/* With several checked, say which entry the single-entry actions (Open,
-                    Rename, Info…) act on; the counted ones act on all of them. */}
-                {ctxTargets.length > 1 && (
-                  <>
-                    <p className="px-3 pt-1 pb-1.5 text-[11px] text-gray-400 max-w-56 truncate" title={ctxMenu.entry.name}>
-                      {ctxMenu.entry.name} · {ctxTargets.length} checked
-                    </p>
-                    <CtxSep />
-                  </>
-                )}
-                <CtxItem label="Open"   icon={<FolderOpen   size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); e.isDir ? void navigateTo(e.path) : void openFile(e); }} />
-                <CtxItem label="Rename" icon={<Pencil        size={14} />} onClick={() => { const e = ctxMenu.entry!; setRenamingPath(e.path); setRenameValue(e.name); setCtxMenu(null); }} />
-                <CtxSep />
-                <MusicMenuItems entry={ctxMenu.entry} targets={ctxTargets} onClose={() => setCtxMenu(null)} />
-                <CtxItem label={`Copy${ctxCount}`} icon={<Copy size={14} />} onClick={() => {
-                  setClipboard("copy", ctxPaths); setCtxMenu(null);
-                }} />
-                <CtxItem label={`Cut${ctxCount}`}  icon={<Scissors size={14} />} onClick={() => {
-                  setClipboard("cut", ctxPaths); setCtxMenu(null);
-                }} />
-                <CtxSep />
-                {!ctxMenu.entry.isDir && (
-                  <CtxItem label="Download"    icon={<Download    size={14} />} onClick={() => { window.open(`/api/files/download?path=${encodeURIComponent(ctxMenu.entry!.path)}`); setCtxMenu(null); }} />
-                )}
-                <CtxItem label={ctxCount ? `Compress${ctxCount} to zip` : "Compress to zip"} icon={<Archive size={14} />} onClick={() => { setCtxMenu(null); void compress(ctxPaths); }} />
-                {!ctxMenu.entry.isDir && isExtractable(ctxMenu.entry.name) && (
-                  <>
-                    <CtxItem label="Extract here" icon={<PackageOpen size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); void extract(e); }} />
-                    <CtxItem label="Extract to…"  icon={<FolderInput size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); setExtractToEntry(e); }} />
-                  </>
-                )}
-                {ctxMenu.entry.ext === "flac" && (
-                  <CtxItem label="Convert to MP3" icon={<AudioLines size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); void convertFlac(e.path); }} />
-                )}
-                {!ctxMenu.entry.isDir && ctxMenu.entry.ext === "mp3" && (
-                  <CtxItem label="Edit ID3 tags…" icon={<Tags size={14} />} onClick={() => { setId3Target(ctxMenu.entry!); setCtxMenu(null); }} />
-                )}
-                {ctxMenu.entry.isDir && (
-                  <CtxItem label="Convert FLACs to MP3" icon={<AudioLines size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); void convertFlacFolder(e.path); }} />
-                )}
-                <CtxSep />
-                <CtxItem label="Permissions…" icon={<ShieldCheck  size={14} />} onClick={() => { setChmodTarget(ctxMenu.entry!); setCtxMenu(null); }} />
-                <CtxItem label="Info"          icon={<Info         size={14} />} onClick={() => { setInfoTarget(ctxMenu.entry!); setCtxMenu(null); }} />
-                {ctxMenu.entry.isDir && (
-                  <CtxItem label="Calculate size" icon={<FolderSearch size={14} />} onClick={() => {
-                    void calculateFolderSize(ctxMenu.entry!.path);
-                    if (!panelOpen) togglePanel();
-                    setCtxMenu(null);
-                  }} />
-                )}
-                {sambaEnabled && sambaSetupPresent && ctxMenu.entry.isDir && (
-                  managedSharedPaths.has(ctxMenu.entry.path) ? (
-                    <CtxItem label="Remove Share" icon={<FolderMinus size={14} />} onClick={() => {
-                      const e = ctxMenu.entry!;
-                      const share = shares.find(s => s.path === e.path && s.source === "anpan");
-                      if (share) setPendingRemoveShare(share);
-                      setCtxMenu(null);
-                    }} />
-                  ) : (
-                    <CtxItem label="Share…" icon={<Share2 size={14} />} onClick={() => {
-                      const e = ctxMenu.entry!;
-                      setAddShareInitial({ name: e.name.toLowerCase().replace(/[^a-z0-9]/g, "-"), path: e.path });
-                      setCtxMenu(null);
-                    }} />
-                  )
-                )}
-                <CtxSep />
-                <CtxItem label={`Delete${ctxCount}…`} danger icon={<Trash2       size={14} />} onClick={() => {
-                  setDeleteTargets(ctxTargets);
+        <ContextMenu
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          fromKeyboard={ctxMenu.keyboard}
+          label={ctxMenu.entry ? `Actions for ${ctxMenu.entry.name}` : "Actions for this folder"}
+          onClose={() => setCtxMenu(null)}
+        >
+          {ctxMenu.entry ? (
+            <>
+              {/* With several checked, say which entry the single-entry actions (Open,
+                  Info…) act on; the counted ones act on all of them. */}
+              {ctxTargets.length > 1 && (
+                <>
+                  <p className="px-3 pt-1 pb-1.5 text-[11px] text-gray-400 max-w-56 truncate" title={ctxMenu.entry.name}>
+                    {ctxMenu.entry.name} · {ctxTargets.length} checked
+                  </p>
+                  <CtxSep />
+                </>
+              )}
+              <CtxItem label="Open"   icon={<FolderOpen   size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); e.isDir ? void navigateTo(e.path) : void openFile(e); }} />
+              {/* Several checked: one dialog renames them all, by rules (the batch rename). */}
+              <CtxItem label={ctxCount ? `Rename${ctxCount}…` : "Rename…"} icon={<Pencil size={14} />} onClick={() => { setRenameTargets(ctxTargets); setCtxMenu(null); }} />
+              <CtxSep />
+              <MusicMenuItems entry={ctxMenu.entry} targets={ctxTargets} onClose={() => setCtxMenu(null)} />
+              <CtxItem label={`Copy${ctxCount}`} icon={<Copy size={14} />} onClick={() => {
+                setClipboard("copy", ctxPaths); setCtxMenu(null);
+              }} />
+              <CtxItem label={`Cut${ctxCount}`}  icon={<Scissors size={14} />} onClick={() => {
+                setClipboard("cut", ctxPaths); setCtxMenu(null);
+              }} />
+              <CtxItem label={`Copy${ctxCount} to…`} icon={<FolderInput size={14} />} onClick={() => {
+                setTransferring({ op: "copy", entries: ctxTargets }); setCtxMenu(null);
+              }} />
+              <CtxItem label={`Move${ctxCount} to…`} icon={<FolderOutput size={14} />} onClick={() => {
+                setTransferring({ op: "move", entries: ctxTargets }); setCtxMenu(null);
+              }} />
+              <CtxSubmenu label="Copy Path" icon={<Link size={14} />}>
+                <CtxItem label="Full path"              onClick={() => copyPaths("path")} />
+                <CtxItem label="Name with extension"    onClick={() => copyPaths("name")} />
+                <CtxItem label="Name without extension" onClick={() => copyPaths("stem")} />
+              </CtxSubmenu>
+              <CtxSep />
+              {!ctxMenu.entry.isDir && (
+                <CtxItem label="Download"    icon={<Download    size={14} />} onClick={() => { window.open(`/api/files/download?path=${encodeURIComponent(ctxMenu.entry!.path)}`); setCtxMenu(null); }} />
+              )}
+              <CtxItem label={ctxCount ? `Compress${ctxCount} to zip` : "Compress to zip"} icon={<Archive size={14} />} onClick={() => { setCtxMenu(null); void compress(ctxPaths); }} />
+              {!ctxMenu.entry.isDir && isExtractable(ctxMenu.entry.name) && (
+                <>
+                  <CtxItem label="Extract here" icon={<PackageOpen size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); void extract(e); }} />
+                  <CtxItem label="Extract to…"  icon={<FolderInput size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); setExtractToEntry(e); }} />
+                </>
+              )}
+              {ctxMenu.entry.ext === "flac" && (
+                <CtxItem label="Convert to MP3" icon={<AudioLines size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); void convertFlac(e.path); }} />
+              )}
+              {!ctxMenu.entry.isDir && ctxMenu.entry.ext === "mp3" && (
+                <CtxItem label="Edit ID3 tags…" icon={<Tags size={14} />} onClick={() => { setId3Target(ctxMenu.entry!); setCtxMenu(null); }} />
+              )}
+              {ctxMenu.entry.isDir && (
+                <CtxItem label="Convert FLACs to MP3" icon={<AudioLines size={14} />} onClick={() => { const e = ctxMenu.entry!; setCtxMenu(null); void convertFlacFolder(e.path); }} />
+              )}
+              <CtxSep />
+              <CtxItem label="Permissions…" icon={<ShieldCheck  size={14} />} onClick={() => { setChmodTarget(ctxMenu.entry!); setCtxMenu(null); }} />
+              <CtxItem label="Info"          icon={<Info         size={14} />} onClick={() => { setInfoTarget(ctxMenu.entry!); setCtxMenu(null); }} />
+              {ctxMenu.entry.isDir && (
+                <CtxItem label="Calculate size" icon={<FolderSearch size={14} />} onClick={() => {
+                  void calculateFolderSize(ctxMenu.entry!.path);
+                  if (!panelOpen) togglePanel();
                   setCtxMenu(null);
                 }} />
-              </>
-            ) : (
-              <>
-                <CtxItem label="New Folder"    icon={<FolderPlus size={14} />} onClick={() => { setCreatingFolder(true); setNewFolderName(""); setCtxMenu(null); }} />
-                <CtxItem label="Upload files…" icon={<Upload      size={14} />} onClick={() => { fileInputRef.current?.click(); setCtxMenu(null); }} />
-                {clipboard && (
-                  <CtxItem label={`Paste ${clipboard.paths.length} item(s)`} icon={<ClipboardPaste size={14} />}
-                    onClick={() => { void pasteClipboard(currentPath); setCtxMenu(null); }} />
-                )}
-              </>
-            )}
-          </div>
-        </>
+              )}
+              {sambaEnabled && sambaSetupPresent && ctxMenu.entry.isDir && (
+                managedSharedPaths.has(ctxMenu.entry.path) ? (
+                  <CtxItem label="Remove Share" icon={<FolderMinus size={14} />} onClick={() => {
+                    const e = ctxMenu.entry!;
+                    const share = shares.find(s => s.path === e.path && s.source === "anpan");
+                    if (share) setPendingRemoveShare(share);
+                    setCtxMenu(null);
+                  }} />
+                ) : (
+                  <CtxItem label="Share…" icon={<Share2 size={14} />} onClick={() => {
+                    const e = ctxMenu.entry!;
+                    setAddShareInitial({ name: e.name.toLowerCase().replace(/[^a-z0-9]/g, "-"), path: e.path });
+                    setCtxMenu(null);
+                  }} />
+                )
+              )}
+              <CtxSep />
+              <CtxItem label={`Delete${ctxCount}…`} danger icon={<Trash2       size={14} />} onClick={() => {
+                setDeleteTargets(ctxTargets);
+                setCtxMenu(null);
+              }} />
+            </>
+          ) : (
+            <>
+              <CtxItem label="New Folder"    icon={<FolderPlus size={14} />} onClick={() => { setCreatingFolder(true); setNewFolderName(""); setCtxMenu(null); }} />
+              <CtxItem label="Upload files…" icon={<Upload      size={14} />} onClick={() => { fileInputRef.current?.click(); setCtxMenu(null); }} />
+              {clipboard && (
+                <CtxItem label={`Paste ${clipboard.paths.length} item(s)`} icon={<ClipboardPaste size={14} />}
+                  onClick={() => { void pasteClipboard(currentPath); setCtxMenu(null); }} />
+              )}
+            </>
+          )}
+        </ContextMenu>
       )}
     </div>
   );

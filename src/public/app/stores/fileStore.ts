@@ -1,7 +1,10 @@
 import { create } from "zustand";
 import { api } from "../lib/api";
 import type { FileEntry, ViewMode, UploadItem, CtxMenu, SambaShare, ShareBackend, FileBrowserConfig } from "../pages/files/types";
-import { ListingGate, normalizePath } from "../pages/files/helpers";
+import { ListingGate, normalizePath, parentPath, rangeSelection, type ListingToken } from "../pages/files/helpers";
+import { joinName } from "../pages/files/batch-rename";
+import type { BatchItemResult } from "../../../lib/rename-batch";
+import { listingCache, nextReadMark, sortEntries } from "../pages/files/listing-cache";
 import { useToastStore } from "./toastStore";
 import { UploadControl, newUploadId, uploadInChunks } from "../lib/chunked-upload";
 import { readStartAnswer, useJobsStore } from "./jobsStore";
@@ -202,8 +205,11 @@ interface FileState {
   saveMsg:      string;
 
   // ── Rename ────────────────────────────────────────────────────────────────
-  renamingPath: string | null;
-  renameValue:  string;
+  /**
+   * What the rename dialog is open for, in listing order: one entry opens the rename dialog,
+   * several the batch rename dialog; empty when neither is open.
+   */
+  renameTargets: FileEntry[];
 
   // ── Delete ────────────────────────────────────────────────────────────────
   deleteTargets: FileEntry[];
@@ -219,6 +225,11 @@ interface FileState {
   /** Name filter applied to the current directory's listing. */
   filterQuery:   string;
   selectedPaths: Set<string>;
+  /**
+   * Where a Shift+click range starts: the entry last clicked to select or toggle. Reset on
+   * moving to another folder, and when the selection is cleared.
+   */
+  selectionAnchor: string | null;
 
   // ── Context menu ──────────────────────────────────────────────────────────
   ctxMenu: CtxMenu | null;
@@ -306,8 +317,18 @@ interface FileState {
    * no error shown, and what is checked stays checked (a job finished; the user did nothing).
    * "superseded" when a newer navigation made this one moot: not a failure, so callers must
    * neither report it nor recover from it.
+   *
+   * A navigation to a folder held in the listing cache shows that listing at once and
+   * answers "shown", then reads the folder again with `revalidate`: a background refresh
+   * that, should the folder no longer be readable, says so in `navError`. With `validate`
+   * (a configured start folder, which falls back to home when it cannot be opened) the
+   * cached listing still shows at once, but the answer is that re-read's.
    */
-  loadDirContent:   (path: string, opts?: { navigation?: boolean; background?: boolean }) => Promise<ListingResult>;
+  loadDirContent:   (path: string, opts?: {
+    navigation?: boolean; background?: boolean; revalidate?: boolean; validate?: boolean;
+    /** For a revalidation: the navigation it belongs to, whose end makes its answer moot. */
+    token?: ListingToken;
+  }) => Promise<ListingResult>;
   navigateTo:       (path: string) => Promise<void>;
   /** Go to the Home folder: the configured start path when set, else the user's home (see `homeFolder`). */
   goHome:           () => Promise<void>;
@@ -317,7 +338,18 @@ interface FileState {
   // File ops
   openFile:         (entry: FileEntry) => Promise<void>;
   saveFile:         () => Promise<void>;
-  commitRename:     (entry: FileEntry) => Promise<void>;
+  /**
+   * Rename `entry` to `newName` in its folder, then re-read the folder. Resolves to why the
+   * server refused (the dialog shows it and stays open), or null once renamed.
+   */
+  renameEntry:      (entry: FileEntry, newName: string) => Promise<string | null>;
+  /**
+   * Rename several entries of the folder on screen at once. The server checks them all before
+   * renaming any; if one fails while they run, it renames the done ones back where it can and
+   * reports each. Resolves to null once all are renamed, else to what happened (see
+   * BatchRenameFailure). The folder is read again either way.
+   */
+  renameEntries:    (renames: { entry: FileEntry; newName: string }[]) => Promise<BatchRenameFailure | null>;
   confirmDelete:    () => Promise<void>;
   setDeleteTargets: (entries: FileEntry[]) => void;
   commitNewFolder:  () => Promise<void>;
@@ -334,8 +366,20 @@ interface FileState {
   setClipboard:          (op: "copy" | "cut", paths: string[]) => void;
   clearClipboard:        () => void;
   pasteClipboard:        (destination: string) => Promise<void>;
+  /**
+   * Copy or move `paths` into `destination` as the server's streamed copy and move do (the
+   * paste's way, with its progress dialog and its handling of names already there), then
+   * re-read what changed. Resolves to whether it all went through.
+   */
+  transfer:              (op: "copy" | "move", paths: string[], destination: string) => Promise<boolean>;
   calculateFolderSize:   (path: string) => Promise<void>;
   setOpProgress:   (v: FileState["opProgress"]) => void;
+  /**
+   * Say that `folders` changed elsewhere (a folder made in a dialog, say): what is kept of them
+   * is forgotten, and the one on screen is read again. `moved` are folders moved or deleted,
+   * whose insides are forgotten too.
+   */
+  refreshFolders:  (folders: string[], moved?: string[]) => Promise<void>;
   convertFlac:       (path: string, overwrite?: boolean) => Promise<void>;
   convertFlacFolder: (path: string) => Promise<void>;
 
@@ -352,7 +396,15 @@ interface FileState {
   reloadSmbd:       () => Promise<boolean>;
 
   // Selection
+  /** Check `path` and toggle it, making it the anchor. */
   toggleSelect:    (path: string) => void;
+  /** Check only `path` (a plain click), making it the anchor. */
+  selectOnly:      (path: string) => void;
+  /**
+   * Shift+click on `path`: check the entries shown from the anchor to it, added to what is
+   * checked with `add` (Ctrl+Shift+click). The anchor stays, as in Explorer.
+   */
+  selectRange:     (path: string, add: boolean) => void;
   toggleSelectAll: () => void;
   /** Uncheck everything. Not toggleSelectAll, which checks all when only some are checked. */
   clearSelection:  () => void;
@@ -372,8 +424,7 @@ interface FileState {
   setDrawerEntry:       (e: FileEntry | null) => void;
   setFileContent:       (v: string) => void;
   setSaveMsg:           (v: string) => void;
-  setRenamingPath:      (v: string | null) => void;
-  setRenameValue:       (v: string) => void;
+  setRenameTargets:     (entries: FileEntry[]) => void;
   setDeleteTarget:      (e: FileEntry | null) => void; // kept for legacy single-item callers
   setCreatingFolder:    (v: boolean) => void;
   setNewFolderName:     (v: string) => void;
@@ -395,6 +446,17 @@ interface FileState {
  * its behalf.
  */
 export type ListingResult = "shown" | "failed" | "superseded";
+
+/** How a batch rename that did not fully go through ended. */
+export interface BatchRenameFailure {
+  error: string;
+  /** The server's report on each rename, in the order sent; empty when it refused the batch before renaming any, or never answered. */
+  results: BatchItemResult[];
+  /** Nothing is left renamed: refused before it ran, or every rename done was put back. */
+  rolledBack: boolean;
+  /** No answer came (a lost connection): whether anything was renamed is not known. */
+  unknown: boolean;
+}
 
 // ─── Upload state outside the store: an XHR is not state to render ────────────
 
@@ -422,8 +484,6 @@ const listings = new ListingGate();
 const archiveJobDirs = new Map<string, string>();
 let unwatchArchiveJobs: (() => void) | null = null;
 
-/** Counts listing starts and job ends together, so either can tell which came first. */
-let listingClock = 0;
 /**
  * Folders a job finished writing into, with when it last ended. A listing of one of these that
  * set off before that may have read the folder before the job's output was there -- a
@@ -432,7 +492,7 @@ let listingClock = 0;
  * still be on their way. One entry per folder a job wrote into, so it stays small.
  */
 const jobEndedIn = new Map<string, number>();
-/** The listing on screen: its folder, and when that listing set off (on {@link listingClock}). */
+/** The listing on screen: its folder, and when that listing set off (on {@link nextReadMark}'s clock). */
 let displayed = { path: "", startedAt: 0 };
 
 /**
@@ -479,7 +539,10 @@ function settleArchiveJobs(jobs: ReturnType<typeof useJobsStore.getState>["jobs"
     if (!status || status === "running") continue;
     archiveJobDirs.delete(id);
     const files = useFileStore.getState();
-    jobEndedIn.set(dir, ++listingClock);
+    jobEndedIn.set(dir, nextReadMark());
+    // Forgotten first, on screen or not: a read that set off before the job's end may answer
+    // later, and must not put the folder as it was back in the cache.
+    listingCache.invalidate(dir);
     if (files.currentPath === dir) void files.loadDirContent(dir, { background: true });
   }
   if (archiveJobDirs.size === 0) { unwatchArchiveJobs?.(); unwatchArchiveJobs = null; }
@@ -514,8 +577,7 @@ export const useFileStore = create<FileState>((set, get) => ({
   saving:       false,
   saveMsg:      "",
 
-  renamingPath: null,
-  renameValue:  "",
+  renameTargets: [],
 
   deleteTargets: [],
 
@@ -526,6 +588,7 @@ export const useFileStore = create<FileState>((set, get) => ({
   showHidden:    readShowHidden(),
   filterQuery:   "",
   selectedPaths: new Set<string>(),
+  selectionAnchor: null,
 
   ctxMenu: null,
 
@@ -601,7 +664,9 @@ export const useFileStore = create<FileState>((set, get) => ({
         // failure fall back to homePath and warn the user. Overtaken by a folder opened
         // meanwhile, it is neither a failure nor a reason to go home: that folder stays.
         const tryNavigate = async (path: string, label: string): Promise<boolean> => {
-          const result = await get().loadDirContent(path, { navigation: true });
+          // Validated: a listing kept from before shows at once, but only the server's answer
+          // says the folder can still be opened.
+          const result = await get().loadDirContent(path, { navigation: true, validate: true });
           if (result === "failed") {
             set({ navError: "" });
             useToastStore.getState().push(`Configured ${label} "${path}" is inaccessible — returning to home`, "error");
@@ -641,10 +706,29 @@ export const useFileStore = create<FileState>((set, get) => ({
     const trimmed = normalizePath(path);
     if (!trimmed) return "failed";
     const navigation = opts?.navigation === true;
-    const background = !navigation && opts?.background === true;
+    const revalidate = !navigation && opts?.revalidate === true;
+    const background = !navigation && (opts?.background === true || revalidate);
+    /**
+     * Stale once another navigation starts: an answer to this one (or to the revalidation of
+     * the navigation it belongs to) is then not acted on.
+     */
+    const navToken = navigation ? listings.navigate() : (revalidate ? opts?.token ?? null : null);
     if (navigation) {
+      const cached = listingCache.get(trimmed);
+      if (cached) {
+        // Shown at once, settling this navigation (and dropping any other on its way), then
+        // read again in the background: the user sees the folder without waiting for it.
+        wantedPath = null;
+        showListing(trimmed, cached.entries, cached.readAt, false, true);
+        set({ loadingDir: false });
+        const check = get().loadDirContent(trimmed, { revalidate: true, token: navToken ?? undefined });
+        if (!opts?.validate) { void check; return "shown"; }
+        // A validation answers the navigation it was part of: once another has started (even
+        // back to this same folder), its failure must not send the user elsewhere.
+        const result = await check;
+        return navToken && !listings.current(navToken) ? "superseded" : result;
+      }
       wantedPath = trimmed;
-      listings.navigate();
     }
     /** The folder whose answer is shown now: the one being opened, else the one shown. */
     const target = () => wantedPath ?? get().currentPath;
@@ -657,7 +741,7 @@ export const useFileStore = create<FileState>((set, get) => ({
       if (wantedPath === trimmed) wantedPath = null;
       return true;
     };
-    const startedAt = ++listingClock;
+    const startedAt = nextReadMark();
     // A background refresh has no loading state, so it neither sets nor holds one.
     if (!background) {
       dirRequestsInFlight.set(trimmed, (dirRequestsInFlight.get(trimmed) ?? 0) + 1);
@@ -665,42 +749,36 @@ export const useFileStore = create<FileState>((set, get) => ({
     }
     try {
       const { data, error } = await api.api.files.list.get({ query: { path: trimmed } });
+      // Kept whether or not it is shown: a folder passed through on the way elsewhere opens
+      // at once next time. A folder that cannot be read is no longer kept at all.
+      const listed = error ? null : sortEntries(data as unknown as FileEntry[]);
+      if (listed) listingCache.set(trimmed, listed, startedAt);
+      // A newer listing that did read it stays: this failure is older news.
+      else listingCache.failed(trimmed, startedAt);
+      // Another navigation started since, even back to this same folder: this one is over.
+      // Checked before owns(), which would settle the newer navigation's folder on its behalf
+      // and leave that one's own answer with nowhere to show.
+      if (navToken && !listings.current(navToken)) return "superseded";
       if (!owns()) return "superseded";
-      if (error) {
+      if (!listed) {
+        const reason = (error?.value as { error?: string } | undefined)?.error ?? `Cannot open "${trimmed}"`;
+        // A folder shown from the cache that can no longer be read: say so, as opening it would.
+        if (revalidate) set({ navError: reason });
         if (background) return "failed";
-        set({ navError: (error.value as { error?: string })?.error ?? `Cannot open "${trimmed}"` });
+        set({ navError: reason });
         catchUpOnScreen();
         return "failed";
       }
       // A newer listing of this same folder is already on screen (a job's refresh that
       // answered first): this older answer read the folder earlier and must not replace it.
       if (displayed.path === trimmed && displayed.startedAt > startedAt) return "shown";
-      const data2 = data as unknown as FileEntry[];
-      data2.sort((a, b) => {
-        if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
-        return a.name.localeCompare(b.name);
-      });
-      // A filter belongs to the directory it was typed in, so changing directory clears
-      // it -- otherwise the next listing arrives silently filtered. Re-reading the *same*
-      // directory (after a rename or a delete) keeps it, since the user is still using it.
-      const samePath = get().currentPath === trimmed;
-      // A background refresh keeps what is checked, where it is still there: it runs on its
-      // own (a job finished) and may land while a context menu acts on those entries.
-      const listed = new Set(data2.map(e => e.path));
-      const selectedPaths = background
-        ? new Set([...get().selectedPaths].filter(p => listed.has(p)))
-        : new Set<string>();
-      set({
-        entries: data2, currentPath: trimmed,
-        selectedPaths,
-        ...(samePath ? {} : { filterQuery: "" }),
-      });
-      displayed = { path: trimmed, startedAt };
+      showListing(trimmed, listed, startedAt, background, navigation);
       // A job that wrote here ended after this listing set off: read the folder once more.
       // The refresh is dropped like any other if the user has moved on by the time it returns.
       if ((jobEndedIn.get(trimmed) ?? 0) > startedAt) void get().loadDirContent(trimmed, { background: true });
       return "shown";
     } catch (e) {
+      if (navToken && !listings.current(navToken)) return "superseded";
       if (!owns()) return "superseded";
       if (!background) { set({ navError: String(e) }); catchUpOnScreen(); }
       return "failed";
@@ -731,7 +809,7 @@ export const useFileStore = create<FileState>((set, get) => ({
     if (startPath.trim()) {
       if (!listings.current(mine)) return;
       // A start path that is gone, or no longer allowed, leaves Home at the home folder.
-      if (await openFolder(startPath) !== "failed") return;
+      if (await openFolder(startPath, { validate: true }) !== "failed") return;
       set({ navError: "" });
       useToastStore.getState().push(`Configured start path "${startPath}" is inaccessible — returning to home`, "error");
       mine = listings.mark();
@@ -841,19 +919,60 @@ export const useFileStore = create<FileState>((set, get) => ({
     }
   },
 
-  commitRename: async (entry) => {
-    const { renameValue, currentPath, loadDirContent } = get();
-    if (!renameValue.trim() || renameValue === entry.name) { set({ renamingPath: null }); return; }
-    const to = (currentPath.endsWith("/") ? currentPath : currentPath + "/") + renameValue.trim();
+  renameEntry: async (entry, newName) => {
+    // The folder the entry is in, from its own path: the page may have moved on meanwhile.
+    const folder = parentPath(entry.path);
+    let failure: string | null = null;
     try {
-      const { error } = await api.api.files.rename.post({ from: entry.path, to });
-      if (!error) await loadDirContent(currentPath);
-    } catch { /* ignore */ }
-    set({ renamingPath: null });
+      const { error } = await api.api.files.rename.post({ from: entry.path, to: joinName(folder, newName) });
+      if (error) failure = answerError(error.value, `Could not rename "${entry.name}"`);
+    } catch {
+      failure = "Connection lost";
+    }
+    if (failure === null) await refreshAfterChange([folder], entry.isDir ? [entry.path] : []);
+    return failure;
+  },
+
+  renameEntries: async (renames) => {
+    if (renames.length === 0) return null;
+    const folder = parentPath(renames[0]!.entry.path);
+    let failure: BatchRenameFailure | null = null;
+    try {
+      const { error } = await api.api.files["rename-batch"].post({
+        renames: renames.map(r => ({ from: r.entry.path, to: joinName(folder, r.newName) })),
+      });
+      if (error) {
+        const body = error.value as { error?: unknown; results?: BatchItemResult[]; rolledBack?: boolean } | null;
+        const status = (error as { status?: number }).status ?? 0;
+        const hasReport = Array.isArray(body?.results);
+        // The route refuses a batch before renaming any with one of these, and no report.
+        const refusedBeforeRun = PREFLIGHT_REFUSALS.has(status) && !hasReport;
+        if (typeof body?.error !== "string" || (!hasReport && !refusedBeforeRun)) {
+          // Not an answer of ours: the connection failed (Eden reports that as a bare 503), or
+          // a layer in front answered (a proxy's 502, even with an `error` of its own), maybe
+          // after the batch ran. Nothing says what the server did.
+          failure = unknownOutcome();
+        } else {
+          const results = Array.isArray(body.results) ? body.results : [];
+          failure = {
+            error: body.error,
+            results,
+            // A refusal with no report renamed nothing.
+            rolledBack: results.length === 0 || body.rolledBack === true,
+            unknown: false,
+          };
+        }
+      }
+    } catch {
+      failure = unknownOutcome();
+    }
+    // Re-read even after a failure: a rename that could not be undone left the folder changed.
+    await refreshAfterChange([folder], renames.filter(r => r.entry.isDir).map(r => r.entry.path));
+    return failure;
   },
 
   confirmDelete: async () => {
-    const { deleteTargets, currentPath, loadDirContent } = get();
+    const { deleteTargets, currentPath } = get();
     if (!deleteTargets.length) return;
     const results: (string | null)[] = await Promise.all(deleteTargets.map(e => api.api.files.delete.delete({ path: e.path })
       .then(r => r.error ? ((r.error.value as { error?: string })?.error ?? `Could not delete ${e.name}`) : null)
@@ -863,7 +982,8 @@ export const useFileStore = create<FileState>((set, get) => ({
       const detail = failures.length === 1 ? failures[0]! : `${failures.length} items were not deleted. ${failures[0]}`;
       useToastStore.getState().push(detail, "error");
     }
-    await loadDirContent(currentPath);
+    // Folders deleted take whatever was kept of the folders inside them along.
+    await refreshAfterChange([currentPath], deleteTargets.filter(e => e.isDir).map(e => e.path));
     set({ deleteTargets: [], selectedPaths: new Set() });
   },
 
@@ -944,52 +1064,86 @@ export const useFileStore = create<FileState>((set, get) => ({
   /** Clear the clipboard state. */
   clearClipboard: () => set({ clipboard: null }),
 
-  /**
-   * Execute the pending clipboard operation (copy or move) into `destination`,
-   * streaming progress via SSE and refreshing the destination directory on completion.
-   */
+  /** Paste what the clipboard holds into `destination`: a copy, or a move for what was cut. */
   pasteClipboard: async (destination) => {
-    const { clipboard, loadDirContent } = get();
+    const { clipboard } = get();
     if (!clipboard) return;
+    const done = await get().transfer(clipboard.op === "copy" ? "copy" : "move", clipboard.paths, destination);
+    // What was cut is pasted once: the clipboard empties when the move went through.
+    if (done && clipboard.op === "cut" && get().clipboard === clipboard) set({ clipboard: null });
+  },
 
-    const title = clipboard.op === "copy"
-      ? `Copying ${clipboard.paths.length} item(s)…`
-      : `Moving ${clipboard.paths.length} item(s)…`;
-
+  transfer: async (op, paths, destination) => {
+    if (paths.length === 0) return false;
+    const title = op === "copy" ? `Copying ${paths.length} item(s)…` : `Moving ${paths.length} item(s)…`;
     set({ opProgress: { title, logs: [], done: false, error: "" } });
 
-    type SSEEvent = { data: { log?: string; ok?: boolean; error?: string } };
+    type SSEEvent = { data: { log?: string; ok?: boolean; error?: string; end?: boolean } };
+    /** What the stream has said so far. */
+    const heard: TransferHeard = { ok: false, errors: [], end: false };
+    const finish = (error = "") => set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, done: true, error } : null }));
+    /** Re-read what changed: the destination, and for a move the folders taken from (and those moved). */
+    const refresh = () => {
+      const moved = op === "move" ? paths : [];
+      // What lands in the destination keeps its name there, and may merge into a folder of
+      // that name already there (cp -r does): whatever was kept inside those is out of date.
+      const landed = paths.map(p => joinName(destination, p.slice(p.lastIndexOf("/") + 1)));
+      return refreshAfterChange([destination, ...moved.map(parentPath)], [...moved, ...landed]);
+    };
 
     try {
-      const endpoint = clipboard.op === "copy"
+      const endpoint = op === "copy"
         ? (api.api.files as unknown as { copy: { post: (b: { sources: string[]; destination: string }) => Promise<{ data: unknown; error: unknown }> } }).copy
         : (api.api.files as unknown as { move: { post: (b: { sources: string[]; destination: string }) => Promise<{ data: unknown; error: unknown }> } }).move;
 
-      const { data, error } = await endpoint.post({ sources: clipboard.paths, destination });
+      const { data, error } = await endpoint.post({ sources: paths, destination });
       if (error) {
-        set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, done: true, error: (error as { value?: { error?: string } }).value?.error ?? "Request failed" } : null }));
-        return;
+        const { status, value } = error as { status?: number; value?: { error?: string } };
+        // A refused stream's own message does not reach here (Eden reads an error's body as
+        // JSON); 409 is the routes' refusal of a destination that is not a folder now.
+        finish(value?.error ?? (status === 409 ? "The destination is not a folder, or no longer exists" : "Request failed"));
+        return false;
       }
-      if (!data) {
-        set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, done: true, error: "No stream received" } : null }));
-        return;
-      }
+      if (!data) { finish("No stream received"); return false; }
 
       for await (const event of data as AsyncIterable<SSEEvent>) {
         const m = event.data;
         if (!m) continue;
         if (m.log !== undefined) {
           set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, logs: [...s.opProgress.logs, m.log!] } : null }));
-        } else if (m.ok) {
-          if (clipboard.op === "cut") set({ clipboard: null });
-          await loadDirContent(destination);
-          set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, done: true } : null }));
-        } else if (m.error) {
-          set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, done: true, error: m.error! } : null }));
         }
+        // An error is about one source (one skipped, or the step that stopped it): it is kept
+        // and shown in the log, and the stream read on. Only `end` (or the stream closing) ends it.
+        if (m.error !== undefined) {
+          heard.errors.push(m.error);
+          set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, logs: [...s.opProgress.logs, `Error: ${m.error}`] } : null }));
+        }
+        if (m.ok) heard.ok = true;
+        if (m.end) { heard.end = true; break; }
       }
+      return await conclude(false);
     } catch (err) {
-      set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, done: true, error: err instanceof Error ? err.message : String(err) } : null }));
+      // The stream broke while being read. What it had said already still stands (a success,
+      // or the server's own errors); only with nothing said is the outcome unknown.
+      return await conclude(true, err instanceof Error ? err.message : String(err));
+    }
+
+    /**
+     * End the operation with what the stream said (see transferOutcome). A success re-reads the
+     * folders before the dialog says Done; anything else says so at once, the folders being
+     * forgotten and re-read meanwhile, so the dialog never waits on that listing.
+     */
+    async function conclude(broken: boolean, reason?: string): Promise<boolean> {
+      const outcome = transferOutcome(op, heard, broken, reason);
+      if (outcome.ok) {
+        if (op === "move") dropFromCutClipboard(paths);
+        await refresh().catch(() => {});
+        finish();
+        return true;
+      }
+      void refresh().catch(() => {});
+      finish(outcome.error);
+      return false;
     }
   },
 
@@ -1004,6 +1158,8 @@ export const useFileStore = create<FileState>((set, get) => ({
 
   /** Directly set (or clear) the copy/move progress dialog state. */
   setOpProgress: (v) => set({ opProgress: v }),
+
+  refreshFolders: (folders, moved) => refreshAfterChange(folders, moved),
 
   /** Convert every FLAC in a folder, streaming per-file progress into the shared dialog. */
   convertFlacFolder: async (path) => {
@@ -1031,7 +1187,7 @@ export const useFileStore = create<FileState>((set, get) => ({
         if (!m) continue;
         if (m.progress !== undefined) patch({ percent: m.progress });
         else if (m.log !== undefined) set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, logs: [...s.opProgress.logs, m.log!] } : null }));
-        else if (m.ok)                { await get().loadDirContent(get().currentPath); patch({ done: true, percent: 100 }); }
+        else if (m.ok)                { await refreshAfterChange([path, parentPath(path)]); patch({ done: true, percent: 100 }); }
         else if (m.error)             patch({ done: true, error: m.error, percent: undefined });
       }
     } catch (err) {
@@ -1073,7 +1229,7 @@ export const useFileStore = create<FileState>((set, get) => ({
         if (!m) continue;
         if (m.progress !== undefined)   patch({ percent: m.progress });
         else if (m.log !== undefined)   set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, logs: [...s.opProgress.logs, m.log!] } : null }));
-        else if (m.ok)                  { await get().loadDirContent(get().currentPath); patch({ done: true, percent: 100 }); }
+        else if (m.ok)                  { await refreshAfterChange([parentPath(path)]); patch({ done: true, percent: 100 }); }
         else if (m.error) {
           patch({
             done:  true,
@@ -1197,11 +1353,22 @@ export const useFileStore = create<FileState>((set, get) => ({
     set((s) => {
       const next = new Set(s.selectedPaths);
       next.has(path) ? next.delete(path) : next.add(path);
-      return { selectedPaths: next };
+      return { selectedPaths: next, selectionAnchor: path };
     });
   },
 
-  clearSelection: () => set({ selectedPaths: new Set<string>() }),
+  selectOnly: (path) => set({ selectedPaths: new Set([path]), selectionAnchor: path }),
+
+  selectRange: (path, add) => {
+    set((s) => ({
+      selectedPaths: rangeSelection(visibleEntries(s.entries, s.showHidden, s.filterQuery), s.selectionAnchor, path, s.selectedPaths, add),
+      // A range with no anchor shown starts at the entry clicked, which becomes the anchor.
+      selectionAnchor: s.selectionAnchor !== null && visibleEntries(s.entries, s.showHidden, s.filterQuery).some(e => e.path === s.selectionAnchor)
+        ? s.selectionAnchor : path,
+    }));
+  },
+
+  clearSelection: () => set({ selectedPaths: new Set<string>(), selectionAnchor: null }),
 
   toggleSelectAll: () => {
     set((s) => {
@@ -1258,8 +1425,7 @@ export const useFileStore = create<FileState>((set, get) => ({
   setDrawerEntry:       (drawerEntry)  => set({ drawerEntry }),
   setFileContent:       (fileContent)  => set({ fileContent }),
   setSaveMsg:           (saveMsg)      => set({ saveMsg }),
-  setRenamingPath:      (renamingPath) => set({ renamingPath }),
-  setRenameValue:       (renameValue)  => set({ renameValue }),
+  setRenameTargets:     (renameTargets) => set({ renameTargets }),
   setDeleteTarget:      (e) => set({ deleteTargets: e ? [e] : [] }),
   setDeleteTargets:     (deleteTargets) => set({ deleteTargets }),
   setCreatingFolder:    (creatingFolder) => set({ creatingFolder }),
@@ -1277,13 +1443,39 @@ export const useFileStore = create<FileState>((set, get) => ({
 
 export type { FileState };
 
+/**
+ * Put the listing of `path`, read at `readAt`, on screen. A filter belongs to the folder it
+ * was typed in, so moving to another folder clears it; re-reading the same folder (after a
+ * rename or a delete) keeps it, as the user is still using it. A `background` refresh keeps
+ * what is checked, where it is still listed: it runs on its own (a job finished) and may land
+ * while a context menu acts on those entries. Anything else starts with nothing checked.
+ */
+function showListing(path: string, entries: FileEntry[], readAt: number, background: boolean, navigation = false): void {
+  const state = useFileStore.getState();
+  const samePath = state.currentPath === path;
+  const listed = new Set(entries.map(e => e.path));
+  const selectedPaths = background
+    ? new Set([...state.selectedPaths].filter(p => listed.has(p)))
+    : new Set<string>();
+  useFileStore.setState({
+    entries, currentPath: path,
+    selectedPaths,
+    ...(samePath ? {} : { filterQuery: "", selectionAnchor: null }),
+    // A folder the user moved to: an error left from an earlier move is no longer about where
+    // they are. A refresh leaves it (the user may not have read it yet); a re-read of a cached
+    // folder that fails afterwards sets its own.
+    ...(navigation ? { navError: "" } : {}),
+  });
+  displayed = { path, startedAt: readAt };
+}
+
 /** Open `path`, keeping it in the history and as the last path once it is shown. */
-async function openFolder(path: string): Promise<ListingResult> {
+async function openFolder(path: string, opts?: { validate?: boolean }): Promise<ListingResult> {
   // Not trimmed: a folder's own path (a breadcrumb, the history, a bookmark) is exact, and a
   // name may end in a space. The address bar trims what was typed, before it gets here.
   const trimmed = normalizePath(path);
   const { loadDirContent, updateLastPath } = useFileStore.getState();
-  const outcome = await loadDirContent(trimmed, { navigation: true });
+  const outcome = await loadDirContent(trimmed, { navigation: true, validate: opts?.validate });
   // Overtaken, it is not where the user is: kept out of the history and the last path.
   if (outcome !== "shown") return outcome;
   useFileStore.setState((state) => {
@@ -1294,6 +1486,79 @@ async function openFolder(path: string): Promise<ListingResult> {
   });
   updateLastPath(trimmed);
   return outcome;
+}
+
+/**
+ * Take moved `paths` out of a clipboard holding them as cut: pasting them again would name
+ * entries that are no longer there. A clipboard left with nothing is emptied.
+ */
+function dropFromCutClipboard(paths: readonly string[]): void {
+  const { clipboard } = useFileStore.getState();
+  if (clipboard?.op !== "cut") return;
+  const moved = new Set(paths);
+  const left = clipboard.paths.filter(p => !moved.has(p));
+  if (left.length !== clipboard.paths.length) {
+    useFileStore.setState({ clipboard: left.length ? { ...clipboard, paths: left } : null });
+  }
+}
+
+/** What a copy or move stream has said: whether it reported success, its errors, and its last word. */
+export interface TransferHeard {
+  ok: boolean;
+  errors: string[];
+  /** The `end` event came: the operation is over (servers before it close the stream instead). */
+  end: boolean;
+}
+
+/** What the progress dialog says when a copy or move stream ended without saying how it went. */
+function lostTransfer(op: "copy" | "move"): string {
+  return `The connection was lost before the ${op} said it had finished: the result is unknown. The folders are being read again; check them once they show.`;
+}
+
+/**
+ * How a copy or move ended, from what its stream said. `ok` with no errors is a success, even
+ * if the stream broke after it. Errors are failures, with the server's own messages, and a
+ * note when the stream did not say it was over. Nothing said at all, the outcome is unknown.
+ *
+ * @param broken - The stream broke while being read (rather than closing or ending).
+ * @param reason - Why it broke, when it did.
+ */
+export function transferOutcome(op: "copy" | "move", heard: TransferHeard, broken: boolean, reason?: string): { ok: boolean; error: string } {
+  if (heard.ok && heard.errors.length === 0) return { ok: true, error: "" };
+  const lost = `${lostTransfer(op)}${broken && reason ? ` (${reason})` : ""}`;
+  if (heard.errors.length > 0) {
+    return { ok: false, error: heard.end ? heard.errors.join("\n") : `${heard.errors.join("\n")}\n${lost}` };
+  }
+  if (heard.end) return { ok: false, error: `The ${op} ended without saying it went through. The folders are being read again; check them once they show.` };
+  return { ok: false, error: lost };
+}
+
+/** The statuses /rename-batch refuses a batch with before renaming anything (without a report). */
+const PREFLIGHT_REFUSALS = new Set([400, 403, 404, 409]);
+
+/** A batch rename whose answer never came: what it did is not known. */
+function unknownOutcome(): BatchRenameFailure {
+  return {
+    error: "No answer came from the server: whether the entries were renamed is not known. The folder has been read again.",
+    results: [], rolledBack: false, unknown: true,
+  };
+}
+
+/** The `error` a refusal carries, or `fallback` when it has none of ours (a proxy's page, say). */
+function answerError(value: unknown, fallback: string): string {
+  return (value as { error?: string } | null)?.error ?? fallback;
+}
+
+/**
+ * After a change made here (a rename, say): re-read the folders it touched that are on screen.
+ * `movedFolders` are folders that moved or went: listings of anything inside them are out of
+ * date wherever they are held.
+ */
+async function refreshAfterChange(folders: string[], movedFolders: string[] = []): Promise<void> {
+  for (const folder of movedFolders) listingCache.invalidateTree(folder);
+  for (const folder of folders) listingCache.invalidate(folder);
+  const { currentPath, loadDirContent } = useFileStore.getState();
+  if (folders.some(f => normalizePath(f) === currentPath)) await loadDirContent(currentPath);
 }
 
 /** Ask the browser to confirm before a reload or close drops saves not yet answered. */

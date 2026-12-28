@@ -16,11 +16,18 @@ type RowMode = { path: string; kind: "rename" | "remove" } | null;
  * remove one. Everything happens in place, with no dialog: on a phone this panel is a modal
  * drawer, and a dialog opened from it would sit behind it.
  */
-export function BookmarksPanel({ currentPath }: { currentPath: string }) {
+export function BookmarksPanel({ currentPath, onOpen, editable = true }: {
+  currentPath: string;
+  /** Open a bookmarked folder; the Files page's own navigation when not given. */
+  onOpen?: (path: string) => void;
+  /** Offer adding, renaming and removing bookmarks; off for a folder browser, which only opens them. */
+  editable?: boolean;
+}) {
   const bookmarks      = useFileStore(s => s.fileBrowserConfig.bookmarks);
   // The list is saved whole, so none is added to one that has not been read.
   const loaded         = useFileStore(s => s.configLoaded);
   const navigateTo     = useFileStore(s => s.navigateTo);
+  const open           = onOpen ?? ((path: string) => void navigateTo(path));
   const addBookmark    = useFileStore(s => s.addBookmark);
   const removeBookmark = useFileStore(s => s.removeBookmark);
   const renameBookmark = useFileStore(s => s.renameBookmark);
@@ -92,7 +99,7 @@ export function BookmarksPanel({ currentPath }: { currentPath: string }) {
     <section aria-labelledby={headingId} className={cardClass}>
       <div className="flex items-center justify-between">
         <h3 id={headingId} className={labelClass}>Bookmarks</h3>
-        <button
+        {editable && <button
           ref={addRef}
           type="button"
           onClick={startAdding}
@@ -102,7 +109,7 @@ export function BookmarksPanel({ currentPath }: { currentPath: string }) {
           className={`${iconButton} -m-1 hover:text-gray-200 disabled:opacity-40 disabled:cursor-not-allowed`}
         >
           <BookmarkPlus size={13} aria-hidden="true" />
-        </button>
+        </button>}
       </div>
 
       {error && (
@@ -143,9 +150,9 @@ export function BookmarksPanel({ currentPath }: { currentPath: string }) {
 
       {bookmarks.length === 0 && !adding && (
         <p className="text-xs text-gray-600">
-          {loaded
-            ? "No bookmarks yet. Bookmark the folder you are in with the button above."
-            : "Bookmarks have not been read yet."}
+          {!loaded
+            ? "Bookmarks have not been read yet."
+            : editable ? "No bookmarks yet. Bookmark the folder you are in with the button above." : "No bookmarks yet."}
         </p>
       )}
 
@@ -210,7 +217,7 @@ export function BookmarksPanel({ currentPath }: { currentPath: string }) {
                 <button
                   type="button"
                   data-bookmark={bm.path}
-                  onClick={() => void navigateTo(bm.path)}
+                  onClick={() => open(bm.path)}
                   title={`Open ${bm.path}`}
                   aria-current={active ? "location" : undefined}
                   className="flex-1 min-w-0 flex items-center gap-1.5 px-2 py-1.5 text-left text-xs outline-none focus-visible:ring-1 focus-visible:ring-blue-500 rounded-lg pointer-coarse:min-h-11"
@@ -224,7 +231,7 @@ export function BookmarksPanel({ currentPath }: { currentPath: string }) {
                   </span>
                 </button>
                 {/* Shown on hover or focus; always on a touch screen, which has no hover. */}
-                <div className="flex items-center pr-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 no-hover:opacity-100 transition-opacity">
+                {editable && <div className="flex items-center pr-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 no-hover:opacity-100 transition-opacity">
                   <button type="button"
                     onClick={() => { setAdding(false); setDraft(bm.name); setMode({ path: bm.path, kind: "rename" }); }}
                     title="Rename bookmark" aria-label={`Rename bookmark ${bm.name}`}
@@ -237,7 +244,7 @@ export function BookmarksPanel({ currentPath }: { currentPath: string }) {
                     className={`${iconButton} hover:text-red-400`}>
                     <Trash2 size={11} aria-hidden="true" />
                   </button>
-                </div>
+                </div>}
               </li>
             );
           })}

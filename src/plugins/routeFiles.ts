@@ -1,6 +1,6 @@
 import { Elysia, t, sse } from "elysia";
 import { resolve, join, basename, dirname, extname } from "node:path";
-import { readdir, stat, lstat, mkdir, rename, rm, chmod, chown, realpath } from "node:fs/promises";
+import { readdir, stat, lstat, mkdir, rm, chmod, chown, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { authGuard } from "./authGuard";
 import { config } from "../config";
@@ -20,20 +20,8 @@ import { abandonUpload, checkChunkQuery, receiveChunk, sweepStaleUploads } from 
 import type { SSEMsg } from "../lib/sse";
 import { SettingsStore } from "../stores/settings-store";
 import { UPLOAD_ID_RE } from "../constants/http";
-
-// ─── Types ────────────────────────────────────────────────────────────────────
-
-interface FileEntry {
-  name:     string;
-  path:     string;
-  isDir:    boolean;
-  size:     number;
-  modified: number;
-  ext:      string;
-  mode:     string; // octal string e.g. "755"
-  uid:      number;
-  gid:      number;
-}
+import { listDir } from "../lib/list-dir";
+import { planRenameBatch, renameFs, runRenameBatch } from "../lib/rename-batch";
 
 // ─── Path security ────────────────────────────────────────────────────────────
 
@@ -370,32 +358,18 @@ function isBinaryContent(bytes: Uint8Array): boolean {
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-async function listDir(dirPath: string): Promise<FileEntry[]> {
-  const names = await readdir(dirPath);
-  const entries: FileEntry[] = [];
-
-  for (const name of names) {
-    const full = join(dirPath, name);
-    try {
-      const s   = await stat(full);
-      const ext = s.isDirectory() ? "" : extname(name).slice(1).toLowerCase();
-      entries.push({
-        name,
-        path:     full,
-        isDir:    s.isDirectory(),
-        size:     s.isDirectory() ? 0 : s.size,
-        modified: s.mtimeMs,
-        ext,
-        mode:     (s.mode & 0o777).toString(8).padStart(3, "0"),
-        uid:      s.uid,
-        gid:      s.gid,
-      });
-    } catch {
-      // Skip entries that can't be stat'd (broken symlinks, permission errors, etc.)
-    }
-  }
-
-  return entries;
+/**
+ * Why `destination` cannot take a copy or a move, or null when it can: it must be a folder
+ * that exists now. cp, mv and rsync given a path that is not a folder take it as the new name
+ * of the source instead (replacing a file there), so a stale choice, or a folder replaced by a
+ * file since, would rename or overwrite rather than put the source inside it. Followed
+ * through links, as the guard has already resolved them within the root.
+ */
+async function destinationProblem(destination: string): Promise<string | null> {
+  const st = await stat(destination).catch(() => null);
+  if (!st) return `The destination folder no longer exists: ${destination}`;
+  if (!st.isDirectory()) return `The destination is not a folder: ${destination}`;
+  return null;
 }
 
 // ─── Plugin ───────────────────────────────────────────────────────────────────
@@ -486,19 +460,56 @@ export function filesPlugin(jwtSecret: string) {
     }, { body: t.Object({ path: t.String() }) })
 
     // POST /api/files/rename
+    //
+    // Never replaces what is at `to` (409 instead): plain rename() would overwrite a file
+    // there, or an empty folder, and the Files dialog checks the name against a listing
+    // that may be out of date.
     .post("/rename", async ({ body }) => {
+      // A NUL ends the path where the kernel reads it (renameat2 takes C strings), so
+      // "/data/a.txt\0x" would rename /data/a.txt: refused, as fs.rename refused it.
+      if (body.from.includes("\0") || body.to.includes("\0")) {
+        return Response.json({ error: "A path cannot contain a NUL character" }, { status: 400 });
+      }
       let from: string, to: string;
       try {
         from = guardEntry(body.from);
         to   = guardEntry(body.to);
       } catch { return forbidden(); }
       try {
-        await rename(from, to);
+        if (await renameFs.renameNoReplace(from, to) === "exists") {
+          return Response.json({ error: `"${basename(to)}" already exists` }, { status: 409 });
+        }
         return { ok: true };
-      } catch {
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return notFound();
         return serverError();
       }
     }, { body: t.Object({ from: t.String(), to: t.String() }) })
+
+    /**
+     * POST /api/files/rename-batch — rename several entries of one folder at once.
+     *
+     * Checked in full before any rename (see planRenameBatch): every path guarded as an
+     * entry, valid new names, one folder, no name twice, no swap (a→b with b→a: refused, not
+     * run through temporary names), no new name already taken unless its owner is renamed
+     * away too. Then one rename at a time, none replacing anything. If one fails while they
+     * run, those done are renamed back where possible, and the answer reports what became of
+     * each, in the order given. A service stopped part-way is not resumed: the report is
+     * held in memory only.
+     */
+    .post("/rename-batch", async ({ body }) => {
+      const plan = await planRenameBatch(body.renames, guardEntry);
+      if ("status" in plan) return Response.json({ error: plan.error }, { status: plan.status });
+      const outcome = await runRenameBatch(plan);
+      if (outcome.ok) return { ok: true, results: outcome.results };
+      return Response.json(
+        { error: outcome.error, results: outcome.results, rolledBack: outcome.rolledBack },
+        { status: outcome.rolledBack ? 409 : 500 },
+      );
+    }, {
+      body: t.Object({ renames: t.Array(t.Object({ from: t.String(), to: t.String() })) }),
+      detail: { summary: "Rename several entries of one folder at once: checked in full first; on a failure, those done are renamed back where possible and each is reported" },
+    })
 
     // GET /api/files/download?path=
     // Range is served explicitly rather than left to Bun's implicit handling of
@@ -1285,14 +1296,23 @@ export function filesPlugin(jwtSecret: string) {
     // POST /api/files/copy — SSE streaming copy (rsync or cp fallback)
     .post(
       "/copy",
-      async function*({ body, request }) {
+      async function*({ body, request, set }) {
         let sources: string[];
         let destination: string;
         try {
           sources     = body.sources.map(guardEntry);
           destination = guardPath(body.destination);
         } catch {
+          // Refused before anything ran: the last word too, so the client does not take the
+          // closed stream for a lost connection with an unknown result.
           yield sse({ data: { error: "Access denied" } satisfies SSEMsg });
+          yield sse({ data: { end: true } satisfies SSEMsg });
+          return;
+        }
+        const notFolder = await destinationProblem(destination);
+        if (notFolder) {
+          set.status = 409;
+          yield sse({ data: { error: notFolder } satisfies SSEMsg });
           return;
         }
 
@@ -1336,6 +1356,9 @@ export function filesPlugin(jwtSecret: string) {
 
             for (const src of sources) {
               if (aborted) return;
+              // Checked again before each: the folder may have gone, or become a file, since.
+              const gone = await destinationProblem(destination);
+              if (gone) { await agg.push({ error: gone }); return; }
               // Same stale-clipboard case as move: name the missing file rather than
               // letting rsync report it as an opaque exit code.
               if (!(await stat(src).catch(() => null))) {
@@ -1357,7 +1380,6 @@ export function filesPlugin(jwtSecret: string) {
               if (aborted) return;
               if (code !== 0) {
                 await agg.push({ error: `Copy failed with exit code ${code}` });
-                agg.end();
                 return;
               }
             }
@@ -1367,6 +1389,9 @@ export function filesPlugin(jwtSecret: string) {
           } catch (err) {
             await agg.push({ error: err instanceof Error ? err.message : String(err) });
           } finally {
+            // The last word, after any errors for single sources: the client knows the
+            // operation is over, rather than guessing from the stream closing.
+            if (!aborted) await agg.push({ end: true });
             agg.end();
           }
         })();
@@ -1379,14 +1404,23 @@ export function filesPlugin(jwtSecret: string) {
     // POST /api/files/move — SSE streaming move (same-device: mv; cross-device: rsync/cp+rm)
     .post(
       "/move",
-      async function*({ body, request }) {
+      async function*({ body, request, set }) {
         let sources: string[];
         let destination: string;
         try {
           sources     = body.sources.map(guardEntry);
           destination = guardPath(body.destination);
         } catch {
+          // Refused before anything ran: the last word too, so the client does not take the
+          // closed stream for a lost connection with an unknown result.
           yield sse({ data: { error: "Access denied" } satisfies SSEMsg });
+          yield sse({ data: { end: true } satisfies SSEMsg });
+          return;
+        }
+        const notFolder = await destinationProblem(destination);
+        if (notFolder) {
+          set.status = 409;
+          yield sse({ data: { error: notFolder } satisfies SSEMsg });
           return;
         }
 
@@ -1423,6 +1457,9 @@ export function filesPlugin(jwtSecret: string) {
 
             for (const src of sources) {
               if (aborted) return;
+              // Checked again before each: the folder may have gone, or become a file, since.
+              const gone = await destinationProblem(destination);
+              if (gone) { await agg.push({ error: gone }); return; }
               const [srcStat, destStat] = await Promise.all([
                 stat(src).catch(() => null),
                 stat(destination).catch(() => null),
@@ -1457,7 +1494,6 @@ export function filesPlugin(jwtSecret: string) {
                 if (aborted) return;
                 if (code !== 0) {
                   await agg.push({ error: `Move failed with exit code ${code}` });
-                  agg.end();
                   return;
                 }
               } else {
@@ -1476,7 +1512,6 @@ export function filesPlugin(jwtSecret: string) {
                 if (aborted) return;
                   if (code !== 0) {
                     await agg.push({ error: `Move failed with exit code ${code}` });
-                    agg.end();
                     return;
                   }
                   // rsync --remove-source-files deletes the files it transferred but leaves
@@ -1509,7 +1544,6 @@ export function filesPlugin(jwtSecret: string) {
                   if (aborted) return;
                   if (cpCode !== 0) {
                     await agg.push({ error: `Copy phase failed with exit code ${cpCode}` });
-                    agg.end();
                     return;
                   }
                   // No `force` here: cp leaves the source in place, so this rm is the
@@ -1532,6 +1566,9 @@ export function filesPlugin(jwtSecret: string) {
           } catch (err) {
             await agg.push({ error: err instanceof Error ? err.message : String(err) });
           } finally {
+            // The last word, after any errors for single sources: the client knows the
+            // operation is over, rather than guessing from the stream closing.
+            if (!aborted) await agg.push({ end: true });
             agg.end();
           }
         })();

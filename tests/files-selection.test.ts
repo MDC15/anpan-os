@@ -1,22 +1,22 @@
 import { test, expect, describe } from "bun:test";
-import { contextTargets, itemCount, normalizePath, selectionWithContextEntry, summarizeNames } from "../src/public/app/pages/files/helpers";
+import { contextTargets, copyPathText, itemCount, normalizePath, selectionWithContextEntry, summarizeNames } from "../src/public/app/pages/files/helpers";
 import type { FileEntry } from "../src/public/app/pages/files/types";
 
 /**
- * Opening the context menu on an entry adds it to the checked entries: the menu's
- * multi-entry actions (Copy, Cut, Compress, Delete) then act on everything checked, which
- * always includes what was right-clicked. It used to act on the selection only when the
- * clicked row was part of it, and on that row alone otherwise.
+ * Opening the context menu follows Explorer and Finder: on an entry that is checked, the
+ * whole selection stays and the menu acts on all of it; on any other entry, that entry alone
+ * becomes the selection. It used to be added to what was checked, so each right-click grew
+ * the selection and a menu meant for one file acted on others checked earlier.
  */
 describe("context menu selection", () => {
   test("nothing checked: the clicked entry becomes the only checked one", () => {
     expect([...selectionWithContextEntry(new Set(), "/d/a")]).toEqual(["/d/a"]);
   });
 
-  test("an unchecked entry is added to what is checked, which stays", () => {
+  test("an unchecked entry replaces what is checked", () => {
     const before = new Set(["/d/a", "/d/b", "/d/c"]);
     const after = selectionWithContextEntry(before, "/d/d");
-    expect([...after].sort()).toEqual(["/d/a", "/d/b", "/d/c", "/d/d"]);
+    expect([...after]).toEqual(["/d/d"]);
     expect([...before]).toEqual(["/d/a", "/d/b", "/d/c"]);   // not changed in place
   });
 
@@ -33,8 +33,13 @@ describe("what the menu acts on", () => {
   const entries = ["a", "b", "c", "d"].map(entry);
 
   test("the checked entries in listing order, taken when the menu opens", () => {
-    const selected = selectionWithContextEntry(new Set(["/d/c", "/d/a"]), "/d/d");
+    const selected = selectionWithContextEntry(new Set(["/d/c", "/d/a", "/d/d"]), "/d/d");
     expect(contextTargets(entries, selected, entries[3]!).map(e => e.name)).toEqual(["a", "c", "d"]);
+  });
+
+  test("a right-click outside the selection acts on that entry alone", () => {
+    const selected = selectionWithContextEntry(new Set(["/d/c", "/d/a"]), "/d/b");
+    expect(contextTargets(entries, selected, entries[1]!).map(e => e.name)).toEqual(["b"]);
   });
 
   test("never empty: the clicked entry is there even if the selection lost it", () => {
@@ -71,5 +76,26 @@ describe("folder keys", () => {
     expect(normalizePath("/../x")).toBe("/x");
     // A name that only looks like one is a name.
     expect(normalizePath("/a/..b/.c/...")).toBe("/a/..b/.c/...");
+  });
+});
+
+describe("Copy Path", () => {
+  const e = (name: string, isDir = false) => ({ name, path: `/data/media/${name}`, isDir });
+
+  test("full path, name, and name without the extension", () => {
+    const one = [e("song.flac")];
+    expect(copyPathText(one, "path")).toBe("/data/media/song.flac");
+    expect(copyPathText(one, "name")).toBe("song.flac");
+    expect(copyPathText(one, "stem")).toBe("song");
+  });
+
+  test("several entries: one per line, in listing order", () => {
+    const many = [e("Albums", true), e("a.tar.gz"), e(".env")];
+    expect(copyPathText(many, "path")).toBe("/data/media/Albums\n/data/media/a.tar.gz\n/data/media/.env");
+    expect(copyPathText(many, "stem")).toBe("Albums\na.tar\n.env");
+  });
+
+  test("a folder whose name has a dot keeps it whole", () => {
+    expect(copyPathText([e("v1.2", true)], "stem")).toBe("v1.2");
   });
 });
