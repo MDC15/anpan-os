@@ -210,6 +210,8 @@ interface FileState {
    * several the batch rename dialog; empty when neither is open.
    */
   renameTargets: FileEntry[];
+  /** What "Wrap in new folder…" is open for, in listing order; empty when it is not open. */
+  wrapTargets: FileEntry[];
 
   // ── Delete ────────────────────────────────────────────────────────────────
   deleteTargets: FileEntry[];
@@ -353,6 +355,13 @@ interface FileState {
   confirmDelete:    () => Promise<void>;
   setDeleteTargets: (entries: FileEntry[]) => void;
   commitNewFolder:  () => Promise<void>;
+  /**
+   * Make a new folder `name` beside `entries` and move them into it. The folder is made
+   * only if no entry has that name (the server refuses one already there); resolves to why it
+   * could not be made, or null once it is, the move then running as any move does, with its
+   * progress dialog. A move that fails part-way leaves the folder with what was moved.
+   */
+  wrapInFolder:     (entries: FileEntry[], name: string, isCancelled?: () => boolean) => Promise<string | null>;
   handleUpload:     (files: FileList | null) => void;
   /** Abort the file in flight and skip the rest of the batch. */
   cancelUpload:     () => void;
@@ -372,7 +381,8 @@ interface FileState {
    * re-read what changed. Resolves to whether it all went through.
    */
   transfer:              (op: "copy" | "move", paths: string[], destination: string) => Promise<boolean>;
-  calculateFolderSize:   (path: string) => Promise<void>;
+  /** Work out a folder's size; resolves to whether it was worked out (the size is kept in folderSizes). */
+  calculateFolderSize:   (path: string) => Promise<boolean>;
   setOpProgress:   (v: FileState["opProgress"]) => void;
   /**
    * Say that `folders` changed elsewhere (a folder made in a dialog, say): what is kept of them
@@ -425,6 +435,7 @@ interface FileState {
   setFileContent:       (v: string) => void;
   setSaveMsg:           (v: string) => void;
   setRenameTargets:     (entries: FileEntry[]) => void;
+  setWrapTargets:       (entries: FileEntry[]) => void;
   setDeleteTarget:      (e: FileEntry | null) => void; // kept for legacy single-item callers
   setCreatingFolder:    (v: boolean) => void;
   setNewFolderName:     (v: string) => void;
@@ -578,6 +589,7 @@ export const useFileStore = create<FileState>((set, get) => ({
   saveMsg:      "",
 
   renameTargets: [],
+  wrapTargets: [],
 
   deleteTargets: [],
 
@@ -923,13 +935,24 @@ export const useFileStore = create<FileState>((set, get) => ({
     // The folder the entry is in, from its own path: the page may have moved on meanwhile.
     const folder = parentPath(entry.path);
     let failure: string | null = null;
+    /** Whether the answer says for certain that nothing was renamed (one of the route's refusals). */
+    let refused = false;
     try {
       const { error } = await api.api.files.rename.post({ from: entry.path, to: joinName(folder, newName) });
-      if (error) failure = answerError(error.value, `Could not rename "${entry.name}"`);
+      if (error) {
+        const status = (error as { status?: number }).status ?? 0;
+        const body = error.value as { error?: unknown } | null;
+        refused = PREFLIGHT_REFUSALS.has(status) && typeof body?.error === "string";
+        failure = refused
+          ? answerError(error.value, `Could not rename "${entry.name}"`)
+          : uncertainRename(entry.name);
+      }
     } catch {
-      failure = "Connection lost";
+      failure = uncertainRename(entry.name);
     }
-    if (failure === null) await refreshAfterChange([folder], entry.isDir ? [entry.path] : []);
+    // Read again unless the route said it renamed nothing: a lost answer, or one from a layer in
+    // front, may come after the rename went through, and the folder must not keep the old name.
+    if (!refused) await refreshAfterChange([folder], entry.isDir ? [entry.path] : []);
     return failure;
   },
 
@@ -985,6 +1008,37 @@ export const useFileStore = create<FileState>((set, get) => ({
     // Folders deleted take whatever was kept of the folders inside them along.
     await refreshAfterChange([currentPath], deleteTargets.filter(e => e.isDir).map(e => e.path));
     set({ deleteTargets: [], selectedPaths: new Set() });
+  },
+
+  wrapInFolder: async (entries, name, isCancelled) => {
+    if (entries.length === 0) return "Nothing to wrap";
+    const folder = parentPath(entries[0]!.path);
+    const target = joinName(folder, name);
+    // Never the new folder itself, nor an entry of another folder.
+    const paths = entries.filter(e => parentPath(e.path) === folder && e.path !== target).map(e => e.path);
+    if (paths.length === 0) return "Nothing to wrap";
+    try {
+      const { error } = await api.api.files.mkdir.post({ path: target, exclusive: true });
+      if (error) {
+        const status = (error as { status?: number }).status ?? 0;
+        const body = error.value as { error?: unknown } | null;
+        // One of the route's own refusals: nothing was made.
+        if (PREFLIGHT_REFUSALS.has(status) && typeof body?.error === "string") return answerError(error.value, `Could not make "${name}"`);
+        return await uncertainFolder(folder, name);
+      }
+    } catch {
+      return await uncertainFolder(folder, name);
+    }
+    // The folder is made: shown now, whether or not the move manages to start.
+    void refreshAfterChange([folder]);
+    // Dismissed while the folder was being made: nothing is moved into it.
+    if (isCancelled?.()) return wrapCancelledMessage(name);
+    // Another copy or move started meanwhile (a paste from the listing): the progress dialog is
+    // one for both, so this one does not start under it. The folder stays, empty.
+    const running = get().opProgress;
+    if (running && !running.done) return `"${name}" was made, but another copy or move is running, so nothing was moved into it. Move the entries once it has finished.`;
+    void get().transfer("move", paths, target);
+    return null;
   },
 
   commitNewFolder: async () => {
@@ -1152,8 +1206,12 @@ export const useFileStore = create<FileState>((set, get) => ({
     try {
       const { data } = await (api.api.files as unknown as { size: { get: (q: { query: { path: string } }) => Promise<{ data: unknown }> } }).size.get({ query: { path } });
       const size = (data as { size?: string } | null)?.size;
-      if (size) set((s) => ({ folderSizes: { ...s.folderSizes, [path]: size } }));
-    } catch { /* ignore */ }
+      if (!size) return false;
+      set((s) => ({ folderSizes: { ...s.folderSizes, [path]: size } }));
+      return true;
+    } catch {
+      return false;
+    }
   },
 
   /** Directly set (or clear) the copy/move progress dialog state. */
@@ -1426,6 +1484,7 @@ export const useFileStore = create<FileState>((set, get) => ({
   setFileContent:       (fileContent)  => set({ fileContent }),
   setSaveMsg:           (saveMsg)      => set({ saveMsg }),
   setRenameTargets:     (renameTargets) => set({ renameTargets }),
+  setWrapTargets:       (wrapTargets) => set({ wrapTargets }),
   setDeleteTarget:      (e) => set({ deleteTargets: e ? [e] : [] }),
   setDeleteTargets:     (deleteTargets) => set({ deleteTargets }),
   setCreatingFolder:    (creatingFolder) => set({ creatingFolder }),
@@ -1533,8 +1592,28 @@ export function transferOutcome(op: "copy" | "move", heard: TransferHeard, broke
   return { ok: false, error: lost };
 }
 
-/** The statuses /rename-batch refuses a batch with before renaming anything (without a report). */
+/** The statuses /rename and /rename-batch refuse with before renaming anything (a batch: without a report). */
 const PREFLIGHT_REFUSALS = new Set([400, 403, 404, 409]);
+
+/** What a wrap dismissed while its folder was being made reports: the folder is there, empty. */
+export function wrapCancelledMessage(name: string): string {
+  return `"${name}" was made; nothing was moved into it.`;
+}
+
+/**
+ * A new folder whose answer did not say whether it was made (lost, or from a proxy in front):
+ * nothing is moved into it, and `folder` is read again so a folder that was made shows (and a
+ * retry is not refused for a reason the user cannot see).
+ */
+async function uncertainFolder(folder: string, name: string): Promise<string> {
+  await refreshAfterChange([folder], []);
+  return `No answer came from the server: whether "${name}" was made is not known, and nothing was moved. The folder has been read again.`;
+}
+
+/** A single rename whose answer did not say what happened (lost, or from a proxy in front). */
+function uncertainRename(name: string): string {
+  return `No answer came from the server: whether "${name}" was renamed is not known. The folder has been read again.`;
+}
 
 /** A batch rename whose answer never came: what it did is not known. */
 function unknownOutcome(): BatchRenameFailure {

@@ -426,16 +426,24 @@ export function filesPlugin(jwtSecret: string) {
     }, { body: t.Object({ path: t.String(), content: t.String() }) })
 
     // POST /api/files/mkdir
+    //
+    // Makes the folder and any missing parents, and succeeds when it is already there. With
+    // `exclusive`, it makes this one folder only, in a parent that exists, and refuses one
+    // already there (409): for "Wrap in new folder…", where a folder of that name made
+    // meanwhile must not be taken over and filled with the entries being wrapped.
     .post("/mkdir", async ({ body }) => {
       let resolved: string;
       try { resolved = guardPath(body.path); } catch { return forbidden(); }
       try {
-        await mkdir(resolved, { recursive: true });
+        await mkdir(resolved, { recursive: body.exclusive !== true });
         return { ok: true };
       } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (body.exclusive && code === "EEXIST") return Response.json({ error: `"${basename(resolved)}" already exists` }, { status: 409 });
+        if (body.exclusive && code === "ENOENT") return Response.json({ error: "The folder to make it in no longer exists" }, { status: 404 });
         return (await privacyBlocked(err, resolved, "write")) ?? serverError();
       }
-    }, { body: t.Object({ path: t.String() }) })
+    }, { body: t.Object({ path: t.String(), exclusive: t.Optional(t.Boolean()) }) })
 
     // DELETE /api/files/delete
     //

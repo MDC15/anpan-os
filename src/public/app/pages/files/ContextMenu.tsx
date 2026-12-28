@@ -10,27 +10,49 @@ import { placeAtPoint, placeSubmenu } from "../../lib/menu-placement";
  */
 const MenuActionContext = createContext<(() => void) | null>(null);
 
-/** A menu's own items, not those of a submenu inside it. */
-function ownItems(menu: HTMLElement): HTMLElement[] {
-  return [...menu.querySelectorAll<HTMLElement>(':scope > [role="menuitem"]')].filter(el => !(el as HTMLButtonElement).disabled);
+/** The buttons of an icon row that can take the focus. */
+function rowButtons(row: HTMLElement): HTMLElement[] {
+  return [...row.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].filter(el => !el.disabled);
 }
 
 /**
- * Up and Down move between a menu's own items, wrapping; Home and End go to the ends. Shared
- * by the menu and its submenus, each handling only its own items.
+ * A menu's own stops for Up and Down, not those of a submenu inside it: each item, and an
+ * icon row as one stop (Left and Right move inside it). A row with nothing enabled is skipped.
+ */
+function ownStops(menu: HTMLElement): HTMLElement[] {
+  return [...menu.querySelectorAll<HTMLElement>(':scope > [role="menuitem"], :scope > [data-menu-row]')].filter(el =>
+    el.hasAttribute("data-menu-row") ? rowButtons(el).length > 0 : !(el as HTMLButtonElement).disabled);
+}
+
+/** What takes the focus when a stop is reached: the item, or a row's first enabled button. */
+function focusTarget(stop: HTMLElement): HTMLElement | undefined {
+  return stop.hasAttribute("data-menu-row") ? rowButtons(stop)[0] : stop;
+}
+
+/** The first thing in a menu to focus. */
+function firstStop(menu: HTMLElement): HTMLElement | undefined {
+  const first = ownStops(menu)[0];
+  return first && focusTarget(first);
+}
+
+/**
+ * Up and Down move between a menu's own stops, wrapping; Home and End go to the ends. Shared
+ * by the menu and its submenus, each handling only its own.
  *
  * @returns Whether the key was one of these.
  */
 function moveFocus(menu: HTMLElement, key: string): boolean {
   if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(key)) return false;
-  const items = ownItems(menu);
-  if (items.length === 0) return true;
-  const at = items.indexOf(document.activeElement as HTMLElement);
+  const stops = ownStops(menu);
+  if (stops.length === 0) return true;
+  const active = document.activeElement;
+  const at = stops.findIndex(s => s === active || (active instanceof Node && s.contains(active)));
   const next = key === "Home" ? 0
-    : key === "End" ? items.length - 1
-    : at < 0 ? (key === "ArrowUp" ? items.length - 1 : 0)
-    : (at + (key === "ArrowUp" ? -1 : 1) + items.length) % items.length;
-  items[next]?.focus({ preventScroll: false });
+    : key === "End" ? stops.length - 1
+    : at < 0 ? (key === "ArrowUp" ? stops.length - 1 : 0)
+    : (at + (key === "ArrowUp" ? -1 : 1) + stops.length) % stops.length;
+  const stop = stops[next];
+  if (stop) focusTarget(stop)?.focus({ preventScroll: false });
   return true;
 }
 
@@ -85,7 +107,7 @@ export function ContextMenu({ x, y, fromKeyboard = false, label, onClose, childr
     if (!place || focused.current) return;
     focused.current = true;
     const menu = menuRef.current;
-    if (fromKeyboard && menu) ownItems(menu)[0]?.focus({ preventScroll: true });
+    if (fromKeyboard && menu) firstStop(menu)?.focus({ preventScroll: true });
     else menu?.focus({ preventScroll: true });
   }, [place, fromKeyboard]);
 
@@ -158,6 +180,57 @@ export function CtxItem({ label, icon, onClick, danger = false }: CtxItemProps) 
   );
 }
 
+/**
+ * The row of icon buttons at the top of the menu: one stop for Up and Down, Left and Right
+ * moving between its buttons (wrapping).
+ */
+export function CtxIconRow({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div
+      role="group"
+      aria-label={label}
+      data-menu-row
+      onKeyDown={(e) => {
+        if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+        const buttons = rowButtons(e.currentTarget);
+        const at = buttons.indexOf(document.activeElement as HTMLElement);
+        if (at < 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        buttons[(at + (e.key === "ArrowRight" ? 1 : -1) + buttons.length) % buttons.length]?.focus({ preventScroll: true });
+      }}
+      className="flex items-center justify-between gap-1 px-1.5 pb-1"
+    >
+      {children}
+    </div>
+  );
+}
+
+/** A button of the icon row: its label is its accessible name and tooltip, or why it is off. */
+export function CtxIconButton({ label, icon, onClick, disabled = false, reason, danger = false }: {
+  label: string; icon: ReactNode; onClick: () => void; disabled?: boolean; reason?: string; danger?: boolean;
+}) {
+  const beforeAction = useContext(MenuActionContext);
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      tabIndex={-1}
+      aria-label={label}
+      title={disabled && reason ? `${label}: ${reason}` : label}
+      disabled={disabled}
+      onMouseDown={(e) => e.preventDefault()}
+      onPointerMove={(e) => { if (e.pointerType === "mouse" && !disabled && document.activeElement !== e.currentTarget) e.currentTarget.focus({ preventScroll: true }); }}
+      onClick={() => { beforeAction?.(); onClick(); }}
+      className={`flex items-center justify-center w-8 h-8 pointer-coarse:w-11 pointer-coarse:h-11 rounded-md outline-none transition-colors hover:bg-gray-700 focus:bg-gray-700 disabled:opacity-30 disabled:hover:bg-transparent disabled:cursor-not-allowed ${
+        danger ? "text-red-400 hover:text-red-300" : "text-gray-300 hover:text-white"
+      }`}
+    >
+      <span aria-hidden="true">{icon}</span>
+    </button>
+  );
+}
+
 export function CtxSep() {
   // A native separator, skipped by the arrow keys and kept out of the count of items.
   return <hr aria-hidden="true" className="my-1 border-gray-700" />;
@@ -196,7 +269,7 @@ export function CtxSubmenu({ label, icon, children }: { label: string; icon?: Re
   // Opened from the keyboard: its first item takes the focus once it is placed (and visible).
   useEffect(() => {
     if (!open || !enter || !place || !menuRef.current) return;
-    ownItems(menuRef.current)[0]?.focus({ preventScroll: true });
+    firstStop(menuRef.current)?.focus({ preventScroll: true });
     setEnter(false);
   }, [open, enter, place]);
 

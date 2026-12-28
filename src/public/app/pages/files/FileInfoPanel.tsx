@@ -1,9 +1,9 @@
-import { useState } from "react";
-import { X, FolderSearch } from "lucide-react";
+import { X } from "lucide-react";
 import { useFileStore } from "../../stores/fileStore";
 import { DrivesPanel } from "./DrivesPanel";
 import { BookmarksPanel } from "./BookmarksPanel";
 import { SambaPanel } from "./SambaPanel";
+import { FolderSize } from "./FolderSize";
 import type { FileEntry } from "./types";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -104,23 +104,8 @@ function SelectionWidget({ entries, selectedPaths }: {
 
 // ─── Properties Widget ────────────────────────────────────────────────────────
 
-/** Shows metadata for a single file or folder; includes an on-demand size calculator for directories. */
-function PropertiesWidget({ entry, folderSizes, onCalculateSize }: {
-  entry: FileEntry;
-  folderSizes: Record<string, string>;
-  onCalculateSize: (path: string) => Promise<void>;
-}) {
-  const [calculating, setCalculating] = useState(false);
-
-  const handleCalc = async () => {
-    setCalculating(true);
-    try {
-      await onCalculateSize(entry.path);
-    } finally {
-      setCalculating(false);
-    }
-  };
-
+/** Shows metadata for a single file or folder; a folder's size is worked out on request (and again). */
+function PropertiesWidget({ entry }: { entry: FileEntry }) {
   return (
     <div className={cardClass}>
       <p className={labelClass}>Properties</p>
@@ -128,20 +113,7 @@ function PropertiesWidget({ entry, folderSizes, onCalculateSize }: {
       <div className={rowClass}><span className={keyClass}>Type</span><span className={valClass}>{entry.isDir ? "Directory" : entry.ext ? `.${entry.ext}` : "File"}</span></div>
       <div className={rowClass}>
         <span className={keyClass}>Size</span>
-        <span className={valClass}>
-          {entry.isDir
-            ? (folderSizes[entry.path] ?? (
-              <button
-                onClick={handleCalc}
-                className="flex items-center gap-1 text-blue-400 hover:text-blue-300 transition-colors"
-                disabled={calculating}
-              >
-                <FolderSearch size={11} />
-                {calculating ? "Calculating…" : "Calculate"}
-              </button>
-            ))
-            : formatSize(entry.size)}
-        </span>
+        <span className={valClass}>{entry.isDir ? <FolderSize key={entry.path} path={entry.path} /> : formatSize(entry.size)}</span>
       </div>
       <div className={rowClass}><span className={keyClass}>Modified</span><span className={valClass}>{formatDate(entry.modified)}</span></div>
       <div className={rowClass}><span className={keyClass}>Mode</span><span className={valClass}>{entry.mode}</span></div>
@@ -164,7 +136,7 @@ interface FileInfoPanelProps {
  * clipboard, the selection summary and a single item's properties.
  */
 export function FileInfoPanel({ currentPath, entries, selectedPaths, onOpenSamba }: FileInfoPanelProps) {
-  const { clipboard, folderSizes, calculateFolderSize } = useFileStore();
+  const clipboard = useFileStore(s => s.clipboard);
 
   const singleSelected = selectedPaths.size === 1
     ? entries.find(e => selectedPaths.has(e.path)) ?? null
@@ -183,11 +155,7 @@ export function FileInfoPanel({ currentPath, entries, selectedPaths, onOpenSamba
         />
       )}
       {singleSelected && (
-        <PropertiesWidget
-          entry={singleSelected}
-          folderSizes={folderSizes}
-          onCalculateSize={calculateFolderSize}
-        />
+        <PropertiesWidget entry={singleSelected} />
       )}
       {selectedPaths.size === 0 && !clipboard && (
         <div className="text-[11px] text-gray-600 text-center pt-4">

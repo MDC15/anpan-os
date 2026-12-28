@@ -3,7 +3,8 @@ import { Dialog } from "../../components/Dialog";
 import { useFileStore } from "../../stores/fileStore";
 import { useToastStore } from "../../stores/toastStore";
 import {
-  NO_RULES, initialSelection, previewBatchRename, renameFolderNames, renameProblem,
+  NO_RULES, PREVIEW_COLUMN_MAX, PREVIEW_COLUMN_MIN, clampColumnWidth, initialColumnWidth,
+  initialSelection, previewBatchRename, renameFolderNames, renameProblem,
   type BatchRenameRules, type CaseRule, type ExtensionRule, type PreviewRow,
 } from "./batch-rename";
 import { itemCount } from "./helpers";
@@ -359,13 +360,31 @@ function FailureReport({ failure, locked }: { failure: BatchRenameFailure; locke
 
 /** The old and new name of every entry, each marked when it is skipped or cannot be used. */
 function PreviewTable({ rows }: { rows: PreviewRow<FileEntry>[] }) {
-  const cols = "grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,14rem)] gap-x-3";
+  // The two name columns start wide enough for their longest name, can be dragged (or moved
+  // with the arrow keys) to any width, and the table scrolls sideways when they are wider than
+  // the dialog, so every name can be read in full. Sized once, from the names when it opens.
+  const [nowWidth, setNowWidth] = useState(() => initialColumnWidth(rows.map(r => r.source.name)));
+  const [nextWidth, setNextWidth] = useState(() => initialColumnWidth(rows.map(r => r.newName)));
+  const fitNow = () => setNowWidth(initialColumnWidth(rows.map(r => r.source.name)));
+  const fitNext = () => setNextWidth(initialColumnWidth(rows.map(r => r.newName)));
+  const widths = { "--w-now": `${nowWidth}px`, "--w-next": `${nextWidth}px` } as React.CSSProperties;
+  // w-max with min-w-full: a row is as wide as its columns (so the table scrolls sideways) but
+  // never narrower than the table, so the note column still fills a wide dialog.
+  const cols = "grid w-max min-w-full grid-cols-[var(--w-now)_var(--w-next)] sm:grid-cols-[var(--w-now)_var(--w-next)_minmax(14rem,1fr)] gap-x-3";
   return (
-    <div role="table" aria-label="Preview" className="mt-4 flex-1 min-h-48 overflow-auto rounded-lg border border-gray-800 text-sm">
-      <div role="rowgroup" className="sticky top-0 z-10 bg-gray-900">
+    // Focusable, so the keyboard can scroll it both ways.
+    <div role="table" aria-label="Preview" tabIndex={0} style={widths}
+      className="mt-4 flex-1 min-h-48 overflow-auto rounded-lg border border-gray-800 text-sm focus-visible:outline-2 focus-visible:outline-blue-500">
+      <div role="rowgroup" className="sticky top-0 z-10 bg-gray-900 w-max min-w-full">
         <div role="row" className={`${cols} px-3 py-2 text-[10px] font-semibold uppercase tracking-widest text-gray-500 border-b border-gray-800`}>
-          <span role="columnheader">Now</span>
-          <span role="columnheader">New name</span>
+          <span role="columnheader" className="relative">
+            Now
+            <ColumnResizer label="Now" width={nowWidth} onWidth={setNowWidth} onFit={fitNow} />
+          </span>
+          <span role="columnheader" className="relative">
+            New name
+            <ColumnResizer label="New name" width={nextWidth} onWidth={setNextWidth} onFit={fitNext} />
+          </span>
           <span role="columnheader" className="hidden sm:block">Note</span>
         </div>
       </div>
@@ -390,5 +409,51 @@ function PreviewTable({ rows }: { rows: PreviewRow<FileEntry>[] }) {
         })}
       </div>
     </div>
+  );
+}
+
+/**
+ * The handle at a preview column's right edge: drag it (mouse, pen or touch) to resize the
+ * column, or focus it and use the arrow keys (Shift for bigger steps); a double-click, or Enter,
+ * fits the column to its longest name again.
+ */
+function ColumnResizer({ label, width, onWidth, onFit }: {
+  label: string; width: number; onWidth: (width: number) => void; onFit: () => void;
+}) {
+  const drag = useRef<{ x: number; width: number } | null>(null);
+  return (
+    <span
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={`Resize the ${label} column`}
+      aria-valuemin={PREVIEW_COLUMN_MIN}
+      aria-valuemax={PREVIEW_COLUMN_MAX}
+      aria-valuenow={width}
+      tabIndex={0}
+      title="Drag to resize; double-click to fit"
+      // A wide, invisible grip over the gap between columns, with a thin line in its middle.
+      className="absolute -right-2.5 top-[-0.5rem] bottom-[-0.5rem] w-4 cursor-col-resize touch-none select-none flex justify-center group focus-visible:outline-2 focus-visible:outline-blue-500 rounded"
+      onPointerDown={(e) => {
+        e.preventDefault();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        drag.current = { x: e.clientX, width };
+      }}
+      onPointerMove={(e) => {
+        if (drag.current) onWidth(clampColumnWidth(drag.current.width + e.clientX - drag.current.x));
+      }}
+      onPointerUp={() => { drag.current = null; }}
+      onPointerCancel={() => { drag.current = null; }}
+      onDoubleClick={onFit}
+      onKeyDown={(e) => {
+        const step = e.shiftKey ? 64 : 16;
+        if (e.key === "ArrowLeft") onWidth(clampColumnWidth(width - step));
+        else if (e.key === "ArrowRight") onWidth(clampColumnWidth(width + step));
+        else if (e.key === "Enter") onFit();
+        else return;
+        e.preventDefault();
+      }}
+    >
+      <span aria-hidden="true" className="w-px h-full bg-gray-700 group-hover:bg-blue-500 group-focus-visible:bg-blue-500" />
+    </span>
   );
 }
