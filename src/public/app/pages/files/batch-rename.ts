@@ -236,3 +236,24 @@ export function renameFolderNames(
   return folder === currentPath ? entries.map(e => e.name) : null;
 }
 
+
+/** The narrowest and widest a preview column may be dragged to, in CSS pixels. */
+export const PREVIEW_COLUMN_MIN = 80;
+export const PREVIEW_COLUMN_MAX = 1600;
+
+/** `width` kept within what a preview column may be. */
+export function clampColumnWidth(width: number): number {
+  return Math.round(Math.min(PREVIEW_COLUMN_MAX, Math.max(PREVIEW_COLUMN_MIN, width)));
+}
+
+/**
+ * A preview column's starting width, in CSS pixels: wide enough for its longest name in the
+ * monospace font (about 8.5 px a character at 14 px, plus the cell's gap), between 140 and 560,
+ * so a long name starts in full without one column taking the whole dialog. The user can drag it
+ * wider, and the table scrolls sideways.
+ */
+export function initialColumnWidth(names: Iterable<string>): number {
+  let longest = 0;
+  for (const name of names) longest = Math.max(longest, [...name].length);
+  return Math.round(Math.min(560, Math.max(140, longest * 8.5 + 24)));
+}

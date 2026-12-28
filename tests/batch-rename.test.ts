@@ -222,3 +222,22 @@ describe("the names a rename is checked against", () => {
   });
 });
 
+
+describe("preview column widths", () => {
+  test("a column starts wide enough for its longest name, within 140 and 560 pixels", async () => {
+    const { initialColumnWidth } = await import("../src/public/app/pages/files/batch-rename");
+    expect(initialColumnWidth([])).toBe(140);
+    expect(initialColumnWidth(["a.txt"])).toBe(140);
+    expect(initialColumnWidth(["x".repeat(40)])).toBe(Math.round(40 * 8.5 + 24));
+    expect(initialColumnWidth(["short", "x".repeat(200)])).toBe(560);
+    // Counted in characters, not UTF-16 units: an emoji is one.
+    expect(initialColumnWidth(["😀".repeat(40)])).toBe(initialColumnWidth(["x".repeat(40)]));
+  });
+
+  test("a dragged width is kept between the narrowest and widest allowed, in whole pixels", async () => {
+    const { clampColumnWidth, PREVIEW_COLUMN_MIN, PREVIEW_COLUMN_MAX } = await import("../src/public/app/pages/files/batch-rename");
+    expect(clampColumnWidth(10)).toBe(PREVIEW_COLUMN_MIN);
+    expect(clampColumnWidth(99999)).toBe(PREVIEW_COLUMN_MAX);
+    expect(clampColumnWidth(300.6)).toBe(301);
+  });
+});
