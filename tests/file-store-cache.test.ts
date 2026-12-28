@@ -13,6 +13,7 @@ const gates = new Map<string, Promise<void>>();
 /** Per folder, what each of its next listings does in turn: held until its gate opens, or (null) answered at once. */
 const queued = new Map<string, (Promise<void> | null)[]>();
 /** What the next POST /api/files/rename-batch answers: a status and a body, or "drop" for a lost connection. */
+let renameAnswer: { status: number; body: unknown } | "drop" = { status: 200, body: { ok: true } };
 let batchAnswer: { status: number; body: unknown } | "drop" = { status: 200, body: { ok: true, results: [] } };
 const listCount = new Map<string, number>();
 const realFetch = globalThis.fetch;
@@ -38,7 +39,17 @@ beforeAll(() => {
         if (!snapshot) return Response.json({ error: `No such folder: ${path}` }, { status: 404 });
         return Response.json(snapshot);
       }
-      if (url.pathname === "/api/files/rename") return Response.json({ ok: true });
+      if (url.pathname === "/api/files/rename") {
+        // Renamed for real first, as the server would, then the answer may be lost.
+        const body = JSON.parse(await req.text()) as { from: string; to: string };
+        if (renameAnswer === "drop" || renameAnswer.status === 200) {
+          const dir = body.from.slice(0, body.from.lastIndexOf("/")) || "/";
+          const list = contents.get(dir);
+          if (list) contents.set(dir, list.map(e => e.path === body.from ? entry(dir, body.to.slice(dir.length + 1), e.isDir) : e));
+        }
+        if (renameAnswer === "drop") throw new TypeError("Failed to fetch");
+        return Response.json(renameAnswer.body, { status: renameAnswer.status });
+      }
       if (url.pathname === "/api/files/rename-batch") {
         if (batchAnswer === "drop") throw new TypeError("Failed to fetch");
         return Response.json(batchAnswer.body, { status: batchAnswer.status });
@@ -189,6 +200,33 @@ test("a rename forgets what was kept inside a renamed folder", async () => {
   const failure = await useFileStore.getState().renameEntry(entry("/r", "dir", true), "moved");
   expect(failure).toBeNull();
   expect(listingCache.paths()).toEqual(["/r"]);
+});
+
+test("a rename whose answer is lost re-reads the folder, and says the outcome is not known", async () => {
+  const { useFileStore, names } = await store();
+  contents.set("/lost", [entry("/lost", "old.txt")]);
+  await useFileStore.getState().navigateTo("/lost");
+  renameAnswer = "drop";
+  try {
+    const failure = await useFileStore.getState().renameEntry(entry("/lost", "old.txt"), "new.txt");
+    expect(failure).toContain("not known");
+  } finally {
+    renameAnswer = { status: 200, body: { ok: true } };
+  }
+  // The rename went through before the answer was lost: the folder shows the new name.
+  expect(await waitFor(() => names().includes("new.txt"), 2000)).toBe(true);
+});
+
+test("a rename the route refused does not count as unknown", async () => {
+  const { useFileStore } = await store();
+  contents.set("/taken", [entry("/taken", "a.txt"), entry("/taken", "b.txt")]);
+  await useFileStore.getState().navigateTo("/taken");
+  renameAnswer = { status: 409, body: { error: '"b.txt" already exists' } };
+  try {
+    expect(await useFileStore.getState().renameEntry(entry("/taken", "a.txt"), "b.txt")).toBe('"b.txt" already exists');
+  } finally {
+    renameAnswer = { status: 200, body: { ok: true } };
+  }
 });
 
 test("a folder opened after one that failed leaves that failure behind, cached or not", async () => {

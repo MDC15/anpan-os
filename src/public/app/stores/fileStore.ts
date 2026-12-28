@@ -923,13 +923,24 @@ export const useFileStore = create<FileState>((set, get) => ({
     // The folder the entry is in, from its own path: the page may have moved on meanwhile.
     const folder = parentPath(entry.path);
     let failure: string | null = null;
+    /** Whether the answer says for certain that nothing was renamed (one of the route's refusals). */
+    let refused = false;
     try {
       const { error } = await api.api.files.rename.post({ from: entry.path, to: joinName(folder, newName) });
-      if (error) failure = answerError(error.value, `Could not rename "${entry.name}"`);
+      if (error) {
+        const status = (error as { status?: number }).status ?? 0;
+        const body = error.value as { error?: unknown } | null;
+        refused = PREFLIGHT_REFUSALS.has(status) && typeof body?.error === "string";
+        failure = refused
+          ? answerError(error.value, `Could not rename "${entry.name}"`)
+          : uncertainRename(entry.name);
+      }
     } catch {
-      failure = "Connection lost";
+      failure = uncertainRename(entry.name);
     }
-    if (failure === null) await refreshAfterChange([folder], entry.isDir ? [entry.path] : []);
+    // Read again unless the route said it renamed nothing: a lost answer, or one from a layer in
+    // front, may come after the rename went through, and the folder must not keep the old name.
+    if (!refused) await refreshAfterChange([folder], entry.isDir ? [entry.path] : []);
     return failure;
   },
 
@@ -1533,8 +1544,13 @@ export function transferOutcome(op: "copy" | "move", heard: TransferHeard, broke
   return { ok: false, error: lost };
 }
 
-/** The statuses /rename-batch refuses a batch with before renaming anything (without a report). */
+/** The statuses /rename and /rename-batch refuse with before renaming anything (a batch: without a report). */
 const PREFLIGHT_REFUSALS = new Set([400, 403, 404, 409]);
+
+/** A single rename whose answer did not say what happened (lost, or from a proxy in front). */
+function uncertainRename(name: string): string {
+  return `No answer came from the server: whether "${name}" was renamed is not known. The folder has been read again.`;
+}
 
 /** A batch rename whose answer never came: what it did is not known. */
 function unknownOutcome(): BatchRenameFailure {
