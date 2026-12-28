@@ -195,11 +195,21 @@ export async function planRenameBatch(raw: readonly RenamePair[], guard: (path: 
    */
   const ownerOf = new Map<string, string>();
   const exactSources = new Set(pairs.map(p => p.from));
+  /** The sources by their name in lower case: the only ones a name may be another spelling of. */
+  const byFoldedName = new Map<string, string[]>();
+  for (const { from } of pairs) {
+    const key = from.toLowerCase();
+    const group = byFoldedName.get(key);
+    if (group) group.push(from);
+    else byFoldedName.set(key, [from]);
+  }
   for (const p of pairs) {
     if (exactSources.has(p.to) || !(await exists(p.to))) continue;
     let owner: string | undefined;
-    for (const q of pairs) {
-      if (await isCaseAlias(q.from, p.to)) { owner = q.from; break; }
+    // Only sources equal to it apart from case can be it: looked up, not scanned, so a large
+    // batch does not test every source against every name.
+    for (const from of byFoldedName.get(p.to.toLowerCase()) ?? []) {
+      if (await isCaseAlias(from, p.to)) { owner = from; break; }
     }
     if (owner === undefined) return { status: 409, error: `"${basename(p.to)}" already exists` };
     // Its own entry under another case is a case-only rename, which depends on nothing.

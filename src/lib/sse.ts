@@ -12,6 +12,12 @@ export interface SSEMsg {
    * without matching on error text that is free to change.
    */
   conflict?: boolean;
+  /**
+   * The operation is over and nothing follows. Copy and move send it last, after an `error`
+   * for any single source they skipped (those do not stop them) and the `ok` when there was
+   * none: a stream that closes without it was cut short.
+   */
+  end?: boolean;
 }
 
 export type LogWriter = { write(s: string): Promise<void>; flush(): Promise<void> };

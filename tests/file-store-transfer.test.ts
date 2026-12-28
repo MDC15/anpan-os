@@ -12,6 +12,10 @@ const contents = new Map<string, FileEntry[]>();
 const listCount = new Map<string, number>();
 const posted: { route: string; body: unknown }[] = [];
 let answer: object[] = [{ ok: true }];
+/** A listing to hold until its gate opens: the next one of `path`. */
+let listGate: { path: string; gate: Promise<void> } | null = null;
+/** When set, the copy/move answer is this body instead of `answer`. */
+let rawBody: ReadableStream<Uint8Array> | null = null;
 
 const entry = (dir: string, name: string, isDir = false) => ({ name, path: `${dir}/${name}`, isDir }) as FileEntry;
 
@@ -22,10 +26,13 @@ beforeAll(() => {
     if (url.pathname === "/api/files/list") {
       const path = url.searchParams.get("path") ?? "/";
       listCount.set(path, (listCount.get(path) ?? 0) + 1);
-      return Response.json(contents.get(path) ?? []);
+      const snapshot = contents.get(path) ?? [];
+      if (listGate && path === listGate.path) { const gate = listGate.gate; listGate = null; await gate; }
+      return Response.json(snapshot);
     }
     if (url.pathname === "/api/files/move" || url.pathname === "/api/files/copy") {
       posted.push({ route: url.pathname, body: await req.json() });
+      if (rawBody) { const body = rawBody; rawBody = null; return new Response(body, { headers: { "content-type": "text/event-stream" } }); }
       const text = answer.map(m => `data: ${JSON.stringify(m)}\n\n`).join("");
       return new Response(text, { headers: { "content-type": "text/event-stream" } });
     }
@@ -82,7 +89,7 @@ test("a copy leaves the clipboard and the source alone", async () => {
 
 test("a failure is shown in the progress dialog and resolves false", async () => {
   const { useFileStore } = await load();
-  answer = [{ error: "Move failed with exit code 1" }];
+  answer = [{ error: "Move failed with exit code 1" }, { end: true }];
   expect(await useFileStore.getState().transfer("move", ["/src/b"], "/dst")).toBe(false);
   expect(useFileStore.getState().opProgress).toMatchObject({ done: true, error: "Move failed with exit code 1" });
 });
@@ -136,7 +143,69 @@ test("a stream that ends without saying how is an unknown outcome: the folders a
   const progress = useFileStore.getState().opProgress;
   expect(progress?.done).toBe(true);
   expect(progress?.error).toContain("the result is unknown");
+  for (let i = 0; i < 50 && (listCount.get("/u-src") ?? 0) <= before; i++) await Bun.sleep(10);
   expect(listCount.get("/u-src")).toBeGreaterThan(before);
   expect(listingCache.get("/u-dst")).toBeUndefined();
+});
+
+/** A stream that sends `events`, then breaks while being read. */
+function breakingStream(events: object[]): ReadableStream<Uint8Array> {
+  const chunks = events.map(m => new TextEncoder().encode(`data: ${JSON.stringify(m)}\n\n`));
+  return new ReadableStream({
+    pull(controller) {
+      const next = chunks.shift();
+      if (next) controller.enqueue(next);
+      else controller.error(new Error("connection reset"));
+    },
+  });
+}
+
+test("an error for one source does not end it: the stream is read to its end, and the errors are shown", async () => {
+  const { useFileStore } = await load();
+  answer = [
+    { error: "Source no longer exists, skipped: /src/gone" },
+    { log: "copied /src/b" },
+    { error: "Source no longer exists, skipped: /src/gone2" },
+    { log: "copied /src/c" },
+    { end: true },
+  ];
+  expect(await useFileStore.getState().transfer("copy", ["/src/gone", "/src/b", "/src/gone2", "/src/c"], "/dst")).toBe(false);
+  const progress = useFileStore.getState().opProgress;
+  expect(progress?.done).toBe(true);
+  expect(progress?.logs).toContain("copied /src/c");
+  // Every skipped source is told, not only the last one.
+  expect(progress?.error).toBe("Source no longer exists, skipped: /src/gone\nSource no longer exists, skipped: /src/gone2");
+});
+
+test("a stream that breaks after it said ok is still a success", async () => {
+  const { useFileStore } = await load();
+  rawBody = breakingStream([{ ok: true }]);
+  expect(await useFileStore.getState().transfer("copy", ["/src/b"], "/dst")).toBe(true);
+  expect(useFileStore.getState().opProgress).toMatchObject({ done: true, error: "" });
+});
+
+test("a stream that breaks after an error keeps the server's message", async () => {
+  const { useFileStore } = await load();
+  rawBody = breakingStream([{ error: "Copy failed with exit code 23" }]);
+  expect(await useFileStore.getState().transfer("copy", ["/src/b"], "/dst")).toBe(false);
+  const error = useFileStore.getState().opProgress?.error ?? "";
+  expect(error).toStartWith("Copy failed with exit code 23");
+  expect(error).toContain("the result is unknown");
+});
+
+test("a failure is shown at once, without waiting for the folders to be read again", async () => {
+  const { useFileStore } = await load();
+  contents.set("/h-src", [entry("/h-src", "f")]);
+  await useFileStore.getState().navigateTo("/h-src");
+  let open = () => {};
+  listGate = { path: "/h-src", gate: new Promise<void>(r => { open = r; }) };
+  answer = [{ error: "Move failed with exit code 1" }, { end: true }];
+  const done = await Promise.race([
+    useFileStore.getState().transfer("move", ["/h-src/f"], "/dst").then(() => "finished"),
+    Bun.sleep(500).then(() => "waiting"),
+  ]);
+  expect(done).toBe("finished");
+  expect(useFileStore.getState().opProgress).toMatchObject({ done: true, error: "Move failed with exit code 1" });
+  open();
 });
 

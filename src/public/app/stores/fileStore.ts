@@ -1078,7 +1078,9 @@ export const useFileStore = create<FileState>((set, get) => ({
     const title = op === "copy" ? `Copying ${paths.length} item(s)…` : `Moving ${paths.length} item(s)…`;
     set({ opProgress: { title, logs: [], done: false, error: "" } });
 
-    type SSEEvent = { data: { log?: string; ok?: boolean; error?: string } };
+    type SSEEvent = { data: { log?: string; ok?: boolean; error?: string; end?: boolean } };
+    /** What the stream has said so far. */
+    const heard: TransferHeard = { ok: false, errors: [], end: false };
     const finish = (error = "") => set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, done: true, error } : null }));
     /** Re-read what changed: the destination, and for a move the folders taken from (and those moved). */
     const refresh = () => {
@@ -1104,34 +1106,43 @@ export const useFileStore = create<FileState>((set, get) => ({
       }
       if (!data) { finish("No stream received"); return false; }
 
-      let ok = false;
-      /** Whether the stream said how it ended: done, or why it stopped. */
-      let ended = false;
       for await (const event of data as AsyncIterable<SSEEvent>) {
         const m = event.data;
         if (!m) continue;
         if (m.log !== undefined) {
           set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, logs: [...s.opProgress.logs, m.log!] } : null }));
-        } else if (m.ok) {
-          ok = ended = true;
-          if (op === "move") dropFromCutClipboard(paths);
-          await refresh();
-          finish();
-        } else if (m.error) {
-          ended = true;
-          // Part of it may have been done before it stopped: the folders are read again.
-          await refresh();
-          finish(m.error);
         }
+        // An error is about one source (one skipped, or the step that stopped it): it is kept
+        // and shown in the log, and the stream read on. Only `end` (or the stream closing) ends it.
+        if (m.error !== undefined) {
+          heard.errors.push(m.error);
+          set((s) => ({ opProgress: s.opProgress ? { ...s.opProgress, logs: [...s.opProgress.logs, `Error: ${m.error}`] } : null }));
+        }
+        if (m.ok) heard.ok = true;
+        if (m.end) { heard.end = true; break; }
       }
-      // The stream closed without saying how it ended (the connection dropped, a proxy cut
-      // it): part of it may have run. The folders are read again and the dialog says so.
-      if (!ended) { await refresh(); finish(lostTransfer(op)); }
-      return ok;
+      return await conclude(false);
     } catch (err) {
-      // The stream broke while being read: as above, nothing says how far it got.
-      await refresh().catch(() => {});
-      finish(`${lostTransfer(op)} (${err instanceof Error ? err.message : String(err)})`);
+      // The stream broke while being read. What it had said already still stands (a success,
+      // or the server's own errors); only with nothing said is the outcome unknown.
+      return await conclude(true, err instanceof Error ? err.message : String(err));
+    }
+
+    /**
+     * End the operation with what the stream said (see transferOutcome). A success re-reads the
+     * folders before the dialog says Done; anything else says so at once, the folders being
+     * forgotten and re-read meanwhile, so the dialog never waits on that listing.
+     */
+    async function conclude(broken: boolean, reason?: string): Promise<boolean> {
+      const outcome = transferOutcome(op, heard, broken, reason);
+      if (outcome.ok) {
+        if (op === "move") dropFromCutClipboard(paths);
+        await refresh().catch(() => {});
+        finish();
+        return true;
+      }
+      void refresh().catch(() => {});
+      finish(outcome.error);
       return false;
     }
   },
@@ -1491,9 +1502,35 @@ function dropFromCutClipboard(paths: readonly string[]): void {
   }
 }
 
+/** What a copy or move stream has said: whether it reported success, its errors, and its last word. */
+export interface TransferHeard {
+  ok: boolean;
+  errors: string[];
+  /** The `end` event came: the operation is over (servers before it close the stream instead). */
+  end: boolean;
+}
+
 /** What the progress dialog says when a copy or move stream ended without saying how it went. */
 function lostTransfer(op: "copy" | "move"): string {
   return `The connection was lost before the ${op} said it had finished: the result is unknown. The folders have been read again; check them.`;
+}
+
+/**
+ * How a copy or move ended, from what its stream said. `ok` with no errors is a success, even
+ * if the stream broke after it. Errors are failures, with the server's own messages, and a
+ * note when the stream did not say it was over. Nothing said at all, the outcome is unknown.
+ *
+ * @param broken - The stream broke while being read (rather than closing or ending).
+ * @param reason - Why it broke, when it did.
+ */
+export function transferOutcome(op: "copy" | "move", heard: TransferHeard, broken: boolean, reason?: string): { ok: boolean; error: string } {
+  if (heard.ok && heard.errors.length === 0) return { ok: true, error: "" };
+  const lost = `${lostTransfer(op)}${broken && reason ? ` (${reason})` : ""}`;
+  if (heard.errors.length > 0) {
+    return { ok: false, error: heard.end ? heard.errors.join("\n") : `${heard.errors.join("\n")}\n${lost}` };
+  }
+  if (heard.end) return { ok: false, error: `The ${op} ended without saying it went through. The folders have been read again; check them.` };
+  return { ok: false, error: lost };
 }
 
 /** The statuses /rename-batch refuses a batch with before renaming anything (without a report). */

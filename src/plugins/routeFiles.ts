@@ -1355,7 +1355,7 @@ export function filesPlugin(jwtSecret: string) {
               if (aborted) return;
               // Checked again before each: the folder may have gone, or become a file, since.
               const gone = await destinationProblem(destination);
-              if (gone) { await agg.push({ error: gone }); agg.end(); return; }
+              if (gone) { await agg.push({ error: gone }); return; }
               // Same stale-clipboard case as move: name the missing file rather than
               // letting rsync report it as an opaque exit code.
               if (!(await stat(src).catch(() => null))) {
@@ -1377,7 +1377,6 @@ export function filesPlugin(jwtSecret: string) {
               if (aborted) return;
               if (code !== 0) {
                 await agg.push({ error: `Copy failed with exit code ${code}` });
-                agg.end();
                 return;
               }
             }
@@ -1387,6 +1386,9 @@ export function filesPlugin(jwtSecret: string) {
           } catch (err) {
             await agg.push({ error: err instanceof Error ? err.message : String(err) });
           } finally {
+            // The last word, after any errors for single sources: the client knows the
+            // operation is over, rather than guessing from the stream closing.
+            if (!aborted) await agg.push({ end: true });
             agg.end();
           }
         })();
@@ -1451,7 +1453,7 @@ export function filesPlugin(jwtSecret: string) {
               if (aborted) return;
               // Checked again before each: the folder may have gone, or become a file, since.
               const gone = await destinationProblem(destination);
-              if (gone) { await agg.push({ error: gone }); agg.end(); return; }
+              if (gone) { await agg.push({ error: gone }); return; }
               const [srcStat, destStat] = await Promise.all([
                 stat(src).catch(() => null),
                 stat(destination).catch(() => null),
@@ -1486,7 +1488,6 @@ export function filesPlugin(jwtSecret: string) {
                 if (aborted) return;
                 if (code !== 0) {
                   await agg.push({ error: `Move failed with exit code ${code}` });
-                  agg.end();
                   return;
                 }
               } else {
@@ -1505,7 +1506,6 @@ export function filesPlugin(jwtSecret: string) {
                 if (aborted) return;
                   if (code !== 0) {
                     await agg.push({ error: `Move failed with exit code ${code}` });
-                    agg.end();
                     return;
                   }
                   // rsync --remove-source-files deletes the files it transferred but leaves
@@ -1538,7 +1538,6 @@ export function filesPlugin(jwtSecret: string) {
                   if (aborted) return;
                   if (cpCode !== 0) {
                     await agg.push({ error: `Copy phase failed with exit code ${cpCode}` });
-                    agg.end();
                     return;
                   }
                   // No `force` here: cp leaves the source in place, so this rm is the
@@ -1561,6 +1560,9 @@ export function filesPlugin(jwtSecret: string) {
           } catch (err) {
             await agg.push({ error: err instanceof Error ? err.message : String(err) });
           } finally {
+            // The last word, after any errors for single sources: the client knows the
+            // operation is over, rather than guessing from the stream closing.
+            if (!aborted) await agg.push({ end: true });
             agg.end();
           }
         })();

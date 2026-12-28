@@ -73,3 +73,24 @@ describe("the destination of a copy or a move", () => {
     expect(readdirSync(join(dir, "into"))).toEqual(["a.txt"]);
   });
 });
+
+describe("the stream's last word", () => {
+  test("a missing source is an error that does not stop the rest, and `end` comes last", async () => {
+    const dir = await scene();
+    mkdirSync(join(dir, "into"));
+    const res = await transfer("copy", [join(dir, "missing.txt"), join(dir, "a.txt")], join(dir, "into"));
+    const events = res.text.split("\n").filter(l => l.startsWith("data: ")).map(l => JSON.parse(l.slice(6)) as Record<string, unknown>);
+    expect(events[0]?.error).toContain("Source no longer exists");
+    expect(events.at(-1)).toEqual({ end: true });
+    expect(events.some(e => e.ok)).toBe(false);
+    expect(readdirSync(join(dir, "into"))).toEqual(["a.txt"]);
+  });
+
+  test("a move that went through says ok, then end", async () => {
+    const dir = await scene();
+    mkdirSync(join(dir, "into"));
+    const res = await transfer("move", [join(dir, "a.txt")], join(dir, "into"));
+    const events = res.text.split("\n").filter(l => l.startsWith("data: ")).map(l => JSON.parse(l.slice(6)) as Record<string, unknown>);
+    expect(events.slice(-2)).toEqual([{ ok: true }, { end: true }]);
+  });
+});
