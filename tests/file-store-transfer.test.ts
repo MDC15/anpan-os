@@ -12,6 +12,8 @@ const contents = new Map<string, FileEntry[]>();
 const listCount = new Map<string, number>();
 const posted: { route: string; body: unknown }[] = [];
 let answer: object[] = [{ ok: true }];
+/** What POST /api/files/mkdir answers. */
+let mkdirAnswer: { status: number; body: unknown } = { status: 200, body: { ok: true } };
 /** A listing to hold until its gate opens: the next one of `path`. */
 let listGate: { path: string; gate: Promise<void> } | null = null;
 /** When set, the copy/move answer is this body instead of `answer`. */
@@ -29,6 +31,10 @@ beforeAll(() => {
       const snapshot = contents.get(path) ?? [];
       if (listGate && path === listGate.path) { const gate = listGate.gate; listGate = null; await gate; }
       return Response.json(snapshot);
+    }
+    if (url.pathname === "/api/files/mkdir") {
+      posted.push({ route: url.pathname, body: await req.json() });
+      return Response.json(mkdirAnswer.body, { status: mkdirAnswer.status });
     }
     if (url.pathname === "/api/files/move" || url.pathname === "/api/files/copy") {
       posted.push({ route: url.pathname, body: await req.json() });
@@ -207,5 +213,35 @@ test("a failure is shown at once, without waiting for the folders to be read aga
   expect(done).toBe("finished");
   expect(useFileStore.getState().opProgress).toMatchObject({ done: true, error: "Move failed with exit code 1" });
   open();
+});
+
+test("Wrap in new folder makes the folder exclusively, then moves the entries into it", async () => {
+  const { useFileStore } = await load();
+  mkdirAnswer = { status: 200, body: { ok: true } };
+  answer = [{ ok: true }, { end: true }];
+  const failure = await useFileStore.getState().wrapInFolder([entry("/w", "a.jpg"), entry("/w", "b.jpg")], "Trip");
+  expect(failure).toBeNull();
+  const mkdirCall = posted.findLast(p => p.route === "/api/files/mkdir");
+  expect(mkdirCall?.body).toEqual({ path: "/w/Trip", exclusive: true });
+  for (let i = 0; i < 50 && posted.at(-1)?.route !== "/api/files/move"; i++) await Bun.sleep(10);
+  expect(posted.at(-1)).toEqual({ route: "/api/files/move", body: { sources: ["/w/a.jpg", "/w/b.jpg"], destination: "/w/Trip" } });
+});
+
+test("Wrap in new folder refused by the server moves nothing and says why", async () => {
+  const { useFileStore } = await load();
+  mkdirAnswer = { status: 409, body: { error: '"Trip" already exists' } };
+  const before = posted.length;
+  expect(await useFileStore.getState().wrapInFolder([entry("/w", "a.jpg")], "Trip")).toBe('"Trip" already exists');
+  await Bun.sleep(20);
+  expect(posted.slice(before).map(p => p.route)).toEqual(["/api/files/mkdir"]);
+  mkdirAnswer = { status: 200, body: { ok: true } };
+});
+
+test("Wrap in new folder with nothing to wrap, or only the folder itself, does nothing", async () => {
+  const { useFileStore } = await load();
+  const before = posted.length;
+  expect(await useFileStore.getState().wrapInFolder([], "X")).toBe("Nothing to wrap");
+  expect(await useFileStore.getState().wrapInFolder([entry("/w", "X", true)], "X")).toBe("Nothing to wrap");
+  expect(posted.length).toBe(before);
 });
 

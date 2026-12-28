@@ -210,6 +210,8 @@ interface FileState {
    * several the batch rename dialog; empty when neither is open.
    */
   renameTargets: FileEntry[];
+  /** What "Wrap in new folder…" is open for, in listing order; empty when it is not open. */
+  wrapTargets: FileEntry[];
 
   // ── Delete ────────────────────────────────────────────────────────────────
   deleteTargets: FileEntry[];
@@ -353,6 +355,13 @@ interface FileState {
   confirmDelete:    () => Promise<void>;
   setDeleteTargets: (entries: FileEntry[]) => void;
   commitNewFolder:  () => Promise<void>;
+  /**
+   * Make a new folder `name` beside `entries` and move them into it. The folder is made
+   * only if no entry has that name (the server refuses one already there); resolves to why it
+   * could not be made, or null once it is, the move then running as any move does, with its
+   * progress dialog. A move that fails part-way leaves the folder with what was moved.
+   */
+  wrapInFolder:     (entries: FileEntry[], name: string) => Promise<string | null>;
   handleUpload:     (files: FileList | null) => void;
   /** Abort the file in flight and skip the rest of the batch. */
   cancelUpload:     () => void;
@@ -425,6 +434,7 @@ interface FileState {
   setFileContent:       (v: string) => void;
   setSaveMsg:           (v: string) => void;
   setRenameTargets:     (entries: FileEntry[]) => void;
+  setWrapTargets:       (entries: FileEntry[]) => void;
   setDeleteTarget:      (e: FileEntry | null) => void; // kept for legacy single-item callers
   setCreatingFolder:    (v: boolean) => void;
   setNewFolderName:     (v: string) => void;
@@ -578,6 +588,7 @@ export const useFileStore = create<FileState>((set, get) => ({
   saveMsg:      "",
 
   renameTargets: [],
+  wrapTargets: [],
 
   deleteTargets: [],
 
@@ -996,6 +1007,23 @@ export const useFileStore = create<FileState>((set, get) => ({
     // Folders deleted take whatever was kept of the folders inside them along.
     await refreshAfterChange([currentPath], deleteTargets.filter(e => e.isDir).map(e => e.path));
     set({ deleteTargets: [], selectedPaths: new Set() });
+  },
+
+  wrapInFolder: async (entries, name) => {
+    if (entries.length === 0) return "Nothing to wrap";
+    const folder = parentPath(entries[0]!.path);
+    const target = joinName(folder, name);
+    // Never the new folder itself, nor an entry of another folder.
+    const paths = entries.filter(e => parentPath(e.path) === folder && e.path !== target).map(e => e.path);
+    if (paths.length === 0) return "Nothing to wrap";
+    try {
+      const { error } = await api.api.files.mkdir.post({ path: target, exclusive: true });
+      if (error) return answerError(error.value, `Could not make "${name}"`);
+    } catch {
+      return "Connection lost";
+    }
+    void get().transfer("move", paths, target);
+    return null;
   },
 
   commitNewFolder: async () => {
@@ -1437,6 +1465,7 @@ export const useFileStore = create<FileState>((set, get) => ({
   setFileContent:       (fileContent)  => set({ fileContent }),
   setSaveMsg:           (saveMsg)      => set({ saveMsg }),
   setRenameTargets:     (renameTargets) => set({ renameTargets }),
+  setWrapTargets:       (wrapTargets) => set({ wrapTargets }),
   setDeleteTarget:      (e) => set({ deleteTargets: e ? [e] : [] }),
   setDeleteTargets:     (deleteTargets) => set({ deleteTargets }),
   setCreatingFolder:    (creatingFolder) => set({ creatingFolder }),

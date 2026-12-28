@@ -35,6 +35,7 @@ import { FileBrowserConfigDialog } from "./files/FileBrowserConfigDialog";
 import { MusicMenuItems }  from "./files/MusicMenuItems";
 import { Id3EditorDialog } from "./files/Id3EditorDialog";
 import { RenameDialogs }   from "./files/RenameDialogs";
+import { WrapFolderDialogs } from "./files/WrapFolderDialog";
 import { isTextEntry, overlayOpen } from "../lib/keyboard";
 
 /**
@@ -53,7 +54,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
     drawerEntry, fileContent, fileBinary, saving, saveMsg,
     setDrawerEntry, setFileContent, openFile, saveFile,
     // Rename
-    setRenameTargets,
+    setRenameTargets, setWrapTargets,
     // Delete
     deleteTargets, setDeleteTargets, confirmDelete,
     // New folder
@@ -627,6 +628,7 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
       )}
 
       <RenameDialogs />
+      <WrapFolderDialogs />
 
       <UploadProgressDialog />
       <OperationProgressDialog />
@@ -683,6 +685,9 @@ export function FilesPage({ onNavigate }: { onNavigate: (path: string) => void }
               }} />
               <CtxItem label={`Move${ctxCount} to…`} icon={<FolderOutput size={14} />} onClick={() => {
                 setTransferring({ op: "move", entries: ctxTargets }); setCtxMenu(null);
+              }} />
+              <CtxItem label={ctxCount ? `Wrap${ctxCount} in new folder…` : "Wrap in new folder…"} icon={<FolderPlus size={14} />} onClick={() => {
+                setWrapTargets(ctxTargets); setCtxMenu(null);
               }} />
               <CtxSubmenu label="Copy Path" icon={<Link size={14} />}>
                 <CtxItem label="Full path"              onClick={() => copyPaths("path")} />
