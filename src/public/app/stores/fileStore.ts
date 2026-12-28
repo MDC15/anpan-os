@@ -381,7 +381,8 @@ interface FileState {
    * re-read what changed. Resolves to whether it all went through.
    */
   transfer:              (op: "copy" | "move", paths: string[], destination: string) => Promise<boolean>;
-  calculateFolderSize:   (path: string) => Promise<void>;
+  /** Work out a folder's size; resolves to whether it was worked out (the size is kept in folderSizes). */
+  calculateFolderSize:   (path: string) => Promise<boolean>;
   setOpProgress:   (v: FileState["opProgress"]) => void;
   /**
    * Say that `folders` changed elsewhere (a folder made in a dialog, say): what is kept of them
@@ -1201,8 +1202,12 @@ export const useFileStore = create<FileState>((set, get) => ({
     try {
       const { data } = await (api.api.files as unknown as { size: { get: (q: { query: { path: string } }) => Promise<{ data: unknown }> } }).size.get({ query: { path } });
       const size = (data as { size?: string } | null)?.size;
-      if (size) set((s) => ({ folderSizes: { ...s.folderSizes, [path]: size } }));
-    } catch { /* ignore */ }
+      if (!size) return false;
+      set((s) => ({ folderSizes: { ...s.folderSizes, [path]: size } }));
+      return true;
+    } catch {
+      return false;
+    }
   },
 
   /** Directly set (or clear) the copy/move progress dialog state. */

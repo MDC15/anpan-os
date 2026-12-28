@@ -10,15 +10,22 @@ export function FolderSize({ path }: { path: string }) {
   const size = useFileStore(s => s.folderSizes[path]);
   const calculateFolderSize = useFileStore(s => s.calculateFolderSize);
   const [calculating, setCalculating] = useState(false);
+  /** The last try failed: a size still shown is from an earlier one. */
+  const [failed, setFailed] = useState(false);
 
   const calculate = async () => {
     setCalculating(true);
-    try { await calculateFolderSize(path); } finally { setCalculating(false); }
+    try { setFailed(!(await calculateFolderSize(path))); } finally { setCalculating(false); }
   };
 
   return (
     <span className="inline-flex items-center gap-1.5 flex-wrap justify-end">
       {size !== undefined && <span>{size}</span>}
+      {failed && (
+        <span role="status" className="font-sans text-red-400">
+          {size === undefined ? "Could not work it out" : "(earlier result: working it out again failed)"}
+        </span>
+      )}
       <button
         type="button"
         onClick={() => void calculate()}

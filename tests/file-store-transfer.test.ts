@@ -12,6 +12,8 @@ const contents = new Map<string, FileEntry[]>();
 const listCount = new Map<string, number>();
 const posted: { route: string; body: unknown }[] = [];
 let answer: object[] = [{ ok: true }];
+/** What GET /api/files/size answers: a size, or null for a failure. */
+let sizeAnswer: string | null = "1.0 MB";
 /** What POST /api/files/mkdir answers. */
 let mkdirAnswer: { status: number; body: unknown } = { status: 200, body: { ok: true } };
 /** A listing to hold until its gate opens: the next one of `path`. */
@@ -33,6 +35,9 @@ beforeAll(() => {
       const snapshot = contents.get(path) ?? [];
       if (listGate && path === listGate.path) { const gate = listGate.gate; listGate = null; await gate; }
       return Response.json(snapshot);
+    }
+    if (url.pathname === "/api/files/size") {
+      return sizeAnswer === null ? Response.json({ error: "du failed" }, { status: 500 }) : Response.json({ size: sizeAnswer });
     }
     if (url.pathname === "/api/files/mkdir") {
       posted.push({ route: url.pathname, body: await req.json() });
@@ -273,10 +278,14 @@ test("Wrap in new folder shows the new folder even when the move cannot start", 
   const before = listCount.get("/wm") ?? 0;
   mkdirAnswer = { status: 200, body: { ok: true } };
   transferStatus = 503;
+  // The server made the folder: the next listing has it.
+  contents.set("/wm", [entry("/wm", "a.jpg"), entry("/wm", "New", true)]);
   expect(await useFileStore.getState().wrapInFolder([entry("/wm", "a.jpg")], "New")).toBeNull();
-  for (let i = 0; i < 50 && (listCount.get("/wm") ?? 0) <= before; i++) await Bun.sleep(10);
+  const shown = () => useFileStore.getState().entries.some(e => e.name === "New")
+    && (listingCache.get("/wm")?.entries ?? []).some(e => e.name === "New");
+  for (let i = 0; i < 100 && !shown(); i++) await Bun.sleep(10);
   expect(listCount.get("/wm")).toBeGreaterThan(before);
-  expect(listingCache.get("/wm")?.readAt ?? 0).toBeGreaterThan(0);
+  expect(shown()).toBe(true);
 });
 
 test("Wrap in new folder dismissed while its folder was being made moves nothing into it", async () => {
@@ -294,3 +303,18 @@ test("Wrap in new folder dismissed while its folder was being made moves nothing
   expect(listCount.get("/wc")).toBeGreaterThan(listedBefore);
 });
 
+
+test("a folder size that cannot be worked out says so, keeping the earlier one", async () => {
+  const { useFileStore } = await load();
+  sizeAnswer = "1.0 MB";
+  expect(await useFileStore.getState().calculateFolderSize("/sized")).toBe(true);
+  expect(useFileStore.getState().folderSizes["/sized"]).toBe("1.0 MB");
+  sizeAnswer = null;
+  try {
+    expect(await useFileStore.getState().calculateFolderSize("/sized")).toBe(false);
+  } finally {
+    sizeAnswer = "1.0 MB";
+  }
+  // The earlier size is kept: the dialog marks it as from an earlier try.
+  expect(useFileStore.getState().folderSizes["/sized"]).toBe("1.0 MB");
+});
